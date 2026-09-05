@@ -1190,7 +1190,8 @@ class Handler(BaseHTTPRequestHandler):
                        "/human_required": "/human_required",
                        "/briefing": "/api/briefing",
                        "/tokens": "/api/tokens",
-                       "/roles": "/api/roles"}
+                       "/roles": "/api/roles",
+                       "/task": "/api/task"}
             if sub not in allowed:
                 self._send_bytes(404, "application/json",
                                  json.dumps({"error": "unknown agent-ci path"}).encode())
@@ -1802,6 +1803,11 @@ DASHBOARD_HTML = r"""<!doctype html>
   /* ---- agent-ci transcript ---- */
   .acproj{margin:0 0 8px;display:flex;gap:8px;align-items:center}
 .acsteps{margin:6px 0 4px 18px;padding:0}
+.acch{cursor:pointer}
+.actaskp{border:1px solid var(--line,#333);border-radius:8px;padding:10px 12px;margin:8px 0}
+.actaskh{font-size:15px;margin-bottom:6px}
+.acreq{margin:4px 0 0 18px;padding:0}
+.acreq li{margin:2px 0}
 .acsteps li{margin:2px 0}
 .acproj select{padding:4px 8px}
 .acbar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:14px}
@@ -2186,6 +2192,73 @@ function acRenderProjects(){
     }).join('')+`</select>`;
 }
 
+// ---- task page: one task's spec, runs, attempts and findings, in place
+let _acTaskOpen='';
+function acCloseTask(){ _acTaskOpen=''; const el=$('actask'); if(el)el.innerHTML=''; }
+async function acOpenTask(id){
+  const el=$('actask'); if(!el)return;
+  if(_acTaskOpen===id){acCloseTask();return}
+  _acTaskOpen=id;
+  el.innerHTML='<div class="actaskp"><div class="dim">loading '+acEsc(id)+'…</div></div>';
+  let d;
+  try{ d=await(await fetch(acUrl('/_dash/agentci/task?id='+encodeURIComponent(id)),{cache:'no-store'})).json(); }
+  catch(e){ el.innerHTML='<div class="actaskp s-bad">could not load '+acEsc(id)+'</div>'; return; }
+  if(!d||d.detail){ el.innerHTML='<div class="actaskp s-bad">'+acEsc((d&&d.detail)||'unknown task')+'</div>'; return; }
+  el.innerHTML=acTaskPanel(d);
+}
+function acTaskPanel(d){
+  const sp=d.spec||{};
+  const stcls={PASSED:'ok',RUNNING:'acc',ELIGIBLE:'',BLOCKED:'warn',UNKNOWN:'warn'}[d.state]||'';
+  const esc=d.escalation_cap?` · escalation ${d.escalations_used}/${d.escalation_cap}`:'';
+  let h=`<div class="actaskp"><div class="actaskh"><b>${acEsc(d.id)}</b> `+
+    `<span class="chip ${stcls}">${acEsc(d.state)}</span> ${acEsc(sp.title||'')}`+
+    `<span class="faint">${esc}</span>`+
+    `<button class="btn" style="float:right" onclick="acCloseTask()">close</button></div>`;
+  const ra=d.required_action;
+  if(ra&&ra.headline){
+    h+=`<div class="acnext warn"><b>Required action</b> ${acEsc(ra.headline)}`+
+       (ra.why?`<div class="faint">${acEsc(ra.why)}</div>`:'')+
+       ((ra.steps||[]).length?`<ol class="acsteps">${ra.steps.map(x=>`<li>${acEsc(x)}</li>`).join('')}</ol>`:'')+
+       `</div>`;
+  }
+  if(sp.objective) h+=`<div class="sec"><h3>Objective</h3><div class="wrap">${acEsc(sp.objective)}</div></div>`;
+  if((sp.requirements||[]).length) h+=`<div class="sec"><h3>Requirements</h3><ul class="acreq">`+
+    sp.requirements.map(r=>`<li>${acEsc(r)}</li>`).join('')+`</ul></div>`;
+  if((sp.acceptance||[]).length) h+=`<div class="sec"><h3>Acceptance (run by the supervisor)</h3>`+
+    sp.acceptance.map(c=>`<div class="acblk"><b>${acEsc(c.id)}</b>${c.required===false?' <span class="faint">optional</span>':''}`+
+      `<div class="faint mono wrap">${acEsc(c.command)}</div></div>`).join('')+`</div>`;
+  if((sp.depends_on||[]).length||(sp.owned_paths||[]).length)
+    h+=`<div class="faint">depends on ${(sp.depends_on||[]).map(acEsc).join(', ')||'nothing'}`+
+       ((sp.owned_paths||[]).length?` · owns ${sp.owned_paths.map(acEsc).join(', ')}`:'')+`</div>`;
+  const lr=d.latest_run;
+  if(lr&&(lr.attempts||[]).length){
+    h+=`<div class="sec"><h3>Latest run <span class="faint mono">${acEsc(lr.run_id||'')}</span> · ${acEsc(lr.status||'')}</h3>`+
+      `<table><tr><th>attempt</th><th>failing checks</th><th>verdict</th><th>class</th><th>findings</th><th>files</th></tr>`+
+      lr.attempts.map(a=>`<tr><td>${a.attempt}</td><td class="mono">${(a.failing||[]).map(acEsc).join(', ')||'<span class="s-ok">none</span>'}</td>`+
+        `<td>${acEsc(a.verdict||'')}</td><td class="mono" title="${acEsc(a.reason||'')}">${acEsc(a.class||'')}</td>`+
+        `<td class="mono">${(a.open_findings||[]).length?'open '+a.open_findings.map(acEsc).join(','):''}`+
+        `${(a.resolved_findings||[]).length?' resolved '+a.resolved_findings.map(acEsc).join(','):''}</td>`+
+        `<td class="faint mono">${(a.changed_files||[]).slice(0,6).map(acEsc).join(', ')}${(a.changed_files||[]).length>6?' …':''}</td></tr>`).join('')+
+      `</table></div>`;
+    if((lr.findings||[]).length) h+=`<div class="sec"><h3>Findings</h3>`+
+      lr.findings.map(f=>`<div class="acblk"><span class="mono ${f.status==='resolved'?'s-ok':'s-warn'}">${acEsc(f.id)} [${acEsc(f.priority||'')}] ${acEsc(f.status||'')}</span> `+
+        `${f.file?`<span class="faint mono">${acEsc(f.file)}${f.start?':'+f.start:''}</span> `:''}${acEsc(f.title||'')}</div>`).join('')+`</div>`;
+  }
+  if((d.runs||[]).length) h+=`<div class="sec"><h3>Runs</h3><table><tr><th>run</th><th>status</th><th>attempts</th><th>started</th><th>why it stopped</th><th></th></tr>`+
+    d.runs.map(r=>`<tr><td class="mono">${acEsc((r.run_id||'').slice(4,19))}</td><td>${acEsc(r.status||'')}</td><td>${r.attempt||''}</td>`+
+      `<td class="faint">${acEsc((r.started_at||'').slice(0,16).replace('T',' '))}</td>`+
+      `<td class="faint wrap">${acEsc(r.stall_kind||'')}${r.failure_reason?' — '+acEsc(r.failure_reason.slice(0,120)):''}${r.commit?' · '+acEsc(r.commit):''}</td>`+
+      `<td><a href="#" onclick="acShowRun('${acEsc(r.run_id||'')}');return false">transcript</a></td></tr>`).join('')+`</table></div>`;
+  return h+'</div>';
+}
+async function acShowRun(runId){
+  try{
+    const tr=await(await fetch(acUrl('/_dash/agentci/transcript?run_id='+encodeURIComponent(runId)),{cache:'no-store'})).json();
+    _acSig=''; acRender(tr);
+    const t=document.querySelector('#acchat'); if(t)t.scrollIntoView({behavior:'smooth'});
+  }catch(e){}
+}
+
 async function acAct(action,task_id){
   const msg=$('acmsg'); msg.textContent='working…';
   try{
@@ -2277,7 +2350,8 @@ function acChain(st){
     else if(a&&x.id===a.task_id){cls='r';ico='▶'}
     else if(esc&&esc.alive&&x.id===esc.task_id){cls='r';ico='☁'}
     else if(x.state==='ELIGIBLE'){cls='e';ico='◌'}
-    return `<span class="acch ${cls}" title="${acEsc(x.title)} [${acEsc(x.state)}]">`+
+    return `<span class="acch ${cls}" title="${acEsc(x.title)} [${acEsc(x.state)}] — click for the task page" `+
+           `onclick="acOpenTask('${acEsc(x.id)}')">`+
            `${ico} ${acEsc(x.id.replace('TASK-',''))}</span>`;
   }).join('<span class="faint">→</span>')+'</div>';
 }
@@ -2614,6 +2688,7 @@ agentci:{title:'agent-ci',
  skel:()=>`<div class="acproj" id="acproj"></div>
    <div class="acbar" id="acbar"></div>
    <div id="acprog"></div>
+   <div id="actask"></div>
    <div id="actok" class="actok"></div>
    <div id="acnext"></div>
    <div class="acbrief">
