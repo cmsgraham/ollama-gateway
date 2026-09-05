@@ -2251,13 +2251,6 @@ function acTaskPanel(d){
       `<td><a href="#" onclick="acShowRun('${acEsc(r.run_id||'')}');return false">transcript</a></td></tr>`).join('')+`</table></div>`;
   return h+'</div>';
 }
-async function acShowRun(runId){
-  try{
-    const tr=await(await fetch(acUrl('/_dash/agentci/transcript?run_id='+encodeURIComponent(runId)),{cache:'no-store'})).json();
-    _acSig=''; acRender(tr);
-    const t=document.querySelector('#acchat'); if(t)t.scrollIntoView({behavior:'smooth'});
-  }catch(e){}
-}
 
 async function acAct(action,task_id){
   const msg=$('acmsg'); msg.textContent='working…';
@@ -2656,15 +2649,31 @@ function acRender(st,tr){
   if(!_acRoles||!_acModels)acLoadRoles(); else acRenderRoles();
   $('acgates').innerHTML=acGates(st);
   $('actasks').innerHTML=acTasks(st);
+  acRenderTranscript(tr);
+}
+
+// the transcript of one run: the live one by default, or a run pinned from a
+// task page until the reader lets go of it
+let _acPinnedRun='';
+function acUnpinRun(){ _acPinnedRun=''; _acSig=''; if(page==='agentci')PAGES.agentci.update(); }
+async function acShowRun(runId){
+  _acPinnedRun=runId; _acSig='';
+  if(page==='agentci')await PAGES.agentci.update();
+  const t=document.querySelector('#acchat'); if(t)t.scrollIntoView({behavior:'smooth'});
+}
+function acRenderTranscript(tr){
   const rows=(tr&&tr.rows)||[];
-  $('accnt').textContent=rows.length?`${rows.length} messages`:'';
+  $('accnt').textContent=(rows.length?`${rows.length} messages`:'')+
+    (_acPinnedRun?` · pinned to ${_acPinnedRun.slice(4,19)} `:'');
+  const pin=_acPinnedRun?`<div class="acdiv">showing run ${acEsc(_acPinnedRun)} `+
+    `<a href="#" onclick="acUnpinRun();return false">back to the live run</a></div>`:'';
   // the poll runs every few seconds; re-rendering unchanged rows would slam
   // shut any diff or prompt the user just expanded
   const sig=`${tr&&tr.run_id}|${rows.length}`;
   if(sig===_acSig)return;
   _acSig=sig; _acOpen={}; _acBriefing=null;
   if(!rows.length){
-    $('acchat').innerHTML='<div class="dim">No transcript for this run yet. '+
+    $('acchat').innerHTML=pin+'<div class="dim">No transcript for this run yet. '+
       'Runs started before this feature have none.</div>';
     return;
   }
@@ -2680,7 +2689,7 @@ function acRender(st,tr){
     }
     html+=acRow(r,tr.run_id);
   });
-  $('acchat').innerHTML=html;
+  $('acchat').innerHTML=pin+html;
 }
 
 const PAGES={
@@ -2723,7 +2732,7 @@ agentci:{title:'agent-ci',
    try{
      st=await(await fetch(acUrl('/_dash/agentci/status'),{cache:'no-store'})).json();
      if(st.offline){acOffline();return}
-     tr=await(await fetch(acUrl('/_dash/agentci/transcript'),{cache:'no-store'})).json();
+     tr=await(await fetch(acUrl('/_dash/agentci/transcript'+(_acPinnedRun?'?run_id='+encodeURIComponent(_acPinnedRun):'')),{cache:'no-store'})).json();
    }catch(e){acOffline();return}
    acRender(st,tr);
  }},
