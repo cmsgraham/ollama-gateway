@@ -1,0 +1,6 @@
+__pycache__/
+gateway.log
+usage.json
+notes.json
+control.json
+*.log
