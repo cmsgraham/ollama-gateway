@@ -1801,6 +1801,8 @@ DASHBOARD_HTML = r"""<!doctype html>
        border-color:var(--acc);font-weight:700}
   /* ---- agent-ci transcript ---- */
   .acproj{margin:0 0 8px;display:flex;gap:8px;align-items:center}
+.acsteps{margin:6px 0 4px 18px;padding:0}
+.acsteps li{margin:2px 0}
 .acproj select{padding:4px 8px}
 .acbar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:14px}
   .acnote{border:1px dashed var(--line2);border-radius:8px;padding:9px 12px;
@@ -2221,7 +2223,13 @@ function acNext(st){
     `${acEsc(d.result)}</span> <b>${acEsc(d.check_id)}</b>`+
     (d.error?`<div class="acerr mono">${acEsc(d.error)}</div>`:'')+
     `<div class="faint mono wrap">${acEsc(d.command)}</div></div>`).join('');
-  return `<div class="acnext ${cls}"><b>Next</b> ${acEsc(g.text)}${link}${det}</div>`;
+  // the required action, when the pipeline has worked out what a person must
+  // change before a re-run can help
+  const r=g.required||null;
+  const steps=r&&r.steps&&r.steps.length?`<ol class="acsteps">${r.steps.map(x=>`<li>${acEsc(x)}</li>`).join('')}</ol>`:'';
+  const why=r&&r.why?`<div class="faint">${acEsc(r.why)}</div>`:'';
+  const rr=r?`<div class="faint">Does a plain re-run help? <b>${acEsc(r.rerun_helps||'')}</b></div>`:'';
+  return `<div class="acnext ${cls}"><b>${r?'Required action':'Next'}</b> ${acEsc(g.text)}${link}${why}${steps}${rr}${det}</div>`;
 }
 
 function acButtons(st){
