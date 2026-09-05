@@ -36,12 +36,115 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from datetime import datetime, timezone
 
 # ------------------------------ CONFIG ---------------------------------------
-LISTEN_HOST = "0.0.0.0"      # gateway is the front door on :11434 (Ollama moved to :11435),
+LISTEN_HOST = os.environ.get("GATEWAY_HOST", "0.0.0.0")      # front door on :11434 (Ollama moved to :11435),
                              # so every client (Cline, RAG, LAN) flows through it transparently
-LISTEN_PORT = 11434
+LISTEN_PORT = int(os.environ.get("GATEWAY_PORT", "11434"))
 # agent-ci's read-only dashboard API, proxied under /_dash/agentci so the
 # gateway stays the single monitoring view (no second dashboard to open).
 AGENT_CI_URL = os.environ.get("AGENT_CI_URL", "http://127.0.0.1:8765")
+
+# Multi-project: several agent-ci dashboards behind ONE gateway page. The
+# registry is projects.json beside this file (re-read when its mtime changes,
+# so registering a project needs no restart) or the AGENT_CI_PROJECTS env var,
+# both a JSON list of {"name": ..., "url": ...}. With neither, the single
+# AGENT_CI_URL is the only project, exactly as before.
+PROJECTS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "projects.json")
+_projects_cache = {"mtime": None, "list": None}
+_project_state_cache = {"at": 0.0, "list": []}
+
+
+def agentci_projects():
+    """[{name, url}] in registry order; the first is the default."""
+    env = os.environ.get("AGENT_CI_PROJECTS", "").strip()
+    if env:
+        try:
+            raw = json.loads(env)
+        except json.JSONDecodeError:
+            raw = []
+        return _clean_projects(raw) or [{"name": "default", "url": AGENT_CI_URL}]
+    try:
+        mtime = os.stat(PROJECTS_FILE).st_mtime
+    except OSError:
+        return [{"name": "default", "url": AGENT_CI_URL}]
+    if _projects_cache["mtime"] != mtime or _projects_cache["list"] is None:
+        try:
+            with open(PROJECTS_FILE) as f:
+                raw = json.load(f)
+        except (OSError, json.JSONDecodeError):
+            raw = []
+        _projects_cache["mtime"] = mtime
+        _projects_cache["list"] = _clean_projects(raw)
+    return _projects_cache["list"] or [{"name": "default", "url": AGENT_CI_URL}]
+
+
+def _clean_projects(raw):
+    out, seen = [], set()
+    for item in raw if isinstance(raw, list) else []:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "").strip()
+        url = str(item.get("url") or "").strip().rstrip("/")
+        if not name or not url or name in seen:
+            continue
+        seen.add(name)
+        out.append({"name": name, "url": url})
+    return out
+
+
+def agentci_project_for(query):
+    """(name, url) for the ?project= in a query string; the first registered
+    project when absent; (None, None) for an unknown name."""
+    from urllib.parse import parse_qs
+    projects = agentci_projects()
+    want = (parse_qs(query or "").get("project") or [""])[0]
+    if not want:
+        return projects[0]["name"], projects[0]["url"]
+    for p in projects:
+        if p["name"] == want:
+            return p["name"], p["url"]
+    return None, None
+
+
+def _strip_project(query):
+    from urllib.parse import parse_qsl, urlencode
+    return urlencode([(k, v) for k, v in parse_qsl(query or "") if k != "project"])
+
+
+def agentci_project_states(ttl=5.0):
+    """Registry plus liveness and the active task of each project, probed in
+    parallel with a short timeout and cached for `ttl` seconds: the selector
+    polls every few seconds and a dead dashboard must not stall the page."""
+    now = time.time()
+    if now - _project_state_cache["at"] < ttl and _project_state_cache["list"]:
+        return _project_state_cache["list"]
+    projects = agentci_projects()
+    states = [None] * len(projects)
+
+    def probe(i, p):
+        st = {"name": p["name"], "url": p["url"], "online": False, "task": "",
+              "status": "", "human_required": False}
+        try:
+            with urllib.request.urlopen(p["url"] + "/api/status", timeout=1.5) as r:
+                d = json.loads(r.read().decode() or "{}")
+            run = d.get("active_run") or {}
+            st.update(online=True, task=run.get("task_id") or "",
+                      status=run.get("status") or "",
+                      human_required=bool(d.get("human_required")),
+                      root=d.get("project_root") or "")
+        except Exception:
+            pass
+        states[i] = st
+
+    threads = [threading.Thread(target=probe, args=(i, p), daemon=True)
+               for i, p in enumerate(projects)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(2.5)
+    out = [st or {"name": p["name"], "url": p["url"], "online": False}
+           for st, p in zip(states, projects)]
+    _project_state_cache.update(at=now, list=out)
+    return out
 COMPAT_PORTS = [11500]       # also answer on the old port(s) so any client still pointed at
                              # :11500 (e.g. Cline's Plan-mode config) keeps working with no change
 UPSTREAM = "http://127.0.0.1:11435"          # real Ollama (moved off :11434 to sit behind us)
@@ -1071,6 +1174,16 @@ class Handler(BaseHTTPRequestHandler):
             # user to a second dashboard.
             u = urlparse(self.path)
             sub = u.path[len("/_dash/agentci"):] or "/status"
+            if sub == "/projects":
+                self._send_bytes(200, "application/json",
+                                 json.dumps({"projects": agentci_project_states()}).encode())
+                return
+            name, base_url = agentci_project_for(u.query)
+            if base_url is None:
+                self._send_bytes(404, "application/json",
+                                 json.dumps({"error": "unknown project"}).encode())
+                return
+            fwd_query = _strip_project(u.query)
             allowed = {"/status": "/api/status",
                        "/transcript": "/api/transcript",
                        "/transcript/body": "/api/transcript/body",
@@ -1082,7 +1195,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_bytes(404, "application/json",
                                  json.dumps({"error": "unknown agent-ci path"}).encode())
                 return
-            target = f"{AGENT_CI_URL}{allowed[sub]}" + (f"?{u.query}" if u.query else "")
+            target = f"{base_url}{allowed[sub]}" + (f"?{fwd_query}" if fwd_query else "")
             ctype = ("text/plain; charset=utf-8" if sub in ("/transcript/body", "/briefing")
                      else "text/html; charset=utf-8" if sub == "/human_required"
                      else "application/json")
@@ -1131,10 +1244,10 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/_dash/action":
             self._dash_action()
             return
-        if self.path == "/_dash/agentci/action":
+        if self.path.split("?", 1)[0] == "/_dash/agentci/action":
             self._agentci_action()
             return
-        if self.path == "/_dash/agentci/roles":
+        if self.path.split("?", 1)[0] == "/_dash/agentci/roles":
             self._agentci_action(target="/api/roles")
             return
         if self.path in SMART_PATHS:
@@ -1159,8 +1272,13 @@ class Handler(BaseHTTPRequestHandler):
             return
         length = int(self.headers.get("Content-Length", 0) or 0)
         raw = self.rfile.read(length) or b"{}"
+        _name, base_url = agentci_project_for(urlparse(self.path).query)
+        if base_url is None:
+            self._send_bytes(404, "application/json",
+                             json.dumps({"detail": "unknown project"}).encode())
+            return
         req = urllib.request.Request(
-            f"{AGENT_CI_URL}{target}", data=raw, method="POST",
+            f"{base_url}{target}", data=raw, method="POST",
             headers={"Content-Type": "application/json", "X-Agent-CI": "1"})
         try:
             with urllib.request.urlopen(req, timeout=8) as r:
@@ -1682,7 +1800,9 @@ DASHBOARD_HTML = r"""<!doctype html>
   .acs.done{color:var(--ok);border-color:#265} .acs.now{color:var(--bg);background:var(--acc);
        border-color:var(--acc);font-weight:700}
   /* ---- agent-ci transcript ---- */
-  .acbar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:14px}
+  .acproj{margin:0 0 8px;display:flex;gap:8px;align-items:center}
+.acproj select{padding:4px 8px}
+.acbar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:14px}
   .acnote{border:1px dashed var(--line2);border-radius:8px;padding:9px 12px;
           color:var(--dim);font-size:12px;margin-bottom:18px;background:var(--panel)}
   .acdiv{display:flex;align-items:center;gap:10px;margin:22px 0 14px;
@@ -2034,10 +2154,40 @@ function acDur(sec){sec=Math.max(0,Math.round(sec));
  if(sec<90)return sec+'s';
  const m=Math.floor(sec/60);return m<90?m+'m '+(sec%60)+'s':Math.floor(m/60)+'h '+(m%60)+'m'}
 
+// ---- multi-project: which agent-ci dashboard this page is looking at
+let _acProject=(()=>{try{return localStorage.getItem('acProject')||''}catch(e){return ''}})();
+let _acProjects=[];
+function acUrl(path){
+  if(!_acProject)return path;
+  return path+(path.includes('?')?'&':'?')+'project='+encodeURIComponent(_acProject);
+}
+function acSetProject(name){
+  _acProject=name||'';
+  try{localStorage.setItem('acProject',_acProject)}catch(e){}
+  _acBriefing=null; _acRoles=null;
+  if(page==='agentci')PAGES.agentci.update();
+}
+async function acLoadProjects(){
+  try{ _acProjects=(await(await fetch('/_dash/agentci/projects',{cache:'no-store'})).json()).projects||[]; }
+  catch(e){ _acProjects=[]; }
+  if(_acProject && !_acProjects.some(p=>p.name===_acProject)) _acProject='';
+  acRenderProjects();
+}
+function acRenderProjects(){
+  const el=$('acproj'); if(!el)return;
+  if(_acProjects.length<2){ el.innerHTML=_acProjects.length?`<span class="dim">project <b>${esc(_acProjects[0].name)}</b></span>`:''; return; }
+  const cur=_acProject||_acProjects[0].name;
+  el.innerHTML=`<label class="dim">project</label> <select id="acprojsel" class="btn" onchange="acSetProject(this.value)">`+
+    _acProjects.map(p=>{
+      const tag=!p.online?' · offline':p.task?` · ${esc(p.task)} ${esc((p.status||'').toLowerCase())}`:p.human_required?' · human required':' · idle';
+      return `<option value="${esc(p.name)}"${p.name===cur?' selected':''}>${esc(p.name)}${tag}</option>`;
+    }).join('')+`</select>`;
+}
+
 async function acAct(action,task_id){
   const msg=$('acmsg'); msg.textContent='working…';
   try{
-    const res=await fetch('/_dash/agentci/action',{method:'POST',
+    const res=await fetch(acUrl('/_dash/agentci/action'),{method:'POST',
       headers:{'Content-Type':'application/json'},
       body:JSON.stringify(task_id?{action,task_id}:{action})});
     const b=await res.json();
@@ -2063,7 +2213,7 @@ function acStepper(st){
 function acNext(st){
   const g=st.suggestion; if(!g)return '';
   const cls={running:'run',human_required:'warn',error:'bad',stale:'warn'}[g.kind]||'ok';
-  const link=g.link?` <a href="/_dash/agentci/human_required" target="_blank">full report →</a>`:'';
+  const link=g.link?` <a href="${acUrl('/_dash/agentci/human_required')}" target="_blank">full report →</a>`:'';
   // name each blocker with its command, so the fix can start here rather than
   // in a report the reader has to go find
   const det=(g.detail||[]).map(d=>
@@ -2195,7 +2345,7 @@ let _acBriefing = null;
 
 async function acFetchBriefing(){
   if(_acBriefing !== null) return _acBriefing;
-  const r = await fetch('/_dash/agentci/briefing', {cache:'no-store'});
+  const r = await fetch(acUrl('/_dash/agentci/briefing'), {cache:'no-store'});
   _acBriefing = await r.text();
   return _acBriefing;
 }
@@ -2232,7 +2382,7 @@ async function acLoadRoles(){
       const m=await(await fetch('/v1/models',{cache:'no-store'})).json();
       _acModels=(m.data||[]).map(x=>x.id).filter(x=>!x.includes('embedding'));
     }
-    _acRoles=await(await fetch('/_dash/agentci/roles',{cache:'no-store'})).json();
+    _acRoles=await(await fetch(acUrl('/_dash/agentci/roles'),{cache:'no-store'})).json();
   }catch(e){}
   acRenderRoles();
 }
@@ -2267,7 +2417,7 @@ async function acApplyRoles(){
   const msg=$('acrolemsg');
   if(!Object.keys(body).length){msg.textContent='no changes';return}
   try{
-    const res=await fetch('/_dash/agentci/roles',{method:'POST',
+    const res=await fetch(acUrl('/_dash/agentci/roles'),{method:'POST',
       headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
     const b=await res.json();
     msg.textContent=b.detail||JSON.stringify(b);
@@ -2299,7 +2449,7 @@ function acEsc(t){return String(t==null?'':t).replace(/[&<>"]/g,c=>(
 let _acTok=null, _acTokAt=0;
 async function acTokens(){
   if(Date.now()-_acTokAt<30000 && _acTok) return _acTok;   // 30s cache
-  try{ _acTok=await(await fetch('/_dash/agentci/tokens',{cache:'no-store'})).json();
+  try{ _acTok=await(await fetch(acUrl('/_dash/agentci/tokens'),{cache:'no-store'})).json();
        _acTokAt=Date.now(); }catch(e){}
   return _acTok;
 }
@@ -2376,8 +2526,8 @@ async function acToggle(runId,file,id){
   const el=$(id); if(!el)return;
   if(_acOpen[id]){el.innerHTML='';_acOpen[id]=false;return}
   el.innerHTML='<div class="dim">loading…</div>';
-  const t=await(await fetch(`/_dash/agentci/transcript/body?run_id=${encodeURIComponent(runId)}`+
-                            `&file=${encodeURIComponent(file)}`,{cache:'no-store'})).text();
+  const t=await(await fetch(acUrl(`/_dash/agentci/transcript/body?run_id=${encodeURIComponent(runId)}`+
+                            `&file=${encodeURIComponent(file)}`),{cache:'no-store'})).text();
   el.innerHTML=`<pre class="acbody">${acEsc(t||'(empty)')}</pre>`;
   _acOpen[id]=true;
 }
@@ -2453,7 +2603,8 @@ function acRender(st,tr){
 
 const PAGES={
 agentci:{title:'agent-ci',
- skel:()=>`<div class="acbar" id="acbar"></div>
+ skel:()=>`<div class="acproj" id="acproj"></div>
+   <div class="acbar" id="acbar"></div>
    <div id="acprog"></div>
    <div id="actok" class="actok"></div>
    <div id="acnext"></div>
@@ -2485,10 +2636,11 @@ agentci:{title:'agent-ci',
      <div id="acchat" class="dim">loading…</div></div>`,
  update:async()=>{
    let st,tr;
+   await acLoadProjects();
    try{
-     st=await(await fetch('/_dash/agentci/status',{cache:'no-store'})).json();
+     st=await(await fetch(acUrl('/_dash/agentci/status'),{cache:'no-store'})).json();
      if(st.offline){acOffline();return}
-     tr=await(await fetch('/_dash/agentci/transcript',{cache:'no-store'})).json();
+     tr=await(await fetch(acUrl('/_dash/agentci/transcript'),{cache:'no-store'})).json();
    }catch(e){acOffline();return}
    acRender(st,tr);
  }},

@@ -1,0 +1,4 @@
+[
+  {"name": "x-scraping", "url": "http://127.0.0.1:8765"},
+  {"name": "snoopy_frog", "url": "http://127.0.0.1:8766"}
+]
