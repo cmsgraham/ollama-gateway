@@ -48,6 +48,34 @@ AGENT_CI_URL = os.environ.get("AGENT_CI_URL", "http://127.0.0.1:8765")
 # so registering a project needs no restart) or the AGENT_CI_PROJECTS env var,
 # both a JSON list of {"name": ..., "url": ...}. With neither, the single
 # AGENT_CI_URL is the only project, exactly as before.
+# LAN access. The gateway already listens on 0.0.0.0 so that Cline and the
+# pipeline can reach it; publishing the DASHBOARD on the network means the
+# control actions travel with it, so anything that is not loopback must carry
+# a token. It lives beside this file (mode 600) and is created on first start.
+TOKEN_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "lan-token.txt")
+
+
+def lan_token() -> str:
+    tok = os.environ.get("GATEWAY_TOKEN", "").strip()
+    if tok:
+        return tok
+    try:
+        with open(TOKEN_FILE) as f:
+            tok = f.read().strip()
+    except OSError:
+        tok = ""
+    if not tok:
+        import secrets
+        tok = secrets.token_urlsafe(24)
+        try:
+            with open(TOKEN_FILE, "w") as f:
+                f.write(tok + "\n")
+            os.chmod(TOKEN_FILE, 0o600)
+        except OSError:
+            pass
+    return tok
+
+
 PROJECTS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "projects.json")
 _projects_cache = {"mtime": None, "list": None}
 _project_state_cache = {"at": 0.0, "list": []}
@@ -108,6 +136,111 @@ def agentci_project_for(query):
 def _strip_project(query):
     from urllib.parse import parse_qsl, urlencode
     return urlencode([(k, v) for k, v in parse_qsl(query or "") if k != "project"])
+
+
+CHAT_SYSTEM = """\
+You are the operator's companion for a local autonomous software pipeline
+called agent-ci. The person is often away from their desk, on a phone, and
+wants to know whether the pipeline is healthy and what to do when it is not.
+
+You are given a snapshot of the live state below. Answer FROM IT. If the
+snapshot does not contain the answer, say what you would need to look at
+rather than guessing.
+
+Ground rules of this pipeline, which you must never contradict:
+- Deterministic acceptance commands decide whether a task passed. A model can
+  block a task; no model can pass one.
+- Each task builds in its own git worktree; a merge runs the task's checks
+  and the whole suite again on the merged tree.
+- When a task stalls, the report names ONE required action. Prefer it.
+- Re-running a task only helps if something changed: the code, the task file,
+  the environment, or the pipeline itself.
+
+Be short. Lead with the answer. When the person should act, name the single
+command or button, not a list of options. Times in the snapshot are UTC;
+say so if you quote one."""
+
+
+def _agentci_get(base_url: str, path: str, timeout: float = 3.0):
+    try:
+        with urllib.request.urlopen(base_url + path, timeout=timeout) as r:
+            body = r.read().decode(errors="replace")
+        return json.loads(body) if body.strip().startswith(("{", "[")) else body
+    except Exception:
+        return None
+
+
+def chat_snapshot(base_url: str, name: str) -> str:
+    """Everything the model needs to answer 'how are we doing' in one page."""
+    out = [f"PROJECT: {name}"]
+    st = _agentci_get(base_url, "/api/status") or {}
+    run = st.get("active_run") or {}
+    last = st.get("last_finished") or {}
+    out.append(f"active run: {run.get('task_id') or 'none'} {run.get('status') or ''} "
+               f"attempt {run.get('attempt', '')}".rstrip())
+    if st.get("active_stale"):
+        out.append("WARNING: the active run has produced no events for a long time")
+    out.append(f"last finished: {last.get('task_id', '?')} {last.get('status', '?')}"
+               + (f" ({last.get('failure_reason')})" if last.get("failure_reason") else ""))
+    tasks = st.get("tasks") or []
+    counts = {}
+    for t in tasks:
+        counts[t.get("state", "?")] = counts.get(t.get("state", "?"), 0) + 1
+    out.append("tasks: " + ", ".join(f"{v} {k.lower()}" for k, v in sorted(counts.items())))
+    elig = [t["id"] for t in tasks if t.get("state") == "ELIGIBLE"][:8]
+    if elig:
+        out.append("eligible: " + ", ".join(elig))
+    sug = st.get("suggestion") or {}
+    if sug.get("text"):
+        out.append(f"pipeline says next: [{sug.get('kind')}] {sug['text']}")
+    req = sug.get("required") or {}
+    if req.get("headline"):
+        out.append("REQUIRED ACTION: " + req["headline"])
+        for i, step in enumerate(req.get("steps") or [], 1):
+            out.append(f"  {i}. {step}")
+    esc = st.get("escalation") or {}
+    if esc.get("alive"):
+        out.append(f"a strong-model escalation is working on {esc.get('task_id')} right now")
+    mg = st.get("merging") or {}
+    if mg.get("alive"):
+        out.append(f"the integration gate is merging {mg.get('branch')} right now")
+    if st.get("human_required"):
+        rep = _agentci_get(base_url, "/human_required")
+        if isinstance(rep, str):
+            import re as _re
+            text = _re.sub(r"<[^>]+>", "", rep)
+            out.append("HUMAN_REQUIRED report (first part):")
+            out.append("\n".join(text.splitlines()[:40])[:2500])
+    tr = _agentci_get(base_url, "/api/transcript") or {}
+    rows = (tr.get("rows") or [])[-8:]
+    if rows:
+        out.append("recent handoffs (oldest first):")
+        for r in rows:
+            out.append(f"  attempt {r.get('attempt')}: {r.get('from')} -> {r.get('to')} "
+                       f"[{r.get('kind')}] {(r.get('summary') or '')[:180]}")
+    return "\n".join(out)
+
+
+def chat_reply(model: str, snapshot: str, history: list, message: str,
+               timeout: float = 180.0) -> str:
+    """One completion from the local model. No tools: it reads and advises;
+    the buttons on the page are what actually does anything."""
+    msgs = [{"role": "system", "content": CHAT_SYSTEM + "\n\nLIVE STATE\n" + snapshot}]
+    for turn in (history or [])[-8:]:
+        role = "assistant" if turn.get("role") == "assistant" else "user"
+        msgs.append({"role": role, "content": str(turn.get("content", ""))[:4000]})
+    msgs.append({"role": "user", "content": message[:4000]})
+    payload = json.dumps({"model": model, "messages": msgs, "stream": False,
+                          "options": {"temperature": 0.2, "num_ctx": 32768}}).encode()
+    req = urllib.request.Request(UPSTREAM + "/api/chat", data=payload,
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        data = json.loads(r.read().decode(errors="replace"))
+    text = ((data.get("message") or {}).get("content") or "").strip()
+    # qwen thinking models emit a <think> block the operator does not need
+    if "</think>" in text:
+        text = text.rsplit("</think>", 1)[1].strip()
+    return text or "(the model returned nothing)"
 
 
 def agentci_project_states(ttl=5.0):
@@ -1162,8 +1295,14 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---------- routing ----------
     def do_GET(self):
-        if self.path in ("/", "/dashboard", "/index.html"):
+        if self.path.split("?", 1)[0] in ("/", "/dashboard", "/index.html"):
+            if not self._authorised():
+                self._deny()
+                return
             self._send_bytes(200, "text/html; charset=utf-8", DASHBOARD_HTML.encode())
+            return
+        if self.path.startswith("/_dash/") and not self._authorised():
+            self._deny()
             return
         if self.path == "/_dash/data":
             self._send_bytes(200, "application/json", json.dumps(dash_data()).encode())
@@ -1245,6 +1384,9 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/_dash/action":
             self._dash_action()
             return
+        if self.path.split("?", 1)[0] == "/_dash/agentci/chat":
+            self._agentci_chat()
+            return
         if self.path.split("?", 1)[0] == "/_dash/agentci/action":
             self._agentci_action()
             return
@@ -1260,6 +1402,54 @@ class Handler(BaseHTTPRequestHandler):
     def _is_local(self):
         return (self.client_address or ["?"])[0] in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
 
+    def _authorised(self):
+        """Loopback needs nothing; anything else needs the LAN token, as a
+        header or as ?t= on the first request (the page then keeps it)."""
+        if self._is_local():
+            return True
+        want = lan_token()
+        got = (self.headers.get("X-Gateway-Token") or "").strip()
+        if not got:
+            from urllib.parse import parse_qs
+            got = (parse_qs(urlparse(self.path).query).get("t") or [""])[0].strip()
+        return bool(want) and got == want
+
+    def _deny(self):
+        self._send_bytes(401, "application/json", json.dumps({
+            "error": "this gateway is published on the LAN; open it with the "
+                     "?t=<token> link from the machine that runs it"}).encode())
+
+    def _agentci_chat(self):
+        """Ask the local model about the pipeline, with the live state attached."""
+        if not self._authorised():
+            self._deny()
+            return
+        try:
+            length = int(self.headers.get("Content-Length", 0) or 0)
+            req = json.loads(self.rfile.read(length) or b"{}")
+        except (ValueError, json.JSONDecodeError):
+            self._send_bytes(400, "application/json",
+                             json.dumps({"error": "invalid JSON body"}).encode())
+            return
+        name, base_url = agentci_project_for(urlparse(self.path).query)
+        if base_url is None:
+            self._send_bytes(404, "application/json",
+                             json.dumps({"error": "unknown project"}).encode())
+            return
+        model = (req.get("model") or os.environ.get("GATEWAY_CHAT_MODEL")
+                 or get_override() or "qwen3.8:27b-64k")
+        try:
+            snap = chat_snapshot(base_url, name)
+            answer = chat_reply(model, snap, req.get("history") or [],
+                                str(req.get("message") or "").strip() or "How are we doing?")
+            self._send_bytes(200, "application/json",
+                             json.dumps({"reply": answer, "model": model}).encode())
+        except Exception as e:
+            self._send_bytes(200, "application/json", json.dumps(
+                {"reply": f"I could not reach the local model ({str(e)[:160]}). The live "
+                          f"state is still on this page.", "model": model,
+                 "error": True}).encode())
+
     def _agentci_action(self, target="/api/action"):
         """Proxy a pipeline control action (run/next/auto/resume/stop) to
         agent-ci. Same localhost-only rule as the gateway's own actions: these
@@ -1267,9 +1457,8 @@ class Handler(BaseHTTPRequestHandler):
         agent-ci additionally requires its X-Agent-CI header, which we set here
         — that header is its CSRF guard, and a browser on another origin cannot
         set it without a preflight we never grant."""
-        if not self._is_local():
-            self._send_bytes(403, "application/json",
-                             json.dumps({"error": "actions are localhost-only"}).encode())
+        if not self._authorised():
+            self._deny()
             return
         length = int(self.headers.get("Content-Length", 0) or 0)
         raw = self.rfile.read(length) or b"{}"
@@ -1293,9 +1482,9 @@ class Handler(BaseHTTPRequestHandler):
                              json.dumps({"detail": f"agent-ci unreachable: {e}"}).encode())
 
     def _dash_action(self):
-        # Actions (unload / delete / switch / pull / reset) mutate state — the gateway now
-        # listens on the LAN, so restrict these to localhost. Read-only dashboard/data stay open.
-        if not self._is_local():
+        # Actions (unload / delete / switch / pull / reset) mutate state — the gateway
+        # listens on the LAN, so these need loopback or the LAN token.
+        if not self._authorised():
             self._send_bytes(403, "application/json",
                              json.dumps({"error": "actions are localhost-only"}).encode())
             return
@@ -1801,7 +1990,19 @@ DASHBOARD_HTML = r"""<!doctype html>
   .acs.done{color:var(--ok);border-color:#265} .acs.now{color:var(--bg);background:var(--acc);
        border-color:var(--acc);font-weight:700}
   /* ---- agent-ci transcript ---- */
-  .acproj{margin:0 0 8px;display:flex;gap:8px;align-items:center}
+  .acask{border:1px solid var(--line);border-radius:8px;margin:0 0 10px;background:var(--panel)}
+.acaskhead{display:flex;gap:8px;align-items:center;padding:8px 12px}
+.acaskhead b{font-size:13px}.acaskhead .faint{flex:1;font-size:12px}
+.acasklog{max-height:320px;overflow-y:auto;padding:4px 12px 8px;display:flex;flex-direction:column;gap:8px}
+.acaskmsg{font-size:13.5px;line-height:1.5}
+.acaskmsg.user{opacity:.85}
+.acaskwho{display:block;font-size:11px;letter-spacing:.06em;text-transform:uppercase;opacity:.55;margin-bottom:2px}
+.acaskrow{display:flex;gap:8px;padding:0 12px 8px}
+.acaskrow input{flex:1;padding:9px 10px;border-radius:6px;border:1px solid var(--line);
+  background:var(--bg);color:var(--fg);font:inherit;font-size:14px}
+.acaskchips{display:flex;gap:6px;flex-wrap:wrap;padding:0 12px 10px}
+.acaskchips .btn{font-size:12px;padding:5px 9px}
+.acproj{margin:0 0 8px;display:flex;gap:8px;align-items:center}
 .acsteps{margin:6px 0 4px 18px;padding:0}
 .acch{cursor:pointer}
 .actaskp{border:1px solid var(--line,#333);border-radius:8px;padding:10px 12px;margin:8px 0}
@@ -1933,8 +2134,33 @@ DASHBOARD_HTML = r"""<!doctype html>
   .notecell:hover{color:var(--acc)}
   th[onclick]:hover{color:var(--fg)}
   .note{font-size:11.5px;color:var(--faint);margin-top:9px;max-width:620px}
-  @media(max-width:760px){aside{width:56px}.brand span,.navsec,nav a em{display:none}
-    nav a{justify-content:center;padding:9px 0}.sfoot{display:none}}
+  /* --- phone: one hand, one column, everything reachable --------------- */
+  @media(max-width:760px){
+    aside{width:56px}.brand span,.navsec,nav a em{display:none}
+    .content{padding:14px 12px 88px}
+    h1,.ptitle{font-size:19px}
+    .tiles{grid-template-columns:repeat(auto-fit,minmax(132px,1fr));gap:8px;margin-bottom:18px}
+    .cols2{grid-template-columns:1fr}
+    .acbub{max-width:100%}
+    .acbtns{position:fixed;left:56px;right:0;bottom:0;z-index:40;display:flex;gap:6px;
+      padding:8px 10px;background:var(--side);border-top:1px solid var(--line);overflow-x:auto}
+    .acbtns .btn{flex:none;padding:9px 12px;font-size:13px}
+    table{font-size:12.5px}
+    .sec{padding:10px 12px}
+    .acchain{overflow-x:auto;flex-wrap:nowrap;padding-bottom:6px}
+    .actaskp{padding:10px}
+    .acproj{flex-wrap:wrap}
+    .acproj select{max-width:100%}
+    .acactlog{max-height:180px}
+    /* a touch target is 44px, not 22 */
+    .btn,button,select,nav a{min-height:38px}
+  }
+  @media(max-width:430px){
+    aside{width:0;border:0}.content{padding:12px 10px 88px}
+    .acbtns{left:0}
+    .tiles{grid-template-columns:1fr 1fr}
+    .acnext{font-size:13.5px}
+  }
 </style></head><body>
 <div class="app">
 <aside>
@@ -1967,7 +2193,7 @@ const usd=n=>'$'+Number(n||0).toLocaleString(undefined,{minimumFractionDigits:2,
 const ktok=n=>{n=Number(n||0);return n>=1e6?(n/1e6).toFixed(2)+'M':n>=1e3?(n/1e3).toFixed(1)+'k':String(n);};
 const secs=ms=>{ms=Math.max(0,ms);const s=Math.floor(ms/1000);return Math.floor(s/60)+':'+String(s%60).padStart(2,'0');};
 const upt=s=>{const h=Math.floor(s/3600),m=Math.floor(s%3600/60);return (h?h+'h ':'')+m+'m';};
-const post=(action,extra)=>fetch('/_dash/action',{method:'POST',
+const post=(action,extra)=>fetch(withTok('/_dash/action'),{method:'POST',
   headers:{'Content-Type':'application/json'},body:JSON.stringify(Object.assign({action},extra||{}))});
 
 let D=null, page='overview', _if=[], _ifAt=0, _mctlSig='', _loglines=[];
@@ -2165,9 +2391,18 @@ function acDur(sec){sec=Math.max(0,Math.round(sec));
 // ---- multi-project: which agent-ci dashboard this page is looking at
 let _acProject=(()=>{try{return localStorage.getItem('acProject')||''}catch(e){return ''}})();
 let _acProjects=[];
+// the LAN token: taken from the ?t= the link carried, then remembered
+const TOK=(()=>{const u=new URL(location.href);const t=u.searchParams.get('t');
+  if(t){try{localStorage.setItem('gwToken',t)}catch(e){}
+    u.searchParams.delete('t');history.replaceState({},'',u.toString());return t}
+  try{return localStorage.getItem('gwToken')||''}catch(e){return ''}})();
+function withTok(path){
+  if(!TOK)return path;
+  return path+(path.includes('?')?'&':'?')+'t='+encodeURIComponent(TOK);
+}
 function acUrl(path){
-  if(!_acProject)return path;
-  return path+(path.includes('?')?'&':'?')+'project='+encodeURIComponent(_acProject);
+  const p=_acProject?path+(path.includes('?')?'&':'?')+'project='+encodeURIComponent(_acProject):path;
+  return withTok(p);
 }
 function acSetProject(name){
   _acProject=name||'';
@@ -2176,7 +2411,7 @@ function acSetProject(name){
   if(page==='agentci')PAGES.agentci.update();
 }
 async function acLoadProjects(){
-  try{ _acProjects=(await(await fetch('/_dash/agentci/projects',{cache:'no-store'})).json()).projects||[]; }
+  try{ _acProjects=(await(await fetch(withTok('/_dash/agentci/projects'),{cache:'no-store'})).json()).projects||[]; }
   catch(e){ _acProjects=[]; }
   if(_acProject && !_acProjects.some(p=>p.name===_acProject)) _acProject='';
   acRenderProjects();
@@ -2252,11 +2487,54 @@ function acTaskPanel(d){
   return h+'</div>';
 }
 
+// ---- ask the local model about this project
+let _acAskHist=[], _acAskBusy=false;
+function acAskToggle(){
+  const b=$('acaskbody'); if(!b)return;
+  b.hidden=!b.hidden;
+  $('acasktoggle').textContent=b.hidden?'open':'hide';
+  if(!b.hidden && !_acAskHist.length) acAsk('How are we doing right now?');
+}
+function acAskAdd(role,text){
+  _acAskHist.push({role,content:text});
+  const log=$('acasklog'); if(!log)return;
+  const who=role==='user'?'you':'local model';
+  log.insertAdjacentHTML('beforeend',
+    `<div class="acaskmsg ${role}"><span class="acaskwho">${who}</span>`+
+    `<div>${acEsc(text).replace(/\n/g,'<br>')}</div></div>`);
+  log.scrollTop=log.scrollHeight;
+}
+async function acAsk(preset){
+  if(_acAskBusy)return;
+  const input=$('acaskin');
+  const text=(preset||(input?input.value:'')||'').trim();
+  if(!text)return;
+  if(input && !preset)input.value='';
+  acAskAdd('user',text);
+  _acAskBusy=true; $('acasksend').textContent='…';
+  const log=$('acasklog');
+  log.insertAdjacentHTML('beforeend','<div class="acaskmsg pending" id="acaskpending">'+
+    '<span class="acaskwho">local model</span><div class="faint">reading the live state…</div></div>');
+  log.scrollTop=log.scrollHeight;
+  try{
+    const r=await fetch(acUrl('/_dash/agentci/chat'),{method:'POST',
+      headers:{'Content-Type':'application/json','X-Gateway-Token':TOK},
+      body:JSON.stringify({message:text,history:_acAskHist.slice(0,-1)})});
+    const b=await r.json();
+    document.getElementById('acaskpending')?.remove();
+    acAskAdd('assistant',b.reply||'(no answer)');
+  }catch(e){
+    document.getElementById('acaskpending')?.remove();
+    acAskAdd('assistant','I could not reach the gateway: '+e.message);
+  }
+  _acAskBusy=false; $('acasksend').textContent='ask';
+}
+
 async function acAct(action,task_id){
   const msg=$('acmsg'); msg.textContent='working…';
   try{
     const res=await fetch(acUrl('/_dash/agentci/action'),{method:'POST',
-      headers:{'Content-Type':'application/json'},
+      headers:{'Content-Type':'application/json','X-Gateway-Token':TOK},
       body:JSON.stringify(task_id?{action,task_id}:{action})});
     const b=await res.json();
     msg.textContent=(res.ok?'started: ':'refused: ')+(b.detail||JSON.stringify(b));
@@ -2493,7 +2771,7 @@ async function acApplyRoles(){
   if(!Object.keys(body).length){msg.textContent='no changes';return}
   try{
     const res=await fetch(acUrl('/_dash/agentci/roles'),{method:'POST',
-      headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+      headers:{'Content-Type':'application/json','X-Gateway-Token':TOK},body:JSON.stringify(body)});
     const b=await res.json();
     msg.textContent=b.detail||JSON.stringify(b);
     _acRoles=null; $('acroles').dataset.open='0';
@@ -2695,6 +2973,24 @@ function acRenderTranscript(tr){
 const PAGES={
 agentci:{title:'agent-ci',
  skel:()=>`<div class="acproj" id="acproj"></div>
+   <div class="acask" id="acask">
+     <div class="acaskhead"><b>Ask about this project</b>
+       <span class="faint">the local model, reading the live state</span>
+       <button class="btn" onclick="acAskToggle()" id="acasktoggle">open</button></div>
+     <div id="acaskbody" hidden>
+       <div id="acasklog" class="acasklog"></div>
+       <div class="acaskrow">
+         <input id="acaskin" placeholder="how are we doing?" autocomplete="off"
+                onkeydown="if(event.key==='Enter')acAsk()">
+         <button class="btn" onclick="acAsk()" id="acasksend">ask</button>
+       </div>
+       <div class="acaskchips">
+         <button class="btn" onclick="acAsk('How are we doing right now?')">status</button>
+         <button class="btn" onclick="acAsk('What is blocking us and what should I do about it?')">what is blocking us</button>
+         <button class="btn" onclick="acAsk('Is anything drifting or repeating that I should worry about?')">anything drifting</button>
+       </div>
+     </div>
+   </div>
    <div class="acbar" id="acbar"></div>
    <div id="acprog"></div>
    <div id="actask"></div>
@@ -2978,7 +3274,7 @@ async function refreshLib(force){
   if(_libLoading)return; _libLoading=true;
   const b=$('libbtn'); if(b)b.textContent='loading…';
   try{
-    const r=await(await fetch('/_dash/library'+(force?'?refresh=1':''),{cache:'no-store'})).json();
+    const r=await(await fetch(withTok('/_dash/library')+(force?'?refresh=1':''),{cache:'no-store'})).json();
     if(r.error)throw r.error;
     _lib=r.models||[];
     fillLib();
@@ -3027,7 +3323,7 @@ function resetUsage(){
   post('reset_usage').then(tick);
 }
 async function fetchLogs(){
-  try{ const r=await(await fetch('/_dash/logs',{cache:'no-store'})).json(); _loglines=r.lines||[]; }
+  try{ const r=await(await fetch(withTok('/_dash/logs'),{cache:'no-store'})).json(); _loglines=r.lines||[]; }
   catch(e){ _loglines=['(log fetch failed)']; }
   renderLogs();
 }
@@ -3060,7 +3356,7 @@ window.addEventListener('hashchange',setPage);
 
 async function tick(){
   let d;
-  try{ d=await(await fetch('/_dash/data',{cache:'no-store'})).json(); }
+  try{ d=await(await fetch(withTok('/_dash/data'),{cache:'no-store'})).json(); }
   catch(e){ $('sdot').className='dot'; $('sfoot').textContent='gateway unreachable'; return; }
   D=d;
   const g=d.gateway, ct=d.control||{};
