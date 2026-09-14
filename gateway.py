@@ -24,6 +24,7 @@ Pure Python 3 stdlib — no pip, no venv.
 import os
 import re
 import json
+import socket
 import sys
 import time
 from urllib.parse import urlparse, parse_qs
@@ -53,6 +54,7 @@ AGENT_CI_URL = os.environ.get("AGENT_CI_URL", "http://127.0.0.1:8765")
 # control actions travel with it, so anything that is not loopback must carry
 # a token. It lives beside this file (mode 600) and is created on first start.
 TOKEN_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "lan-token.txt")
+COOKIE_NAME = "gwtok"   # LAN token, replayed by the browser so refresh works
 
 
 def lan_token() -> str:
@@ -134,8 +136,14 @@ def agentci_project_for(query):
 
 
 def _strip_project(query):
+    """Drop the params that belong to the gateway, not to agent-ci: `project`
+    picks which agent-ci to talk to, and `t` is the gateway's own LAN token.
+    Forwarding either is wrong — agent-ci routes on the exact path+query, so a
+    stray param 404s the call, and a credential should never travel downstream.
+    """
     from urllib.parse import parse_qsl, urlencode
-    return urlencode([(k, v) for k, v in parse_qsl(query or "") if k != "project"])
+    return urlencode([(k, v) for k, v in parse_qsl(query or "")
+                      if k not in ("project", "t")])
 
 
 CHAT_SYSTEM = """\
@@ -383,7 +391,9 @@ _gen_lock = threading.Semaphore(1)
 _log_lock = threading.Lock()
 _recent = deque(maxlen=60)      # ring buffer of routing decisions for the dashboard
 _recent_lock = threading.Lock()
-_stats = {"total": 0, "fallbacks": 0, "errors": 0, "rerouted": 0}
+_proxy = deque(maxlen=80)       # ring buffer of PASSTHROUGH requests (embeddings,
+_proxy_lock = threading.Lock()  # /api/tags, pulls, non-chat /v1/*) for the dashboard
+_stats = {"total": 0, "fallbacks": 0, "errors": 0, "rerouted": 0, "proxied": 0}
 _started = time.time()
 _cache = {}                     # {key: (expires_at, value)} for shelled-out data
 _cache_lock = threading.Lock()
@@ -420,6 +430,16 @@ def log(*a):
 def record(entry):
     with _recent_lock:
         _recent.appendleft(entry)
+
+
+def record_proxy(entry):
+    """Passthrough traffic never enters the smart path, so it used to be
+    invisible: the Activity page sat empty while embeddings and /api/tags polls
+    flowed through. Kept in its own ring buffer so a burst of embed calls (the
+    history-RAG indexes in bulk) can't evict the routing decisions in _recent."""
+    with _proxy_lock:
+        _proxy.appendleft(entry)
+    _stats["proxied"] += 1
 
 
 def load_usage():
@@ -524,7 +544,39 @@ def extract_token_counts(buf):
     return (tin, tout, reason)
 
 
-def inflight_start(path, model, ptok, streaming, cap=0):
+def classify_source(ua: str, addr: str, path: str, has_tools: bool, requested: str) -> str:
+    """A short label for WHO opened this connection.
+
+    The activity view showed model and endpoint but never the caller, so a
+    /api/chat on the 27b could equally be the project dashboard's chat, the
+    history-RAG, Cline, or a stray curl -- and there was no way to tell which
+    of them was holding the generation mutex everything else queues behind.
+
+    Nothing here is authoritative: it reads the User-Agent, the endpoint and
+    the shape of the request. The raw agent and address travel alongside it so
+    the guess can always be checked rather than believed.
+    """
+    u = (ua or "").lower()
+    if "cline" in u or "vscode" in u or requested in MODEL_ALIASES:
+        return "Cline"
+    if "ollama" in u:
+        return "ollama client"
+    if "mozilla" in u or "chrome" in u or "safari" in u:
+        return "dashboard"
+    if "curl" in u or "wget" in u:
+        return "curl"
+    if has_tools:
+        # OpenHands drives the builder through an OpenAI-compatible client and
+        # is the only caller here that sends a tools array
+        return "agent (tools)"
+    if "openai" in u or "httpx" in u or "python" in u or "litellm" in u:
+        return "python client"
+    if not u:
+        return "unknown"
+    return (ua or "").split("/")[0][:24]
+
+
+def inflight_start(path, model, ptok, streaming, cap=0, source="", ua="", client=""):
     with _inflight_lock:
         _req_seq[0] += 1
         rid = _req_seq[0]
@@ -534,7 +586,8 @@ def inflight_start(path, model, ptok, streaming, cap=0):
         _inflight[rid] = {"id": rid, "path": path, "model": model, "tokens": ptok,
                           "stream": streaming, "phase": "queued", "start": now,
                           "last": now, "first_byte": None, "out": 0, "cap": cap,
-                          "stall_limit": stall_limit}
+                          "stall_limit": stall_limit,
+                          "source": source, "ua": ua, "client": client}
     return rid
 
 
@@ -579,7 +632,9 @@ def inflight_snapshot():
                         "elapsed_ms": int(elapsed * 1000), "stall_ms": int(stall * 1000),
                         "ttfb_ms": int(ttfb * 1000) if ttfb is not None else None,
                         "out": r["out"], "tps": tps, "cap": r.get("cap", 0),
-                        "aborted": r.get("aborted")})
+                        "aborted": r.get("aborted"),
+                        "source": r.get("source", ""), "ua": r.get("ua", ""),
+                        "client": r.get("client", "")})
     out.sort(key=lambda x: x["elapsed_ms"], reverse=True)
     return out
 
@@ -1282,6 +1337,7 @@ def dash_data():
         "usage": compute_savings(),
         "inflight": inflight_snapshot(),
         "recent": list(_recent),
+        "proxy": list(_proxy),
     }
 
 
@@ -1299,12 +1355,21 @@ class Handler(BaseHTTPRequestHandler):
             if not self._authorised():
                 self._deny()
                 return
-            self._send_bytes(200, "text/html; charset=utf-8", DASHBOARD_HTML.encode())
+            hdrs = None
+            if not self._is_local():
+                # ~400 days, the cap browsers clamp to. HttpOnly is safe: the
+                # page authenticates its own fetches from localStorage, so no
+                # script needs to read this back.
+                hdrs = [("Set-Cookie", "%s=%s; Path=/; Max-Age=34560000; "
+                                       "SameSite=Lax; HttpOnly"
+                         % (COOKIE_NAME, lan_token()))]
+            self._send_bytes(200, "text/html; charset=utf-8",
+                             dashboard_page(), hdrs)
             return
         if self.path.startswith("/_dash/") and not self._authorised():
             self._deny()
             return
-        if self.path == "/_dash/data":
+        if self.path.split("?", 1)[0] == "/_dash/data":
             self._send_bytes(200, "application/json", json.dumps(dash_data()).encode())
             return
         if self.path.startswith("/_dash/agentci"):
@@ -1330,6 +1395,7 @@ class Handler(BaseHTTPRequestHandler):
                        "/briefing": "/api/briefing",
                        "/tokens": "/api/tokens",
                        "/roles": "/api/roles",
+                       "/matrix": "/api/matrix",
                        "/task": "/api/task"}
             if sub not in allowed:
                 self._send_bytes(404, "application/json",
@@ -1340,16 +1406,26 @@ class Handler(BaseHTTPRequestHandler):
                      else "text/html; charset=utf-8" if sub == "/human_required"
                      else "application/json")
             try:
-                with urllib.request.urlopen(target, timeout=4) as r:
+                # 4 s was under the real cost: snoopy_frog's /api/matrix (88 tasks)
+                # takes 4-6 s while two builders load the box, so the call timed out
+                # constantly and the page below emptied its table (2026-09-12).
+                with urllib.request.urlopen(target, timeout=20) as r:
                     self._send_bytes(200, ctype, r.read())
             except Exception as e:
                 # agent-ci not running is the normal case, not an error worth
                 # breaking the dashboard over
+                # A failure answered 200 with {"offline": true}: indistinguishable
+                # from "there is no data" to every caller, which is how a timeout
+                # became an empty Stages table. 504 for a timeout, 502 for a dead
+                # upstream -- the page keeps what it has and says why.
+                timed_out = isinstance(e, (TimeoutError, socket.timeout)) or "timed out" in str(e)
+                code = 504 if timed_out else 502
                 body = (b"" if ctype.startswith("text/plain")
-                        else json.dumps({"offline": True, "error": str(e)}).encode())
-                self._send_bytes(200, ctype, body)
+                        else json.dumps({"offline": True, "error": str(e),
+                                         "timeout": timed_out}).encode())
+                self._send_bytes(code, ctype, body)
             return
-        if self.path == "/_dash/logs":
+        if self.path.split("?", 1)[0] == "/_dash/logs":
             self._send_bytes(200, "application/json",
                              json.dumps({"lines": tail_log()}).encode())
             return
@@ -1381,7 +1457,7 @@ class Handler(BaseHTTPRequestHandler):
         self._passthrough("DELETE")
 
     def do_POST(self):
-        if self.path == "/_dash/action":
+        if self.path.split("?", 1)[0] == "/_dash/action":
             self._dash_action()
             return
         if self.path.split("?", 1)[0] == "/_dash/agentci/chat":
@@ -1402,9 +1478,21 @@ class Handler(BaseHTTPRequestHandler):
     def _is_local(self):
         return (self.client_address or ["?"])[0] in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
 
+    def _cookie_token(self):
+        """The token as the browser replays it. token_urlsafe() output needs no
+        unquoting, so a plain split is enough."""
+        for part in (self.headers.get("Cookie") or "").split(";"):
+            key, _, val = part.strip().partition("=")
+            if key == COOKIE_NAME:
+                return val.strip()
+        return ""
+
     def _authorised(self):
-        """Loopback needs nothing; anything else needs the LAN token, as a
-        header or as ?t= on the first request (the page then keeps it)."""
+        """Loopback needs nothing. Anything else needs the LAN token as a
+        header, as ?t= on the first request, or as the cookie set from that
+        first request. The cookie is what survives a refresh: the page strips
+        ?t= from the URL, and localStorage cannot authenticate the document
+        request itself — only the fetches that run after it loads."""
         if self._is_local():
             return True
         want = lan_token()
@@ -1412,6 +1500,8 @@ class Handler(BaseHTTPRequestHandler):
         if not got:
             from urllib.parse import parse_qs
             got = (parse_qs(urlparse(self.path).query).get("t") or [""])[0].strip()
+        if not got:
+            got = self._cookie_token()
         return bool(want) and got == want
 
     def _deny(self):
@@ -1586,6 +1676,20 @@ class Handler(BaseHTTPRequestHandler):
     def _passthrough(self, method):
         length = int(self.headers.get("Content-Length", 0) or 0)
         payload = self.rfile.read(length) if length else None
+        t0 = time.monotonic()
+        path = self.path.split("?", 1)[0]
+        model = ""
+        if payload:
+            try:
+                model = (json.loads(payload) or {}).get("model", "") or ""
+            except Exception:
+                model = ""
+
+        def _rec(status, nbytes=0):
+            record_proxy({"t": _now(), "method": method, "path": path,
+                          "model": model, "status": status, "bytes": nbytes,
+                          "ms": int((time.monotonic() - t0) * 1000)})
+
         try:
             req = urllib.request.Request(UPSTREAM + self.path, data=payload, method=method)
             for h in ("Content-Type", "Accept"):
@@ -1593,9 +1697,12 @@ class Handler(BaseHTTPRequestHandler):
                     req.add_header(h, self.headers[h])
             resp = urllib.request.urlopen(req, timeout=READ_TIMEOUT_NONSTREAM)
         except urllib.error.HTTPError as e:
-            self._send_bytes(e.code, e.headers.get_content_type() or "application/json", e.read())
+            body = e.read()
+            _rec(str(e.code), len(body))
+            self._send_bytes(e.code, e.headers.get_content_type() or "application/json", body)
             return
         except Exception as e:
+            _rec("FAILED")
             self._send_bytes(502, "application/json",
                              json.dumps({"error": f"gateway upstream: {e}"}).encode())
             return
@@ -1603,12 +1710,15 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", resp.headers.get_content_type() or "application/json")
         self.send_header("Connection", "close")
         self.end_headers()
+        nbytes = 0
         while True:
             chunk = resp.read(8192)
             if not chunk:
                 break
+            nbytes += len(chunk)
             self.wfile.write(chunk)
             self.wfile.flush()
+        _rec("ok" if resp.status == 200 else str(resp.status), nbytes)
         self.close_connection = True
 
     # ---------- the smart path ----------
@@ -1714,7 +1824,11 @@ class Handler(BaseHTTPRequestHandler):
         read_timeout = READ_TIMEOUT_STREAM if streaming else READ_TIMEOUT_NONSTREAM
         t0 = time.monotonic()
         _stats["total"] += 1
-        rid = inflight_start(self.path, model, ptok, streaming, eff_cap)
+        _ua = self.headers.get("User-Agent", "") or ""
+        _client = (self.client_address[0] if self.client_address else "") or ""
+        _src = classify_source(_ua, _client, self.path, bool(body.get("tools")), requested)
+        rid = inflight_start(self.path, model, ptok, streaming, eff_cap,
+                             source=_src, ua=_ua[:160], client=_client)
 
         # inflight_end() is guaranteed by the finally below. Without it, any exit path
         # that skips the explicit cleanup — a client disconnect while we send response
@@ -1772,6 +1886,7 @@ class Handler(BaseHTTPRequestHandler):
                                     "model": m, "tokens": ptok, "in": 0, "out": 0, "ctx": ctx,
                                     "stream": streaming, "why": why,
                                     "fallback": m != model, "status": "FAILED",
+                                    "source": _src, "ua": _ua[:160], "client": _client,
                                     "ms": int((time.monotonic() - t0) * 1000)})
                             msg = f"gateway: all models failed, last {m}: {e}"
                             err = ({"error": {"message": msg, "type": "upstream_error"}}
@@ -1852,16 +1967,19 @@ class Handler(BaseHTTPRequestHandler):
                             "cap_kind": cap_kind, "why": why,
                             "stream": streaming, "fallback": fell_back, "status": status,
                             "cap": eff_cap, "done_reason": done_reason, "capped": capped,
+                            "source": _src, "ua": _ua[:160], "client": _client,
                             "ms": int((time.monotonic() - t0) * 1000)})
                     return
         finally:
             inflight_end(rid)
 
-    def _send_bytes(self, code, ctype, data):
+    def _send_bytes(self, code, ctype, data, extra_headers=None):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Connection", "close")
+        for _k, _v in (extra_headers or ()):
+            self.send_header(_k, _v)
         self.end_headers()
         try:
             self.wfile.write(data)
@@ -1875,6 +1993,37 @@ def _now():
 
 
 # ------------------------------ dashboard page -------------------------------
+#: Optional on-disk copy of the page, for editing the dashboard without
+#: restarting the service. The UI is a 1800-line string constant compiled into
+#: this module, so every CSS tweak used to cost a systemctl restart -- which
+#: also kills any generation in flight, because this process is the model proxy
+#: as well as the dashboard. That made small UI work disproportionately
+#: expensive and, worse, unsafe to do while the pipeline was building.
+#:
+#: If dashboard.html exists beside this file it is read PER REQUEST and served
+#: instead. Edit it, refresh the browser, done. Delete it to fall back to the
+#: constant. It is deliberately not created automatically: the constant stays
+#: the source of truth, and `--dump-ui` writes the file when you want to start.
+UI_OVERRIDE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dashboard.html")
+
+
+def dashboard_page() -> bytes:
+    """The page, from disk when an override exists, else the compiled-in copy.
+
+    Never raises: a half-written override during an edit must not take the
+    dashboard down, so a read failure falls back to the constant.
+    """
+    try:
+        if os.path.isfile(UI_OVERRIDE):
+            with open(UI_OVERRIDE, "rb") as fh:
+                body = fh.read()
+            if body.strip():
+                return body
+    except OSError as e:
+        log(f"[ui] override unreadable, serving the built-in page: {e}")
+    return DASHBOARD_HTML.encode()
+
+
 DASHBOARD_HTML = r"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -1964,11 +2113,96 @@ DASHBOARD_HTML = r"""<!doctype html>
   .acchain{display:flex;align-items:center;gap:4px;flex-wrap:wrap;
            font-size:11.5px;margin:0 0 12px;font-variant-numeric:tabular-nums}
   .acch{padding:1px 7px;border-radius:999px;border:1px solid var(--line);white-space:nowrap}
+  /* who opened the connection: a guess from the User-Agent, so it is styled as
+     a quiet label rather than a fact. The tooltip carries the raw agent. */
+  .srcchip,.ifsrc{font-size:10.5px;padding:1px 6px;border-radius:999px;
+                  border:1px solid var(--line2);color:var(--dim);white-space:nowrap}
+  .ifsrc{margin-left:6px}
   .acch.p{color:var(--ok);border-color:#264}
   .acch.r{color:var(--bg);background:var(--acc);border-color:var(--acc);
           font-weight:700;animation:p 1.2s infinite}
   .acch.e{color:var(--blue);border-color:#2b4a6b}
   .acch.b{color:var(--faint)}
+  /* ---- the stage matrix ------------------------------------------------ */
+  .mxsec{margin:0 0 14px}
+  .mxtitle{display:flex;align-items:center;gap:8px;font-weight:600;margin:0 0 9px}
+  .mxtitle .dim{font-weight:400;font-size:12px}
+  .mxref{margin-left:auto;font-size:11px;padding:3px 9px}
+  .mx{width:100%;border-collapse:collapse;font-size:11.5px;
+      font-variant-numeric:tabular-nums}
+  /* The header sticks to the TABLE'S OWN scroll box, not the page. Sticking to
+     the viewport only works while the page is the scroller, and this table is
+     long enough that it needs to scroll inside a fixed height -- otherwise the
+     header is gone by the third screen of tasks, which is exactly when the
+     column you are reading stops being identifiable. */
+  .mxwrap{max-height:62vh;overflow:auto;border:1px solid var(--line);border-radius:8px}
+  .mx th{position:sticky;top:0;background:var(--panel);text-align:left;
+         padding:5px 7px;border-bottom:1px solid var(--line);font-weight:600;
+         white-space:nowrap;z-index:3;
+         /* a sticky cell has no border of its own once it detaches */
+         box-shadow:inset 0 -1px 0 var(--line)}
+  /* the totals stay in view at the bottom for the same reason */
+  .mx tfoot td{position:sticky;bottom:0;background:var(--panel);z-index:3;
+               border-top:1px solid var(--line);font-weight:600;padding:5px 7px;
+               box-shadow:inset 0 1px 0 var(--line)}
+  .mxsum td{color:var(--fg)}
+  /* filters */
+  .mxf{display:flex;align-items:center;gap:7px;flex-wrap:wrap;margin:0 0 8px}
+  .mxfi{flex:1;min-width:150px;max-width:280px}
+  .mxfi,.mxfs{background:var(--bg);color:var(--fg);border:1px solid var(--line);
+              border-radius:6px;padding:4px 8px;font-size:11.5px}
+  .mxcount{font-size:11px;margin-left:auto}
+  .mxfx{font-size:11px;padding:3px 9px}
+  /* multi-select filters: a <details> whose panel lists checkboxes */
+  .mxms{position:relative}
+  .mxms>summary{list-style:none;cursor:pointer;user-select:none;white-space:nowrap}
+  .mxms>summary::-webkit-details-marker{display:none}
+  .mxms>summary.on{border-color:var(--acc,#58a6ff);color:var(--fg)}
+  .mxmsp{position:absolute;z-index:20;top:calc(100% + 4px);left:0;min-width:190px;max-height:320px;
+         overflow:auto;background:var(--panel);border:1px solid var(--line);border-radius:8px;
+         padding:6px;box-shadow:0 8px 24px rgba(0,0,0,.35)}
+  .mxmsp label{display:flex;align-items:center;gap:7px;padding:4px 6px;border-radius:5px;
+               font-size:11.5px;cursor:pointer;white-space:nowrap}
+  .mxmsp label:hover{background:rgba(255,255,255,.05)}
+  .mx th.num{text-align:right}
+  .mxh{cursor:pointer} .mxh:hover{color:var(--fg)}
+  .mxavg{font-weight:400;font-size:10px;color:var(--faint)}
+  .mxu{font-weight:400;color:var(--faint)}
+  .mx td{padding:4px 7px;border-bottom:1px solid var(--line2)}
+  .mxrow{cursor:pointer}
+  .mxid{color:var(--fg)} .mxrow:hover .mxid{text-decoration:underline}
+  .acrow{cursor:pointer} .acrow:hover td{background:rgba(255,255,255,.04)}
+  .acrow:hover .acid{text-decoration:underline}
+  .mxtot{font-weight:600}
+  .mxcost{color:var(--purple,#a371f7)}
+  /* Heat is per COLUMN. A gate is ~14 min and a review ~1 min, so a single
+     scale across the table would paint every gate red and say nothing. */
+  .mxc.mx-mild{background:rgba(88,166,255,.07)}
+  .mxc.mx-warm{background:rgba(210,153,34,.14)}
+  .mxc.mx-hot{background:rgba(248,81,73,.16)}
+  /* the running stage: moving stripes, so "it is working" reads at a glance
+     and a stalled cell is obvious because the number stops climbing */
+  .mxc.mxlive{color:var(--bg);font-weight:700;position:relative;
+    background:repeating-linear-gradient(45deg,var(--acc),var(--acc) 6px,
+      color-mix(in srgb,var(--acc) 78%,#000) 6px,
+      color-mix(in srgb,var(--acc) 78%,#000) 12px);
+    background-size:200% 100%;animation:mxflow 1.1s linear infinite}
+  @keyframes mxflow{from{background-position:0 0}to{background-position:34px 0}}
+  .mxspin{display:inline-block;width:6px;height:6px;border-radius:50%;
+          background:var(--bg);margin-right:6px;vertical-align:middle;
+          animation:p 1s infinite}
+  .mxs{font-size:10px;padding:1px 6px;border-radius:999px;border:1px solid var(--line2);
+       color:var(--dim);white-space:nowrap}
+  .mxs.passed{color:var(--ok);border-color:#264}
+  .mxs.running{color:var(--bg);background:var(--acc);border-color:var(--acc);font-weight:700}
+  .mxs.stalled,.mxs.unmerged{color:var(--bad);border-color:#622}
+  .mxs.pending{color:var(--blue);border-color:#2b4a6b}
+  .mxr{font-size:10px;padding:1px 6px;border-radius:999px;border:1px solid var(--line2);
+       white-space:nowrap}
+  .mxr.ok{color:var(--ok);border-color:#264}
+  .mxr.esc{color:var(--purple,#a371f7);border-color:#4a3a6b}
+  .mxr.warn{color:var(--warn,#d29922);border-color:#5a4a1a}
+  .mxrow:hover td{background:rgba(255,255,255,.03)}
   .acbrief{border:1px solid var(--line);border-radius:8px;background:var(--panel);
            margin:0 0 14px;overflow:hidden}
   .acbriefbar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:9px 12px}
@@ -2147,7 +2381,34 @@ DASHBOARD_HTML = r"""<!doctype html>
     .acbtns .btn{flex:none;padding:9px 12px;font-size:13px}
     table{font-size:12.5px}
     .sec{padding:10px 12px}
-    .acchain{overflow-x:auto;flex-wrap:nowrap;padding-bottom:6px}
+    /* ~50 tasks in one nowrap row meant turning the handset sideways to see
+       the journey at all. Wrap it into a grid: dependency order still reads
+       left-to-right then down, and the whole run fits in portrait. The arrows
+       go -- they only carry meaning on a single line, and between wrapped rows
+       they point at the wrong neighbour. */
+    /* a stage matrix is wide by nature. Let IT scroll, so the page body
+       never does -- a horizontally scrolling page loses the row you were
+       reading. The task column stays pinned so a scrolled row is still named. */
+    .mxsec{overflow:visible}
+    .mxwrap{max-height:70vh}
+    .mx{min-width:720px}
+    /* The filters are the only way to find a task on a phone, where the table
+       itself has to scroll. They were laid out for a wide row: the search box
+       took the space and the two selects fell off the edge with the count
+       pushed away by margin-left:auto. Two rows, full width, nothing hidden. */
+    .mxf{display:grid;grid-template-columns:1fr 1fr;gap:6px;align-items:center}
+    .mxfi{grid-column:1 / -1;max-width:none;min-width:0;width:100%}
+    .mxfs{width:100%;min-width:0}
+    .mxcount{grid-column:1;margin-left:0;font-size:11px}
+    .mxfx{grid-column:2;justify-self:end}
+    /* a touch target is 44px, not 22 */
+    .mxfi,.mxfs,.mxfx{min-height:36px}
+    .mx td.mxid,.mx th:first-child{position:sticky;left:0;background:var(--panel);z-index:1}
+    .acchain{display:grid;grid-template-columns:repeat(auto-fill,minmax(54px,1fr));
+             gap:5px;overflow:visible;padding-bottom:0}
+    .acchain>.faint{display:none}
+    /* the chip is the tap target now, so give it something to tap */
+    .acch{padding:7px 3px;text-align:center;font-size:11px}
     .actaskp{padding:10px}
     .acproj{flex-wrap:wrap}
     .acproj select{max-width:100%}
@@ -2156,10 +2417,30 @@ DASHBOARD_HTML = r"""<!doctype html>
     .btn,button,select,nav a{min-height:38px}
   }
   @media(max-width:430px){
-    aside{width:0;border:0}.content{padding:12px 10px 88px}
+    /* The sidebar becomes a horizontal bar across the top. It used to be
+       width:0 with its children neither hidden nor clipped, so the icon rail
+       overflowed onto the content and nothing was left to navigate with. */
+    .app{flex-direction:column}
+    aside{width:100%;height:auto;position:sticky;top:0;z-index:30;
+      flex-direction:row;align-items:center;gap:6px;padding:5px 8px;
+      border-right:0;border-bottom:1px solid var(--line)}
+    .brand,.navsec{display:none}
+    nav{flex-direction:row;flex:1;min-width:0;gap:4px;padding:0;
+      overflow-x:auto;scrollbar-width:none}
+    nav::-webkit-scrollbar{display:none}
+    nav a{flex:none;padding:7px 11px;min-height:40px;border-left:0;
+      border-bottom:2px solid transparent;border-radius:7px}
+    /* the 760px rule hides these; a bar has room for words */
+    nav a em{display:inline;font-style:normal;font-size:12.5px}
+    nav a.on{border-left-color:transparent;border-bottom-color:var(--acc)}
+    .sfoot{flex:none;margin:0;padding:0 4px;border-top:0;font-size:11px;
+      white-space:nowrap}
+    .content{padding:12px 10px 88px}
     .acbtns{left:0}
     .tiles{grid-template-columns:1fr 1fr}
     .acnext{font-size:13.5px}
+    /* wide tables scroll inside their own box instead of stretching the page */
+    .sec>table{display:block;width:100%;overflow-x:auto}
   }
 </style></head><body>
 <div class="app">
@@ -2224,6 +2505,7 @@ function renderInflight(){
     }
     return `<div class="ifrow ${sev}"><div class="ifmain"><span class="iftime mono">${secs(e)}</span>
       <span class="ifmodel mono">${esc(r.model)}<span class="dim"> · ${esc(r.path)}</span></span>
+      ${r.source?`<span class="ifsrc" title="${esc(r.ua||'no user-agent')}${r.client?' — from '+esc(r.client):''}">${esc(r.source)}</span>`:''}
       <span class="ifmeta">${prog}</span>${badge}
       <button class="ifx" title="clear tracker row (does not kill a live generation)"
         onclick="post('clear_inflight',{id:${r.id}}).then(tick)">✕</button></div>${tbar}</div>`;
@@ -2254,12 +2536,26 @@ function recentRows(list,limit){
     const capbadge=r.capped?` <span class="chip bad" title="${r.cap_kind==='context'?'prompt filled the context window — no room left to reply':r.cap_kind==='output'?'hit the output cap ('+fmt(r.cap)+' tokens)':'stopped at length'}">capped: ${esc(r.cap_kind||'length')}</span>`:'';
     const whybadge=r.why?` <span class="chip warn" title="the selected model lacks a capability this request needs (${esc(r.why)}) — the gateway rerouted it to a capable model">needs ${esc(r.why)}</span>`:'';
     const tok=(r.in!=null&&r.out!=null&&(r.in||r.out))?`${ktok(r.in)} <span class="faint">→</span> ${ktok(r.out)}`:`~${ktok(r.tokens)}`;
-    return `<tr><td class="mono dim">${esc(r.t)}</td><td class="mono wrap">${served}${whybadge}${capbadge}</td>
+    const src=r.source?`<span class="srcchip" title="${esc(r.ua||'no user-agent')}${r.client?' — from '+esc(r.client):''}">${esc(r.source)}</span>`:'<span class="faint">—</span>';
+    return `<tr><td class="mono dim">${esc(r.t)}</td><td>${src}</td><td class="mono wrap">${served}${whybadge}${capbadge}</td>
       <td class="num mono">${tok}</td><td class="num mono dim">${ktok(r.ctx)}</td>
       <td>${statusCell(r.status)}</td><td class="num dim">${fmt(r.ms)}</td></tr>`;
-  }).join('')||`<tr><td colspan="6" class="idle">no requests yet</td></tr>`;
+  }).join('')||`<tr><td colspan="7" class="idle">no requests yet</td></tr>`;
 }
-const RECENT_HEAD=`<tr><th>Time</th><th>Model (requested → served)</th><th class="num">Tokens in → out</th><th class="num">ctx</th><th>Status</th><th class="num">ms</th></tr>`;
+const RECENT_HEAD=`<tr><th>Time</th><th>Source</th><th>Model (requested → served)</th><th class="num">Tokens in → out</th><th class="num">ctx</th><th>Status</th><th class="num">ms</th></tr>`;
+
+/* passthrough traffic: embeddings, /api/tags, pulls, non-chat /v1/*. It skips
+   context sizing and failover, so there is no ctx or requested->served story. */
+const PROXY_HEAD=`<tr><th>Time</th><th>Request</th><th>Model</th><th class="num">Bytes</th><th>Status</th><th class="num">ms</th></tr>`;
+function proxyRows(list,limit){
+  return (list||[]).slice(0,limit||1e9).map(r=>
+    `<tr><td class="mono dim">${esc(r.t)}</td>
+      <td class="mono wrap"><span class="faint">${esc(r.method)}</span> ${esc(r.path)}</td>
+      <td class="mono wrap dim">${r.model?esc(r.model):'—'}</td>
+      <td class="num mono dim">${fmt(r.bytes)}</td>
+      <td>${statusCell(r.status)}</td><td class="num dim">${fmt(r.ms)}</td></tr>`
+  ).join('')||`<tr><td colspan="6" class="idle">no passthrough traffic yet</td></tr>`;
+}
 
 /* the effective failover path: primary -> fallbacks, with each model's capabilities */
 function routeStrip(rt){
@@ -2414,6 +2710,14 @@ async function acLoadProjects(){
   try{ _acProjects=(await(await fetch(withTok('/_dash/agentci/projects'),{cache:'no-store'})).json()).projects||[]; }
   catch(e){ _acProjects=[]; }
   if(_acProject && !_acProjects.some(p=>p.name===_acProject)) _acProject='';
+  // With two projects the page opened on the first one by name, which was the
+  // finished one: every filter offered "passed" and nothing else, and the
+  // reader's own project was one click away and easy to miss (2026-09-11).
+  if(!_acProject && _acProjects.length>1){
+    const busy=_acProjects.find(p=>p.online&&p.task)
+            || _acProjects.find(p=>p.online&&p.human_required);
+    if(busy) _acProject=busy.name;
+  }
   acRenderProjects();
 }
 function acRenderProjects(){
@@ -2440,6 +2744,9 @@ async function acOpenTask(id){
   catch(e){ el.innerHTML='<div class="actaskp s-bad">could not load '+acEsc(id)+'</div>'; return; }
   if(!d||d.detail){ el.innerHTML='<div class="actaskp s-bad">'+acEsc((d&&d.detail)||'unknown task')+'</div>'; return; }
   el.innerHTML=acTaskPanel(d);
+  // the panel lives above the stage matrix, so opening a row from further down
+  // the table used to render it off-screen and read as "nothing happened"
+  try{ el.scrollIntoView({behavior:'smooth',block:'nearest'}); }catch(e){}
 }
 function acTaskPanel(d){
   const sp=d.spec||{};
@@ -2675,20 +2982,69 @@ function acFinalizer(x){
   return att;
 }
 
+/* The Tasks table's own state filter. The Stages table's filter lists only the
+   states of tasks that have RUN, so ELIGIBLE and BLOCKED -- the ones a reader
+   asks for ("what is waiting?") -- could never appear in it (2026-09-11). */
+function acTaskFLoad(){
+  try{ const f=JSON.parse(localStorage.getItem('acTaskF')||'null');
+       if(Array.isArray(f)) return f; }catch(e){}
+  return [];
+}
+let _acTaskF=acTaskFLoad();
+function acTaskRedraw(){
+  // from the status we already hold: waiting for the next 3 s poll left the
+  // table showing every row while the reader had just ticked a state
+  if(_acStatus) acSet('actasks',acTasks(_acStatus));
+  else if(page==='agentci'&&D) PAGES.agentci.update();
+}
+function acTaskToggle(v,on){
+  const s=new Set(_acTaskF); if(on)s.add(v); else s.delete(v);
+  _acTaskF=[...s];
+  try{localStorage.setItem('acTaskF',JSON.stringify(_acTaskF))}catch(e){}
+  acTaskRedraw();
+}
+function acTaskClear(){
+  _acTaskF=[];
+  try{localStorage.setItem('acTaskF','[]')}catch(e){}
+  acTaskRedraw();
+}
+// the same <details> + checkboxes control as the Stages filter, its own state
+function acTaskMenu(states){
+  const el=$('acts-state'); if(!el) return;
+  const sel=new Set(_acTaskF);
+  const all=Array.from(new Set(states.concat([...sel])));
+  const ord={RUNNING:0,ELIGIBLE:1,BLOCKED:2,PASSED:3};
+  all.sort((a,b)=>(ord[a]??9)-(ord[b]??9)||String(a).localeCompare(b));
+  const sum=!sel.size?'state: all':sel.size<=2?`state: ${[...sel].join(', ')}`:`state: ${sel.size} selected`;
+  const html=`<summary class="mxfs${sel.size?' on':''}">${acEsc(sum)} ▾</summary><div class="mxmsp">`+
+    all.map(v=>`<label><input type="checkbox" value="${acEsc(v)}"${sel.has(v)?' checked':''}`+
+      ` onchange="acTaskToggle(this.value,this.checked)"> `+
+      `<span class="mxs ${acEsc(v)}">${acEsc(v)}</span></label>`).join('')+'</div>';
+  if(el._html===html) return;
+  if(el.open){ const s=el.querySelector('summary');
+    if(s){ s.textContent=sum+' ▾'; s.className='mxfs'+(sel.size?' on':''); } return; }
+  el.innerHTML=html; el._html=html;
+}
 function acTasks(st){
   if(st.tasks_error)return `<div class="s-bad wrap">${acEsc(st.tasks_error)}</div>`;
   const t=st.tasks||[];
   if(!t.length)return '<span class="dim">no tasks defined</span>';
-  $('actn').textContent=t.length;
   const runId=st.active_run&&st.active_run.task_id;
   const order={RUNNING:0,ELIGIBLE:1,BLOCKED:2,PASSED:3};
-  const rows=t.map(x=>({...x,state:x.id===runId?'RUNNING':x.state}))
+  const all=t.map(x=>({...x,state:x.id===runId?'RUNNING':x.state}))
     .sort((a,b)=>(order[a.state]??4)-(order[b.state]??4)||a.id.localeCompare(b.id));
+  acTaskMenu(all.map(x=>x.state));
+  const fs=new Set(_acTaskF);
+  const rows=fs.size?all.filter(x=>fs.has(x.state)):all;
+  $('actn').textContent=fs.size?`${rows.length} of ${all.length}`:all.length;
+  const cl=$('actsx'); if(cl)cl.hidden=!fs.size;
+  if(!rows.length)return '<span class="dim">no task in this state</span>';
   return '<table>'+rows.map(x=>{
     const cls={PASSED:'s-ok',ELIGIBLE:'s-acc',BLOCKED:'faint',RUNNING:'s-warn'}[x.state]||'';
     const mark=x.state==='RUNNING'?'▶ ':'';
-    return `<tr><td class="mono ${cls}">${mark}${acEsc(x.state)}</td>`+
-      `<td class="mono">${acEsc(x.id)}</td><td class="wrap">${acEsc(x.title)}</td>`+
+    return `<tr class="acrow" title="click for the task page" `+
+      `onclick="acOpenTask('${acEsc(x.id)}')"><td class="mono ${cls}">${mark}${acEsc(x.state)}</td>`+
+      `<td class="mono acid">${acEsc(x.id)}</td><td class="wrap">${acEsc(x.title)}</td>`+
       `<td class="dim mono">${(x.depends_on||[]).map(acEsc).join(', ')}</td>`+
       `<td class="mono">${acFinalizer(x)}</td></tr>`;
   }).join('')+'</table>';
@@ -2788,10 +3144,18 @@ const AC_WHO={builder:{cls:'b',ini:'B',name:'Builder'},
 let _acOpen={};
 
 function acOffline(){
-  $('acbar').innerHTML='<span class="chip">agent-ci not running</span>';
-  ['acnext','acstep','acact','acbtns','acmsg'].forEach(i=>{const e=$(i);if(e)e.innerHTML=''});
-  ['acgates','actasks'].forEach(i=>{const e=$(i);if(e)e.innerHTML='<span class="dim">—</span>'});
+  // Every panel below remembers the markup it last showed -- acSet by string,
+  // the transcript by _acSig -- so writing this notice straight into them
+  // would outlive the outage: agent-ci coming back with the state it went
+  // down in would render markup equal to what the cache still claims is on
+  // screen, and the panel would sit on "not running" forever. Go through the
+  // same door the renderer uses, and drop the transcript's signature.
+  acSet('acbar','<span class="chip">agent-ci not running</span>');
+  ['acnext','acstep','acact','acbtns'].forEach(i=>acSet(i,''));
+  const m=$('acmsg'); if(m)m.innerHTML='';
+  ['acgates','actasks'].forEach(i=>acSet(i,'<span class="dim">—</span>'));
   $('accnt').textContent='';
+  _acSig='';
   $('acchat').innerHTML='<div class="dim">Start it with '+
     '<code class="mono">agent-ci dashboard</code> to see the Builder/Reviewer exchange here.</div>';
 }
@@ -2910,23 +3274,343 @@ function acRow(r,runId){
 }
 
 let _acSig='';
+// Rewriting a panel's innerHTML throws away whatever the reader was doing
+// inside it, and the poll below rewrote all of them every 3 s whether or not
+// anything had changed. On a phone the task chain and the wide tables are
+// horizontal scrollers: swiping one to the last task lasted until the next
+// tick dragged it back to the first. Write only when the markup actually
+// differs -- which on a quiet run is almost never -- and carry the scroll
+// offsets across the writes that do happen.
+function acSet(id,html){
+  const el=$(id); if(!el||el._achtml===html)return;
+  const sel='.acchain,table';
+  const own=[el.scrollLeft,el.scrollTop];
+  const inner=[...el.querySelectorAll(sel)].map(n=>[n.scrollLeft,n.scrollTop]);
+  el.innerHTML=html; el._achtml=html;
+  el.scrollLeft=own[0]; el.scrollTop=own[1];
+  el.querySelectorAll(sel).forEach((n,i)=>{const p=inner[i];
+    if(p){n.scrollLeft=p[0];n.scrollTop=p[1]}});
+}
+/* ---------- the stage matrix: one row per task, one column per stage ------- */
+/* Jenkins' stage view answers "which step is slow and which step broke" at a
+   glance, and nothing here did: the chain shows state but no time, the task
+   table shows time but no stages. This is that view, plus the two columns a
+   Jenkins job never needs -- how the task was RESOLVED (local, escalated, or
+   the builder wrote nothing at all) and what is still ahead of the queue. */
+let _acMatrix=null, _acMatrixAt=0, _acMxSort={k:'id',d:1};
+/* The filters survive a reload: they are the reader's own view of the table,
+   and a page that forgets them on every visit gets them re-typed on every visit. */
+function acMxLoad(){
+  try{ const f=JSON.parse(localStorage.getItem('acMxF')||'null');
+       if(f) return {q:String(f.q||''),state:[].concat(f.state||[]),res:[].concat(f.res||[])}; }catch(e){}
+  return {q:'',state:[],res:[]};
+}
+function acMxSave(){ try{ localStorage.setItem('acMxF',JSON.stringify(_acMxF)); }catch(e){} }
+let _acMxF=acMxLoad();
+
+function acFmtDur(sec){
+  if(!sec) return '';
+  if(sec < 60) return Math.round(sec)+'s';
+  if(sec < 3600) return (sec/60).toFixed(1)+'m';
+  return (sec/3600).toFixed(1)+'h';
+}
+/* A column is read DOWN, so its unit has to be the same all the way down.
+   Switching per value (2.1m next to 1.3h) is what a log line does, and it
+   forces arithmetic on every comparison -- which is the one thing this table
+   exists to remove. One unit per column, chosen from that column's largest
+   value, named once in the header. */
+/* Spelled `min` and `hr`, never `m` and `h`. This table carries durations AND
+   token counts, where M means millions -- so a single-letter `m` next to a
+   `2.6M` is read as millions by anyone scanning, and was. Case is not a safe
+   way to tell two units apart. */
+function acUnitFor(max){
+  if(!max) return {div:1, sfx:'', dp:0};
+  if(max < 90) return {div:1, sfx:'sec', dp:0};
+  if(max < 5400) return {div:60, sfx:'min', dp:1};
+  return {div:3600, sfx:'hr', dp:1};
+}
+function acTok(n){
+  if(!n) return '';
+  if(n >= 1e6) return (n/1e6).toFixed(1)+'M tok';
+  if(n >= 1e3) return Math.round(n/1e3)+'k tok';
+  return n+' tok';
+}
+function acInUnit(sec,u){
+  if(!sec) return '';
+  return (sec/u.div).toFixed(u.dp);
+}
+/* Cell shading is RELATIVE TO THE COLUMN, not to the row: stages have wildly
+   different natural costs (a review is ~1 min, a gate ~14), so one global
+   scale would paint every gate red and every review white and say nothing. */
+function acHeat(v,max){
+  if(!v||!max) return '';
+  const r=v/max;
+  return r>=.75?' mx-hot':r>=.45?' mx-warm':r>=.15?' mx-mild':'';
+}
+async function acLoadMatrix(force){
+  if(!force && _acMatrix && Date.now()-_acMatrixAt<15000) return;
+  // Keep the last good answer. The endpoint intermittently answers 200 with an
+  // EMPTY matrix (one poll in five while runs rewrite their state), and a
+  // failed fetch used to null it outright -- either way the whole table and its
+  // filter bar vanished and came back a poll later, which reads as the page
+  // breaking (2026-09-12).
+  try{
+    const res=await fetch(acUrl('/_dash/agentci/matrix'),{cache:'no-store'});
+    const fresh=res.ok?await res.json():null;   // 504/502 carry no table
+    if(fresh && !fresh.offline && (fresh.tasks||[]).length){ _acMatrix=fresh; _acMatrixAt=Date.now(); }
+    else if(!_acMatrix && fresh && !fresh.offline){ _acMatrix=fresh; }  // nothing better yet
+  }catch(e){ if(!_acMatrix) _acMatrix=null; }   // a live table survives a blip
+  acRenderMatrix();
+}
+function acMxFilter(field,v){ _acMxF[field]=v; acMxSave(); acRenderMatrix(); }
+// status and resolution are SETS: "show me FAILED and HUMAN_REQUIRED" is one
+// question, and a single-choice select made it two
+function acMxToggle(field,v,on){
+  const s=new Set(_acMxF[field]); if(on)s.add(v); else s.delete(v);
+  _acMxF[field]=[...s]; acMxSave(); acRenderMatrix(); }
+function acMxClear(){ _acMxF={q:'',state:[],res:[]}; acMxSave();
+  const e=$('mxq'); if(e)e.value='';
+  document.querySelectorAll('.mxms input[type=checkbox]').forEach(c=>{c.checked=false;});
+  acRenderMatrix(); }
+/* The filter bar is built ONCE and then only patched. It used to be part of the
+   table's html, so the 1 s live clock rebuilt it with the table: the search box
+   lost focus mid-word and an open select snapped shut. */
+function acMxControls(states,reses,n,total){
+  const host=$('acmatrix'); if(!host) return;
+  if(!$('mxbody')){
+    host.innerHTML=`<div class="mxf" id="mxctl">
+      <input id="mxq" class="mxfi" type="search" placeholder="filter task or title…"
+             oninput="acMxFilter('q',this.value)">
+      <details class="mxms" id="mxms-state"></details>
+      <details class="mxms" id="mxms-res"></details>
+      <span class="dim mxcount" id="mxcount"></span>
+      <button class="btn ghost mxfx" id="mxfx" onclick="acMxClear()" hidden>clear</button>
+    </div><div id="mxbody"></div>`;
+    host._achtml=null;
+    $('mxq').value=_acMxF.q||'';
+  }
+  acMxMenu('mxms-state','state','status',states);
+  acMxMenu('mxms-res','res','resolution',reses);
+  $('mxcount').textContent=`${n} of ${total}`;
+  $('mxfx').hidden=!(_acMxF.q||_acMxF.state.length||_acMxF.res.length);
+}
+// One multi-select: a <details> whose panel lists checkboxes. Rebuilt only when
+// its options or selection change, and never while it is open.
+function acMxMenu(id,field,label,opts){
+  const el=$(id); if(!el) return;
+  const sel=new Set(_acMxF[field]);
+  // a selection that is no longer among the options still filters, so it stays listed
+  const all=Array.from(new Set(opts.concat([...sel]))).sort();
+  const sum=!sel.size?`${label}: all`:sel.size<=2?`${label}: ${[...sel].join(', ')}`:`${label}: ${sel.size} selected`;
+  const html=`<summary class="mxfs${sel.size?' on':''}">${acEsc(sum)} ▾</summary><div class="mxmsp">`+
+    all.map(v=>`<label><input type="checkbox" value="${acEsc(v)}"${sel.has(v)?' checked':''}`+
+      ` onchange="acMxToggle('${field}',this.value,this.checked)"> `+
+      `<span${field==='state'?` class="mxs ${acEsc(v)}"`:''}>${acEsc(v)}</span></label>`).join('')+
+    (all.length?'':'<div class="dim">nothing to filter</div>')+'</div>';
+  if(el._html===html) return;
+  if(el.open){ // keep the open panel; only the summary may change under the reader
+    const s=el.querySelector('summary');
+    if(s){ s.textContent=sum+' ▾'; s.className='mxfs'+(sel.size?' on':''); }
+    return;
+  }
+  el.innerHTML=html; el._html=html;
+}
+document.addEventListener('click',e=>{
+  document.querySelectorAll('.mxms[open]').forEach(dt=>{ if(!dt.contains(e.target)) dt.open=false; });
+});
+// the one moving number on the page, written in place
+function acMxTick(){
+  const now=Date.now()/1000;
+  document.querySelectorAll('#mxbody .mxlive').forEach(td=>{
+    const secs=Math.max(0,Math.floor(now-Number(td.dataset.since||now)));
+    const s=td.querySelector('.mxlt'), txt=acFmtDur(secs)||'0s';
+    if(s&&s.textContent!==txt){ s.textContent=txt; td.title='running for '+txt; }
+  });
+}
+/* Rewrite only what changed. Replacing the whole table, even through acSet,
+   throws away the row the browser anchors the scroll position to, so when
+   anything above the table grew, the page jumped under the reader. Unchanged
+   rows now stay the same DOM nodes and a changed row is swapped alone; the full
+   rebuild is kept for when the columns or the set of rows change. */
+function acMxWrite(h,rowsH){
+  const body=$('mxbody'); if(!body) return;
+  const tb=body.querySelector('table.mx tbody');
+  const foot=h.slice(h.indexOf('<tfoot>'));
+  const shape=rowsH.map(x=>x[0]).join('|')+'#'+h.split('<tbody>')[0];
+  if(!tb||body._shape!==shape||tb.children.length!==rowsH.length){
+    acSet('mxbody',h); body._shape=shape; body._rows=rowsH.map(x=>x[1]); body._foot=foot;
+    acMxTick(); return;
+  }
+  rowsH.forEach(([id,html],i)=>{
+    if(body._rows[i]===html) return;
+    const t=document.createElement('tbody'); t.innerHTML=html;
+    tb.children[i].replaceWith(t.firstElementChild); body._rows[i]=html;
+  });
+  const tf=body.querySelector('table.mx tfoot');
+  if(tf&&body._foot!==foot){
+    const t=document.createElement('table'); t.innerHTML=foot.replace('</table></div>','');
+    tf.replaceWith(t.querySelector('tfoot')); body._foot=foot;
+  }
+  body._achtml=h;
+  acMxTick();
+}
+function acMxSort(k){
+  _acMxSort = (_acMxSort.k===k) ? {k:k,d:-_acMxSort.d} : {k:k,d:(k==='id'?1:-1)};
+  acRenderMatrix();
+}
+function acRenderMatrix(){
+  const el=$('acmatrix'); if(!el) return;
+  const m=_acMatrix;
+  if(!m||!m.tasks||!m.tasks.length){
+    // only when nothing has EVER loaded: a table already on screen is never
+    // replaced by this message
+    if(!$('mxbody')) acSet('acmatrix','<div class="idle">no task history yet</div>');
+    return;
+  }
+  const stages=m.stages||[];
+  const all=m.tasks.slice();
+  // the filters run BEFORE the column maxima, so heat and averages describe
+  // what is actually on screen rather than a table the reader cannot see
+  const q=(_acMxF.q||'').toLowerCase();
+  const fs=new Set(_acMxF.state), fr=new Set(_acMxF.res);
+  const rows=all.filter(r=>
+    (!q || r.id.toLowerCase().includes(q) || (r.title||'').toLowerCase().includes(q)) &&
+    (!fs.size || fs.has(r.state)) &&
+    (!fr.size || fr.has(r.resolution||'')));
+  const states=Array.from(new Set(all.map(r=>r.state))).sort();
+  const reses=Array.from(new Set(all.map(r=>r.resolution).filter(Boolean))).sort();
+  acMxControls(states,reses,rows.length,all.length);
+  if(!rows.length){
+    acSet('mxbody','<div class="idle">no task matches this filter</div>'); return;
+  }
+  // column maxima drive the heat, and the averages under the header
+  const val=(r,k)=> k==='gate'?r.gate : k==='escalation'?r.escalation : (r.stages&&r.stages[k])||0;
+  const mx={}, avg={}, unit={};
+  stages.forEach(k=>{
+    const vals=rows.map(r=>val(r,k)).filter(v=>v>0);
+    mx[k]=vals.length?Math.max.apply(null,vals):0;
+    avg[k]=vals.length?vals.reduce((a,b)=>a+b,0)/vals.length:0;
+    unit[k]=acUnitFor(mx[k]);
+  });
+  const totMax=Math.max.apply(null,rows.map(r=>r.total||0).concat([0]));
+  const totUnit=acUnitFor(totMax);
+  const S=_acMxSort;
+  rows.sort((a,b)=>{
+    let x,y;
+    if(S.k==='id'){ // numeric, so 7.2 sorts before 7.11
+      const n=v=>(v.id.match(/\d+/g)||[]).map(Number);
+      const A=n(a),B=n(b);
+      for(let i=0;i<Math.max(A.length,B.length);i++){
+        if((A[i]||0)!==(B[i]||0)) return ((A[i]||0)-(B[i]||0))*S.d;
+      }
+      return 0;
+    }
+    if(S.k==='total'){x=a.total;y=b.total}
+    else if(S.k==='tokens'){x=(a.tokens||{}).total||0;y=(b.tokens||{}).total||0}
+    else if(S.k==='cost'){x=(a.tokens||{}).cost_usd||0;y=(b.tokens||{}).cost_usd||0}
+    else if(S.k==='state'){x=a.state;y=b.state}
+    else {x=val(a,S.k);y=val(b,S.k)}
+    return (x<y?-1:x>y?1:0)*S.d;
+  });
+  const th=k=>`<th class="num mxh" onclick="acMxSort('${k}')" title="sort by ${k} — every value in this column is in ${unit[k].sfx||'seconds'}">`+
+             `${k}${unit[k].sfx?' <span class="mxu">('+unit[k].sfx+')</span>':''}`+
+             `<div class="mxavg">${avg[k]?'avg '+acInUnit(avg[k],unit[k]):''}</div></th>`;
+  let h='<div class="mxwrap"><table class="mx"><thead><tr>'+
+        `<th class="mxh" onclick="acMxSort('id')">Task</th>`+
+        `<th class="mxh" onclick="acMxSort('state')">State</th>`+
+        `<th>Resolution</th>`+
+        stages.map(th).join('')+
+        `<th class="num mxh" onclick="acMxSort('total')">Total`+
+        `${totUnit.sfx?' <span class="mxu">('+totUnit.sfx+')</span>':''}`+
+        `<div class="mxavg">per task</div></th>`+
+        `<th class="num mxh" onclick="acMxSort('tokens')">Tokens<div class="mxavg">local + strong</div></th>`+
+        `<th class="num mxh" onclick="acMxSort('cost')">Cost<div class="mxavg">strong tier only</div></th>`+
+        '</tr></thead><tbody>';
+  const rowsH=[];
+  rows.forEach(r=>{
+    const t=r.tokens||{local:0,external:0,total:0,cost_usd:0,calls:0,external_calls:0};
+    const liveStage=(r.live&&r.live.stage)||'';
+    const cells=stages.map(k=>{
+      const v=val(r,k);
+      // The stage a task is IN gets a clock that started when the stage did,
+      // not a dash. A finished row reports what each stage cost; a running row
+      // used to report nothing, which made the one moving row the only
+      // unreadable one.
+      if(k===liveStage){
+        // The clock is NOT in the html: acMxTick writes it once a second.
+        // Written here it changed the html every second, and the whole table
+        // was rebuilt every second -- which is what made the page jump.
+        return `<td class="num mono mxc mxlive" data-since="${Number(r.live.since)||0}">`+
+               `<span class="mxspin"></span><span class="mxlt"></span></td>`;
+      }
+      // the exact value stays in the tooltip: one unit per column is for
+      // scanning, and a reader who wants the precise number should not lose it
+      return `<td class="num mono mxc${acHeat(v,mx[k])}"${v?` title="${acFmtDur(v)}"`:''}>`+
+             `${v?acInUnit(v,unit[k]):'<span class="faint">·</span>'}</td>`;
+    }).join('');
+    // the resolution is the whole point of the view, so it is spelled out
+    const res=r.resolution==='unaided'
+        ? '<span class="mxr ok" title="the builder wrote code and no escalation was ever spent on this task">local, unaided</span>'
+      : r.resolution==='escalated'
+        ? `<span class="mxr esc" title="the strong tier was used ${r.escalations_used||1}x">escalated${r.escalations_used>1?' ×'+r.escalations_used:''}`+
+          `${t.cost_usd?' · $'+t.cost_usd.toFixed(2):''}</span>`
+      : r.resolution==='no builder edits'
+        ? '<span class="mxr warn" title="the run passed, but the builder made ZERO file edits — the code came from an earlier escalation, not from this build">no builder edits</span>'
+      : r.resolution==='local'
+        ? '<span class="mxr ok">local</span>' : '<span class="faint">—</span>';
+    rowsH.push([r.id,`<tr class="mxrow s-${acEsc(r.state)}" data-id="${acEsc(r.id)}" title="${acEsc(r.title||'')} — click for the task page"`+
+       ` onclick="acOpenTask('${acEsc(r.id)}')">`+
+       `<td class="mono mxid">${acEsc(r.id.replace('TASK-',''))}</td>`+
+       `<td><span class="mxs ${acEsc(r.state)}">${acEsc(r.state)}</span></td>`+
+       `<td>${res}</td>${cells}`+
+       `<td class="num mono mxtot"${r.total?` title="${acFmtDur(r.total)}"`:''}>`+
+       `${r.total?acInUnit(r.total,totUnit):'<span class="faint">·</span>'}</td>`+
+       `<td class="num mono dim" title="${fmt(t.local)} local + ${fmt(t.external)} strong tier, over ${t.calls} call(s)">`+
+       `${t.total?acTok(t.total):'<span class="faint">·</span>'}</td>`+
+       `<td class="num mono ${t.cost_usd?'mxcost':''}" title="${t.cost_usd?('the strong tier, over '+t.external_calls+' call(s). Local inference is billed in electricity, not dollars, so it is not added in here.'):'no strong-tier spend'}">`+
+       `${t.cost_usd?'$'+t.cost_usd.toFixed(2):'<span class="faint">·</span>'}</td></tr>`]);
+  });
+  h+=rowsH.map(x=>x[1]).join('');
+  // a column of durations wants its sum: "where did the time go" is the
+  // question this table exists for, and per-row numbers do not answer it
+  const sum=k=>rows.reduce((a,r)=>a+val(r,k),0);
+  const totTime=rows.reduce((a,r)=>a+(r.total||0),0);
+  const totTok=rows.reduce((a,r)=>a+((r.tokens||{}).total||0),0);
+  const totCost=rows.reduce((a,r)=>a+((r.tokens||{}).cost_usd||0),0);
+  h+='</tbody><tfoot><tr class="mxsum">'+
+     `<td colspan="3">total${rows.length!==all.length?' (filtered)':''}</td>`+
+     stages.map(k=>{const v=sum(k);
+       return `<td class="num mono"${v?` title="${acFmtDur(v)}"`:''}>${v?acInUnit(v,unit[k]):''}</td>`;}).join('')+
+     `<td class="num mono" title="${acFmtDur(totTime)}">${totTime?acInUnit(totTime,totUnit):''}</td>`+
+     `<td class="num mono">${totTok?acTok(totTok):''}</td>`+
+     `<td class="num mono mxcost">${totCost?'$'+totCost.toFixed(2):''}</td>`+
+     '</tr></tfoot></table></div>';
+  // Never innerHTML on the whole table: acMxWrite keeps unchanged rows as the
+  // same nodes. Writing directly rebuilt the table on every 3 s poll, so it
+  // visibly vanished and came back, and any scroll position went with it.
+  acMxWrite(h,rowsH);
+}
+
+let _acStatus=null;
 function acRender(st,tr){
-  $('acbar').innerHTML=acBar(st);
-  $('acnext').innerHTML=acNext(st);
+  _acStatus=st;
+  acSet('acbar',acBar(st));
+  acSet('acnext',acNext(st));
   acRenderTokens(st);
-  $('acstep').innerHTML=acStepper(st);
-  $('acprog').innerHTML=acProgress(st)+acChain(st);
-  $('acact').innerHTML=acActivity(st);
+  acSet('acstep',acStepper(st));
+  acSet('acprog',acProgress(st)+acChain(st));
+  acSet('acact',acActivity(st));
   // pin the action log to its newest lines: the whole point is what is
   // happening NOW, and a scrollbar that rests at the top hides exactly that
   const _lg=document.querySelector('.acactlog');
   if(_lg)_lg.scrollTop=_lg.scrollHeight;
-  $('acbtns').innerHTML=acButtons(st);
+  acSet('acbtns',acButtons(st));
   // redraw every render (idempotent) so SPA navigation never leaves the bar
   // blank; only FETCH when we don't yet have the data
   if(!_acRoles||!_acModels)acLoadRoles(); else acRenderRoles();
-  $('acgates').innerHTML=acGates(st);
-  $('actasks').innerHTML=acTasks(st);
+  acSet('acgates',acGates(st));
+  acSet('actasks',acTasks(st));
+  acLoadMatrix();
   acRenderTranscript(tr);
 }
 
@@ -2993,6 +3677,10 @@ agentci:{title:'agent-ci',
    </div>
    <div class="acbar" id="acbar"></div>
    <div id="acprog"></div>
+   <div class="sec mxsec"><div class="mxtitle">Stages
+     <span class="dim">— every task, every stage, and how it was resolved</span>
+     <button class="btn ghost mxref" onclick="acLoadMatrix(true)">refresh</button></div>
+     <div id="acmatrix"><div class="idle">loading…</div></div></div>
    <div id="actask"></div>
    <div id="actok" class="actok"></div>
    <div id="acnext"></div>
@@ -3014,7 +3702,10 @@ agentci:{title:'agent-ci',
    <div id="acmsg" class="acmsg"></div>
    <div class="cols2">
      <div class="sec"><h3>Validation gates</h3><div id="acgates" class="dim">—</div></div>
-     <div class="sec"><h3>Tasks <span class="cnt" id="actn"></span></h3><div id="actasks" class="dim">—</div></div>
+     <div class="sec"><h3>Tasks <span class="cnt" id="actn"></span></h3>
+       <div class="mxf"><details class="mxms" id="acts-state"></details>
+         <button class="btn ghost mxfx" id="actsx" onclick="acTaskClear()" hidden>clear</button></div>
+       <div id="actasks" class="dim">—</div></div>
    </div>
    <div class="acnote">The Builder and the Reviewer never talk to each other directly.
    Every exchange is mediated by the supervisor, and <b>each attempt starts a brand-new
@@ -3068,7 +3759,13 @@ overview:{title:'Overview',
 activity:{title:'Activity',
  skel:()=>`<div class="tiles" id="attiles"></div>
    <div class="sec"><h3>In-flight <span class="cnt" id="ifn"></span></h3><div class="ifwrap" id="inflight"></div></div>
-   <div class="sec"><h3>Routing history <span class="cnt" id="rcn"></span></h3><table id="atrecent"></table></div>`,
+   <div class="sec"><h3>Routing history <span class="cnt" id="rcn"></span></h3><table id="atrecent"></table></div>
+   <div class="sec"><h3>Passthrough <span class="cnt" id="pxn"></span></h3><table id="atproxy"></table>
+     <div class="note">Requests proxied straight to Ollama — embeddings (the history-RAG),
+     <span class="mono">/api/tags</span>, pulls and non-chat <span class="mono">/v1/*</span>. These skip context
+     sizing and failover, so they carry no ctx or fallback story, and they are kept in a separate buffer so a
+     burst of embed calls can't evict the routing history above. Both buffers are in memory and reset when the
+     gateway restarts.</div></div>`,
  update(d){
    const g=d.gateway, rec=d.recent||[];
    const ok=rec.filter(r=>r.status==='ok');
@@ -3076,13 +3773,17 @@ activity:{title:'Activity',
    const capped=rec.filter(r=>r.capped).length;
    const cap=d.gateway.config.num_predict_cap;
    $('attiles').innerHTML=`
-     <div class="tile"><div class="l">Total requests</div><div class="v">${fmt(g.stats.total)}</div><div class="s">since start</div></div>
+     <div class="tile"><div class="l">Smart requests</div><div class="v">${fmt(g.stats.total)}</div><div class="s">chat · generate · /v1 chat</div></div>
+     <div class="tile"><div class="l">Passthrough</div><div class="v">${fmt(g.stats.proxied||0)}</div><div class="s">embeddings · tags · pulls</div></div>
      <div class="tile ${capped?'':''}"><div class="l">Capped turns</div><div class="v ${capped?'s-bad':''}">${fmt(capped)}</div><div class="s">hit ${cap?fmt(cap)+'-tok':'no'} output limit</div></div>
      <div class="tile"><div class="l">Fallbacks</div><div class="v ${g.stats.fallbacks?'s-warn':''}">${fmt(g.stats.fallbacks)}</div></div>
      <div class="tile"><div class="l">Avg duration</div><div class="v">${fmt(avg)}<span style="font-size:13px" class="dim"> ms</span></div><div class="s">last ${ok.length} ok</div></div>`;
    renderInflight();
    $('rcn').textContent=rec.length?rec.length+' kept':'';
    $('atrecent').innerHTML=RECENT_HEAD+recentRows(rec);
+   const px=d.proxy||[];
+   $('pxn').textContent=px.length?px.length+' kept':'';
+   $('atproxy').innerHTML=PROXY_HEAD+proxyRows(px);
  }},
 gpus:{title:'GPUs',
  skel:()=>`<div id="gtiles" class="tiles"></div><div id="gcharts"></div>
@@ -3370,10 +4071,27 @@ async function tick(){
 }
 setPage(); tick();
 setInterval(tick,3000); setInterval(renderInflight,250);
+// a live stage counter has to move: acMxTick rewrites just its text, so the
+// table itself is never rebuilt for it
+setInterval(()=>{ if(page==='agentci') acMxTick(); }, 1000);
 </script></body></html>"""
 
 
 def main():
+    # `gateway.py --dump-ui` writes the compiled-in page to dashboard.html so it
+    # can be edited live. Extracting 1800 lines by hand is exactly the kind of
+    # chore that stops a small UI fix from happening.
+    if "--dump-ui" in sys.argv:
+        try:
+            with open(UI_OVERRIDE, "wb") as fh:
+                fh.write(DASHBOARD_HTML.encode())
+        except OSError as e:
+            print(f"could not write {UI_OVERRIDE}: {e}", file=sys.stderr)
+            return 1
+        print(f"wrote {UI_OVERRIDE}\n"
+              f"It is now served per request -- edit it and refresh the browser; "
+              f"no restart.\nDelete it to go back to the page compiled into this file.")
+        return 0
     load_usage()
     load_control()
     load_notes()

@@ -4,3 +4,15 @@ usage.json
 notes.json
 control.json
 *.log
+
+# Runtime artifacts and local state, not source.
+# (git does not honour trailing comments on a pattern line, hence these sit above)
+
+# the --dump-ui override: embedded verbatim in gateway.py, regenerable
+dashboard.html
+# hand-made safety copies from editing gateway.py
+*.bak-*
+# the LAN bearer token -- a secret, never committed
+lan-token.txt
+# which agent-ci projects this host proxies
+projects.json
