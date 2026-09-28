@@ -64,7 +64,7 @@ def test_request_rows_and_stats(store):
     assert s["latency_ms"]["p50"] == 300 and s["latency_ms"]["max"] == 500
     assert s["ttft_ms"]["n"] == 2 and s["ttft_ms"]["p50"] == 40
     assert s["queue_ms"]["max"] == 200
-    assert s["tokens"] == {"in": 31, "out": 16, "out_per_s": round(16 / 0.66, 1)}
+    assert s["tokens"] == {"in": 31, "out": 16, "out_per_s": round(16 / 0.66, 1)}   # rows 1,2,4 all timed
     assert s["routing"] == {"explicit": 1, "override": 1, "fallback": 1, "alias": 1}
     assert len(s["series"]) == 3 and s["series"][0]["req"] == 4 and s["series"][0]["passthrough"] == 1
     assert s["series"][0]["p95_ms"] == 480
@@ -182,6 +182,7 @@ def test_manifest_digests(tmp_path):
 def gw(tmp_path):
     shutil.copy(os.path.join(ROOT, "gateway.py"), tmp_path / "gateway.py")
     shutil.copy(os.path.join(ROOT, "telemetry.py"), tmp_path / "telemetry.py")
+    shutil.copy(os.path.join(ROOT, "health.py"), tmp_path / "health.py")
     (tmp_path / "usage.json").write_text(json.dumps({"requests": 0, "input_tokens": 0, "output_tokens": 0,
                                                      "by_model": {}, "since": "2026-09-22", "months": {}}))
     spec = importlib.util.spec_from_file_location("gw_tel_test", tmp_path / "gateway.py")
@@ -272,7 +273,8 @@ def test_smart_path_records_measured_timings(gw):
         r = rows[0]
         assert r["model"] == "m" and r["status"] == "ok" and r["route"] == "explicit"
         assert r["in"] == 12 and r["out"] == 3 and r["ms"] >= 300
-        assert 100 <= r["ttft_ms"] < 300 and r["gen_ms"] >= 100 and r["queue_ms"] < 100
+        assert 100 <= r["ttft_ms"] < 300 and r["gen_ms"] >= 280 and r["decode_ms"] >= 100
+        assert r["queue_ms"] < 100 and r["gen_ms"] <= r["ms"]
         assert r["run_id"] == "run-9" and r["task_id"] == "TASK-1" and r["stage"] == "builder"
         assert r["project"] == "demo" and r["ts_end"] > r["ts"]
         st = gw.telemetry_api("/_dash/stats", "range=15m")

@@ -250,7 +250,7 @@ class Store:
             m = by_model.setdefault(r["model"] or "?", {"model": r["model"] or "?", "req": 0, "ok": 0,
                                                        "in": 0, "out": 0, "fallback": 0, "capped": 0,
                                                        "failed": 0, "_ms": [], "_ttft": [], "_gen": [],
-                                                       "_queue": []})
+                                                       "_queue": [], "_out_timed": []})
             m["req"] += 1
             m["in"] += r["tin"] or 0
             m["out"] += r["tout"] or 0
@@ -261,6 +261,7 @@ class Store:
                 m["_ms"].append(r["ms"])
                 m["_ttft"].append(r["ttft_ms"])
                 m["_gen"].append(r["gen_ms"])
+                m["_out_timed"].append(r["tout"] or 0)
             else:
                 m["failed"] += 1
             m["_queue"].append(r["queue_ms"])
@@ -271,8 +272,10 @@ class Store:
             m["p95_ms"] = round(percentile(ms, 95)) if any(v is not None for v in ms) else None
             m["ttft_p50_ms"] = round(percentile(tt, 50)) if any(v is not None for v in tt) else None
             m["queue_p95_ms"] = round(percentile(qu, 95)) if any(v is not None for v in qu) else None
-            gen_s = sum(g for g in gen if g) / 1000.0
-            m["tok_s"] = round(m["out"] / gen_s, 1) if gen_s > 0 else None
+            # output speed only over rows whose generation time was measured
+            timed = [(o, g) for o, g in zip(m.pop("_out_timed"), gen) if g]
+            gen_s = sum(g for _o, g in timed) / 1000.0
+            m["tok_s"] = round(sum(o for o, _g in timed) / gen_s, 1) if gen_s > 0 else None
             m["share"] = round(100.0 * m["req"] / len(smart), 1) if smart else 0
             models.append(m)
         models.sort(key=lambda m: m["req"], reverse=True)
@@ -285,7 +288,9 @@ class Store:
             s["in"] += r["tin"] or 0
             s["out"] += r["tout"] or 0
 
-        gen_total_s = sum((r["gen_ms"] or 0) for r in ok) / 1000.0
+        timed_ok = [r for r in ok if r["gen_ms"]]
+        gen_total_s = sum(r["gen_ms"] for r in timed_ok) / 1000.0
+        tout_timed = sum((r["tout"] or 0) for r in timed_ok)
         return {
             "since": since, "until": until, "step": step,
             "requests": counts,
@@ -294,7 +299,7 @@ class Store:
             "queue_ms": dist([r["queue_ms"] for r in smart]),
             "gen_ms": dist([r["gen_ms"] for r in ok]),
             "tokens": {"in": tin, "out": tout,
-                       "out_per_s": round(tout / gen_total_s, 1) if gen_total_s > 0 else None},
+                       "out_per_s": round(tout_timed / gen_total_s, 1) if gen_total_s > 0 else None},
             "rate": {"req_per_min": round(len(smart) / span_min, 2),
                      "in_per_min": round(tin / span_min), "out_per_min": round(tout / span_min)},
             "routing": routing,

@@ -36,6 +36,7 @@ from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import telemetry  # noqa: E402  (sibling module: the persisted request/GPU/event store)
+import health     # noqa: E402  (derived states: health, attention rules, GPU state)
 from datetime import date, datetime, timedelta, timezone
 
 # ------------------------------ CONFIG ---------------------------------------
@@ -735,11 +736,14 @@ def inflight_timings(rid):
         if not r:
             return {"queue_ms": None, "ttft_ms": None, "gen_ms": None}
         queue = (r["run_at"] - r["queued_at"]) if r.get("run_at") else None
-        ttft = (r["first_byte"] - r["start"]) if r.get("first_byte") else None
-        gen = (now - r["first_byte"]) if r.get("first_byte") else None
+        g0 = r.get("gen_start")
+        ttft = (r["first_byte"] - g0) if (r.get("first_byte") and g0) else None
+        gen = (now - g0) if g0 else None                       # upstream wall: prefill + decode
+        decode = (now - r["first_byte"]) if r.get("first_byte") else None
     return {"queue_ms": int(queue * 1000) if queue is not None else None,
             "ttft_ms": int(ttft * 1000) if ttft is not None else None,
-            "gen_ms": int(gen * 1000) if gen is not None else None}
+            "gen_ms": int(gen * 1000) if gen is not None else None,
+            "decode_ms": int(decode * 1000) if decode is not None else None}
 
 
 def inflight_update(rid, **kw):
@@ -1716,13 +1720,8 @@ def journal_follower():
                 ts = float(ts_s)
             except ValueError:
                 ts, msg = None, line
-            if not follow and ts is not None and ts <= latest:
-                # already stored by an earlier run; still track the current load
-                if telemetry._RE_LOAD.search(msg):
-                    parser.digest = telemetry._RE_LOAD.search(msg).group(2)
-                    parser.model = model_name_for_digest(parser.digest)
-                    parser.seen = {}
-                    parser.load_ts = ts
+            if not follow and telemetry._RE_LOAD.search(msg) and ts is not None and ts <= latest:
+                parser.digest = None        # this load is already stored: skip its buffer lines
                 continue
             try:
                 parser.feed(msg, ts=ts)
@@ -2015,7 +2014,7 @@ def dash_data():
                              "watchdog": {"stall": STALL_ABORT_SECONDS, "max": REQUEST_MAX_SECONDS}},
             },
         },
-        "gpu": cached("gpu", 2, get_gpu),
+        "gpu": [dict(g, state=g.get("state") or health.gpu_state(g)) for g in (cached("gpu", 2, get_gpu) or [])],
         "loaded": cached("loaded", 2, get_loaded),
         "installed": cached("installed", 15, get_installed),
         "procs": cached("procs", 4, get_procs),
@@ -2027,7 +2026,36 @@ def dash_data():
         "proxy": list(_proxy),
         "placements": cached("placements", 5, lambda: tel().placements()),
         "events": cached("events", 3, lambda: tel().events(limit=25)),
+        "health": cached("health", 3, health_report),
+        "stats15": range_stats("15m"),
     }
+
+
+def range_stats(name):
+    """Store.stats() over a named range, cached a few seconds: the header polls it."""
+    since, until, step = time.time() - telemetry.range_seconds(name), time.time(), telemetry.range_step(name)
+    return cached(f"stats:{name}", 5, lambda: tel().stats(since, until, step))
+
+
+def backend_ok():
+    """Is Ollama answering? Probed at most every 5 s."""
+    def probe():
+        return "error" not in (upstream_json("/api/ps", timeout=3) or {"error": 1})
+    return cached("backend_ok", 5, probe)
+
+
+def health_report():
+    """The deterministic health + attention list (GW-OV-002 / GW-OV-007)."""
+    now = time.time()
+    gpus = cached("gpu", 2, get_gpu) or []
+    summ = cached("gpu_summary15", 30, lambda: tel().gpu_summary(now - 900, now))
+    by_gpu = {x["gpu"]: x for x in summ}
+    for g in gpus:
+        g["state"] = health.gpu_state(g, (by_gpu.get(g["index"]) or {}).get("idle_alloc_ratio"))
+    rep = health.health(range_stats("15m"), gpus, inflight_snapshot(), summ,
+                        backend_ok=backend_ok(), stats1h=range_stats("1h"))
+    rep["gpu_summary15"] = summ
+    return rep
 
 
 def _range_bounds(q):
@@ -2043,7 +2071,10 @@ def telemetry_api(path, query):
     one = lambda k, d=None: (q.get(k) or [d])[0]   # noqa: E731
     since, until, step = _range_bounds(q)
     if path == "/_dash/stats":
-        return tel().stats(since, until, step)
+        name = (q.get("range") or ["1h"])[0]
+        return range_stats(name) if name in telemetry.RANGES else tel().stats(since, until, step)
+    if path == "/_dash/health":
+        return health_report()
     if path == "/_dash/requests":
         return {"rows": tel().requests(
             since=since, until=until, kind=one("kind"), model=one("model"), source=one("source"),
@@ -2110,7 +2141,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path.split("?", 1)[0] in ("/_dash/stats", "/_dash/requests", "/_dash/request",
                                           "/_dash/events", "/_dash/gpu", "/_dash/placements",
-                                          "/_dash/telemetry"):
+                                          "/_dash/telemetry", "/_dash/health"):
             u = urlparse(self.path)
             try:
                 body = telemetry_api(u.path, u.query)
@@ -2641,6 +2672,7 @@ class Handler(BaseHTTPRequestHandler):
                         elif DISABLE_THINKING and is_thinking_model(m):
                             payload["think"] = False
                     data = json.dumps(payload).encode()
+                    inflight_update(rid, gen_start=time.monotonic(), first_byte=None)
                     try:
                         resp = open_upstream("/api/chat" if oai else self.path,
                                              data, read_timeout)
