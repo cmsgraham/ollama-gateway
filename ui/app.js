@@ -162,36 +162,43 @@ let D=null, ST=null, PQ={}, page='overview', _if=[], _ifAt=0, _mctlSig='', _logl
 let _msort={k:'name',d:1}, _lib=null, _libLoading=false;
 
 /* ---------- shared renderers ---------- */
+function gpusOfModel(model){
+  const pl=Object.values((D&&D.placements)||{}).find(p=>p.model===model);
+  if(!pl)return null;
+  return Object.entries(pl.gpus).filter(([,v])=>v.model_mib>0).map(([i])=>+i);}
 function renderInflight(){
   const el=$('inflight'); if(!el)return;
   const dt=Date.now()-_ifAt;
   el.innerHTML=_if.map(r=>{
     const e=r.elapsed_ms+dt, stall=(r.phase==='streaming')?(r.stall_ms+dt):0;
-    const sev=e>180000?'bad':(e>60000?'warn':'');
-    const badge=stall>15000?`<span class="stall">no output ${Math.floor(stall/1000)}s</span>`:'';
-    const prog=r.phase==='streaming'?`${fmt(r.out)} tok · ${r.tps} tok/s`
-              :(r.phase==='queued'?'waiting for slot':'connecting…');
-    // output token bar vs the effective cap (if any)
+    const sev=r.aborted?'bad':e>180000?'bad':(e>60000?'warn':'');
+    const stallb=stall>15000?`<span class="stall">no output ${Math.floor(stall/1000)}s</span>`:'';
+    const ph=r.phase_ui||(r.phase==='streaming'?'decoding':r.phase);
+    const phb=badge(ph==='decoding'?'running':ph==='queued'?'queued':ph==='cancelled'||ph==='aborted'?'failed':'starting',ph,
+      ph==='prefill'?'the model is reading the prompt (a non-streaming reply stays here until it is complete)':ph==='queued'?'waiting for the generation slot':ph);
+    const gl=gpusOfModel(r.model);
+    const prog=ph==='decoding'?`${fmt(r.out)} tok · <b>${r.tps}</b> tok/s`:ph==='queued'?`waited ${msf(r.queue_ms+dt)}`:ph==='prefill'?`~${ktok(r.tokens)} prompt tokens`:'';
+    const ctxocc=r.ctx?`${ktok((r.tokens||0)+(r.out||0))} / ${ktok(r.ctx)} ctx · ${Math.min(100,Math.round(((r.tokens||0)+(r.out||0))/r.ctx*100))}%`:'';
     let tbar='';
     if(r.cap>0){
       const pct=Math.min(100,Math.round(r.out/r.cap*100));
       const bc=pct>=95?'hot':(pct>=80?'warn':'acc');
-      tbar=`<div class="tokbar"><div class="tokbar-l">
-          <span>output tokens</span>
+      tbar=`<div class="tokbar"><div class="tokbar-l"><span>output tokens</span>
           <span class="mono ${pct>=95?'s-bad':pct>=80?'s-warn':'dim'}">${fmt(r.out)} / ${fmt(r.cap)} · ${pct}%</span></div>
         <div class="bar ${bc}"><span style="width:${pct}%"></span></div></div>`;
-    } else if(r.phase==='streaming'){
-      tbar=`<div class="tokbar"><div class="tokbar-l"><span class="dim">output tokens</span>
-        <span class="mono dim">${fmt(r.out)} · uncapped</span></div></div>`;
     }
     return `<div class="ifrow ${sev}"><div class="ifmain"><span class="iftime mono">${secs(e)}</span>
-      <span class="ifmodel mono">${esc(r.model)}<span class="dim"> · ${esc(r.path)}</span></span>
-      ${r.source?`<span class="ifsrc" title="${esc(r.ua||'no user-agent')}${r.client?' — from '+esc(r.client):''}">${esc(r.source)}</span>`:''}
-      <span class="ifmeta">${prog}</span>${badge}
-      <button class="ifx" title="clear tracker row (does not kill a live generation)"
-        onclick="post('clear_inflight',{id:${r.id}}).then(tick)">✕</button></div>${tbar}</div>`;
+      <span class="ifmodel mono">${linkModel(r.model)}<span class="dim"> · ${esc(r.path)}</span>${gl?` <span class="faint">on ${gl.map(i=>linkGpu(i)).join(' + ')}</span>`:''}</span>
+      ${phb}${r.source?`<span class="ifsrc" title="${esc(r.ua||'no user-agent')}${r.client?' — from '+esc(r.client):''}">${esc(r.source)}</span>`:''}
+      <span class="ifmeta">${prog}</span>${stallb}
+      <button class="ifx" title="cancel this generation: the client gets a clean end" onclick="cancelRequest(${r.id},'${esc(r.model)}')">✕ cancel</button></div>
+      <div class="ifsub dim">queue ${msf(r.queue_ms)}${r.ttfb_ms!=null?' · first byte '+msf(r.ttfb_ms):''} · ${ctxocc||'ctx unknown'}${r.aborted?' · <span class="s-bad">'+esc(r.aborted)+'</span>':''}</div>${tbar}</div>`;
   }).join('')||'<div class="idle">idle — no requests in flight</div>';
   const n=$('ifn'); if(n)n.textContent=_if.length||'';
+}
+function cancelRequest(id,model){
+  if(!confirm('Cancel request #'+id+' ('+model+')?\n\nThe generation stops and the client receives an ended response. This is logged as an event.'))return;
+  post('cancel',{id}).then(tick);
 }
 function gpuBars(gpus){
   return (gpus||[]).map(x=>{
@@ -226,6 +233,72 @@ function recentRows(list,limit){
   }).join('')||`<tr><td colspan="7" class="idle">no requests yet</td></tr>`;
 }
 const RECENT_HEAD=`<tr><th>Time</th><th>Source</th><th>Model (requested → served)</th><th class="num">Tokens in → out</th><th class="num">ctx</th><th>Status</th><th class="num">ms</th></tr>`;
+
+let _atRows=[],_atSig='',_atOffset=0,_atBusy=false;
+function atParams(){
+  const v=id=>(($(id)||{}).value||'').trim();
+  const kind=v('fkind')||'smart';
+  return {kind,q:v('fq'),model:v('fmodel'),source:v('fsource'),status:v('fstatus'),route:v('froute'),min:v('fmin')};}
+let _atQ=null;
+function atQueueFetch(){clearTimeout(_atQ);_atQ=setTimeout(atFetch,250);}
+async function atFetch(more){
+  if(_atBusy)return;_atBusy=true;
+  const p=atParams();if(!more)_atOffset=0;
+  const q=`range=${rangeName()}&limit=200&offset=${_atOffset}&kind=${p.kind}`+(p.q?'&q='+encodeURIComponent(p.q):'')+(p.model?'&model='+encodeURIComponent(p.model):'')+(p.source?'&source='+encodeURIComponent(p.source):'')+(p.status?'&status='+encodeURIComponent(p.status):'')+(p.route?'&route='+encodeURIComponent(p.route):'')+(p.min&&p.min!=='0'?'&min_ms='+p.min:'');
+  try{const r=await(await fetch(withTok('/_dash/requests?'+q),{cache:'no-store'})).json();_atRows=more?_atRows.concat(r.rows||[]):(r.rows||[]);_atOffset=_atRows.length;}
+  catch(e){}
+  _atBusy=false;_atSig=JSON.stringify(p)+rangeName();
+  atRender();
+}
+function atMore(){atFetch(true);}
+function anomalies(r,p95){
+  const a=[];
+  if(r.status&&r.status!=='ok')a.push([r.status,'bad',r.error||r.status]);
+  if(r.fallback)a.push(['fallback','warn','served by a fallback model']);
+  if(r.why)a.push(['needs '+r.why,'warn','capability reroute']);
+  if(r.cap_kind)a.push(['capped: '+r.cap_kind,'bad',r.cap_kind==='context'?'prompt filled the context window':'hit the output cap']);
+  if((r.queue_ms||0)>5000)a.push(['waited '+msf(r.queue_ms),'warn','queued behind the generation slot']);
+  if(p95&&r.ms>p95*2&&r.status==='ok')a.push(['slow','warn','more than twice the p95 of this range']);
+  const fl=r.flags||[];if(fl.includes('empty_reasoning'))a.push(['reasoning ate budget','bad','']);else if(fl.includes('empty'))a.push(['empty reply','bad','']);
+  if(fl.includes('bad_json'))a.push(['bad JSON','warn','']);
+  if(r.vetoes)a.push(['vetoed ×'+r.vetoes,'warn',(r.veto_reasons||[]).join(' | ')]);
+  return a;}
+function atRender(){
+  const el=$('athist');if(!el)return;
+  const p=atParams();const st=ST||{};const p95=(st.latency_ms||{}).p95;
+  // selects keep every value the range has seen
+  const fill=(id,vals,label)=>{const s=$(id);if(!s)return;const cur=s.value;const opts=[...new Set(vals.filter(Boolean))].sort();
+    if(s.dataset.n!==String(opts.length)){s.innerHTML=`<option value="">${label}</option>`+opts.map(v=>`<option${v===cur?' selected':''}>${esc(v)}</option>`).join('');s.dataset.n=String(opts.length);s.value=cur;}};
+  fill('fmodel',((st.by_model)||[]).map(m=>m.model),'any model');
+  fill('fsource',((st.by_source)||[]).map(m=>m.source),'any source');
+  fill('fgpu',Object.values((D&&D.placements)||{}).flatMap(pl=>Object.keys(pl.gpus)).map(i=>'GPU '+i),'any GPU');
+  const g=(($('fgpu')||{}).value||'').replace('GPU ','');const anom=($('fanom')||{}).checked;
+  let rows=_atRows;
+  if(g!=='')rows=rows.filter(r=>(gpusOfModel(r.model)||[]).includes(+g));
+  if(anom)rows=rows.filter(r=>anomalies(r,p95).length);
+  $('rcn').textContent=rows.length?rows.length+(rows.length>=200?'+':'')+' shown':'';
+  const m=$('atmore');if(m)m.style.display=_atRows.length&&_atRows.length%200===0?'':'none';
+  if(p.kind==='passthrough'){
+    el.innerHTML=table([{h:'Time',f:r=>`<span class="mono dim">${esc(r.t)}</span>`},{h:'Request',f:r=>`<span class="mono">${esc(r.method)} ${esc(r.path)}</span>`},{h:'Model',f:r=>r.model?linkModel(r.model):'<span class="faint">—</span>'},
+      {h:'Bytes',num:1,f:r=>nf(r.bytes)},{h:'Status',f:r=>statusCell(r.status)},{h:'ms',num:1,f:r=>nf(r.ms)}],rows,{empty:'no passthrough traffic in this range'});
+    return;}
+  el.innerHTML=table([
+    {h:'Time',f:r=>`<span class="mono dim">${esc(r.t)}</span>`},
+    {h:'Source',f:r=>r.source?`<span class="srcchip" title="${esc(r.ua||'')}${r.client?' — '+esc(r.client):''}">${esc(r.source)}</span>`:'<span class="faint">—</span>'},
+    {h:'Requested',f:r=>`<span class="mono dim">${esc(r.requested||'—')}</span>`},
+    {h:'Served',f:r=>linkModel(r.model)},
+    {h:'Route',f:r=>`<span class="${r.route==='fallback'||r.route==='capability'?'s-warn':'dim'}">${esc(r.route||'—')}</span>`,title:'why this model: explicit tag, alias default, dashboard override, capability reroute, complexity rule, or fallback after a failure'},
+    {h:'GPU',f:r=>{const gl=gpusOfModel(r.model);return gl?gl.map(i=>linkGpu(i,String(i))).join('+'):'<span class="faint">—</span>';},title:'from the model placement recorded at load; unknown when the model was loaded before the journal follower'},
+    {h:'Queue',num:1,dim:1,f:r=>msf(r.queue_ms)},{h:'TTFT',num:1,dim:1,f:r=>msf(r.ttft_ms)},{h:'Gen',num:1,dim:1,f:r=>msf(r.gen_ms)},
+    {h:'Total',num:1,f:r=>`<b>${msf(r.ms)}</b>`},
+    {h:'tok/s',num:1,dim:1,f:r=>r.gen_ms&&r.out?(r.out/(r.gen_ms/1000)).toFixed(1):'—'},
+    {h:'In → out',num:1,f:r=>`<span class="mono">${ktok(r.in)} <span class="faint">→</span> ${ktok(r.out)}</span>`},
+    {h:'ctx',num:1,dim:1,f:r=>ktok(r.ctx)},
+    {h:'Status',f:r=>statusCell(r.status)+anomalies(r,p95).map(([l,c,t])=>` <span class="chip ${c}" title="${esc(t)}">${esc(l)}</span>`).join('')},
+    {h:'agent-ci',f:r=>r.task_id?`${linkTask(r.task_id)} <span class="faint">${esc(r.stage||'')}</span>`:''}],
+    rows.map(r=>Object.assign({},r,{_onclick:`openRequest(${r._id})`,_cls:anomalies(r,p95).some(a=>a[1]==='bad')?'anom-bad':anomalies(r,p95).length?'anom-warn':''})),
+    {empty:'no requests match in this range'});
+}
 
 /* passthrough traffic: embeddings, /api/tags, pulls, non-chat /v1/*. It skips
    context sizing and failover, so there is no ctx or requested->served story. */
@@ -1511,32 +1584,47 @@ overview:{title:'Overview',
  }},
 activity:{title:'Activity',
  skel:()=>`<div class="tiles" id="attiles"></div>
+   <div class="cols2">
+     <div class="sec"><h3>Queue <span class="cnt" title="Requests wait for the single generation slot; wait = time from arrival to the slot.">?</span></h3><div id="atqueue"></div></div>
+     <div class="sec"><h3>Throughput <span class="cnt" id="atrng"></span></h3><div id="attp"></div></div>
+   </div>
    <div class="sec"><h3>In-flight <span class="cnt" id="ifn"></span></h3><div class="ifwrap" id="inflight"></div></div>
-   <div class="sec"><h3>Routing history <span class="cnt" id="rcn"></span></h3><table id="atrecent"></table></div>
-   <div class="sec"><h3>Passthrough <span class="cnt" id="pxn"></span></h3><table id="atproxy"></table>
-     <div class="note">Requests proxied straight to Ollama — embeddings (the history-RAG),
-     <span class="mono">/api/tags</span>, pulls and non-chat <span class="mono">/v1/*</span>. These skip context
-     sizing and failover, so they carry no ctx or fallback story, and they are kept in a separate buffer so a
-     burst of embed calls can't evict the routing history above. Both buffers are in memory and reset when the
-     gateway restarts.</div></div>`,
+   <div class="sec"><h3>Routing history <span class="cnt" id="rcn"></span></h3>
+     <div class="row" style="margin-bottom:10px" id="atfilters">
+       <input class="inp" id="fq" placeholder="search id, model, source, task…" style="max-width:220px" oninput="atQueueFetch()" value="${esc(PQ.q||'')}">
+       <select class="inp" id="fmodel" onchange="atFetch()"><option value="">any model</option></select>
+       <select class="inp" id="fsource" onchange="atFetch()"><option value="">any source</option></select>
+       <select class="inp" id="fstatus" onchange="atFetch()"><option value="">any status</option><option>ok</option><option>FAILED</option><option>aborted</option><option>cancelled</option><option>drop</option></select>
+       <select class="inp" id="froute" onchange="atFetch()"><option value="">any route</option><option>explicit</option><option>alias</option><option>override</option><option>capability</option><option>complexity</option><option>fallback</option></select>
+       <select class="inp" id="fgpu" onchange="atRender()"><option value="">any GPU</option></select>
+       <select class="inp" id="fkind" onchange="atFetch()"><option value="smart">generations</option><option value="passthrough">passthrough</option></select>
+       <select class="inp" id="fmin" onchange="atFetch()"><option value="0">any latency</option><option value="2000">≥ 2 s</option><option value="10000">≥ 10 s</option><option value="30000">≥ 30 s</option><option value="60000">≥ 1 min</option></select>
+       <label class="dim" style="font-size:12px;display:flex;gap:6px;align-items:center"><input type="checkbox" id="fanom" onchange="atRender()"> anomalies only</label>
+     </div>
+     <div id="athist"></div>
+     <div class="row" style="margin-top:8px"><button class="btn sm" id="atmore" onclick="atMore()">load more</button><span class="dim" style="font-size:11.5px" id="atnote"></span></div></div>`,
  update(d){
-   const g=d.gateway, rec=d.recent||[];
-   const ok=rec.filter(r=>r.status==='ok');
-   const avg=ok.length?Math.round(ok.reduce((a,r)=>a+r.ms,0)/ok.length):0;
-   const capped=rec.filter(r=>r.capped).length;
-   const cap=d.gateway.config.num_predict_cap;
-   $('attiles').innerHTML=`
-     <div class="tile"><div class="l">Smart requests</div><div class="v">${fmt(g.stats.total)}</div><div class="s">chat · generate · /v1 chat</div></div>
-     <div class="tile"><div class="l">Passthrough</div><div class="v">${fmt(g.stats.proxied||0)}</div><div class="s">embeddings · tags · pulls</div></div>
-     <div class="tile ${capped?'':''}"><div class="l">Capped turns</div><div class="v ${capped?'s-bad':''}">${fmt(capped)}</div><div class="s">hit ${cap?fmt(cap)+'-tok':'no'} output limit</div></div>
-     <div class="tile"><div class="l">Fallbacks</div><div class="v ${g.stats.fallbacks?'s-warn':''}">${fmt(g.stats.fallbacks)}</div></div>
-     <div class="tile"><div class="l">Avg duration</div><div class="v">${fmt(avg)}<span style="font-size:13px" class="dim"> ms</span></div><div class="s">last ${ok.length} ok</div></div>`;
+   const st=ST||d.stats15||{},req=st.requests||{},lat=st.latency_ms||{},ttft=st.ttft_ms||{},qu=st.queue_ms||{},gen=st.gen_ms||{},rate=st.rate||{},tok=st.tokens||{},rt=st.routing||{};
+   const inf=d.inflight||[],queued=inf.filter(r=>r.phase==='queued').length,running=inf.length-queued;
+   const rtot=Object.values(rt).reduce((a,b)=>a+b,0)||0;const smart=(k)=>rtot?pctf(rt[k]||0,rtot):'—';
+   $('atrng').textContent=rangeLabel();
+   $('attiles').innerHTML=
+     kpi({label:'Traffic',value:nf(req.total||0),unit:'req',sub:`${(rate.req_per_min||0).toFixed(rate.req_per_min>=10?0:1)} req/min · ${nf(req.passthrough||0)} passthrough`,title:rangeLabel()})+
+     kpi({label:'Routing',value:smart('explicit')==='—'?null:pctf((rt.explicit||0)+(rt.alias||0)+(rt.override||0),rtot),unit:'direct',sub:`${smart('capability')} capability · ${smart('complexity')} smart · <span class="${rt.fallback?'s-warn':''}">${smart('fallback')} fallback</span> · ${pctf(req.capped||0,rtot)} capped`,title:'explicit + alias + override = the model the client (or the operator) chose'})+
+     kpi({label:'Latency',value:lat.p50!=null?msf(lat.p50):null,unit:'p50',sub:`p95 ${msf(lat.p95)} · p99 ${msf(lat.p99)} · max ${msf(lat.max)}`})+
+     kpi({label:'TTFT',value:ttft.p50!=null?msf(ttft.p50):null,unit:'p50',sub:`p95 ${msf(ttft.p95)} · streamed ${nf(tok.streamed||0)} <span class="faint" title="a non-streaming reply arrives whole: its TTFT is its whole upstream time">?</span>`})+
+     kpi({label:'Concurrency',value:nf(running),unit:'running',state:queued>=3?'degraded':'',sub:`${nf(queued)} queued · 1 generation slot`})+
+     kpi({label:'Failures',value:nf((req.failed||0)+(req.aborted||0)+(req.cancelled||0)+(req.drop||0)),state:((req.failed||0)+(req.aborted||0))?'critical':'',sub:`${nf(req.failed||0)} failed · ${nf(req.aborted||0)} aborted · ${nf(req.cancelled||0)} cancelled · ${nf(req.drop||0)} dropped`});
+   $('atqueue').innerHTML=metricRows([
+     {k:'depth now',v:nf(queued),cls:queued>=3?'warn':''},{k:'running now',v:nf(running)},
+     {k:'wait avg',v:msf(qu.avg)},{k:'wait p95',v:msf(qu.p95),cls:qu.p95>5000?'warn':''},{k:'wait max',v:msf(qu.max)},{k:'waited (n)',v:nf(qu.n||0)}]);
+   $('attp').innerHTML=metricRows([
+     {k:'output tokens / s',v:tok.out_per_s!=null?tok.out_per_s:'—',title:'output tokens over measured generation seconds'},
+     {k:'input tokens / s (prefill)',v:tok.in_per_s!=null?nf(tok.in_per_s):'—',title:'prompt tokens over time-to-first-byte of streamed replies only'},
+     {k:'tokens in / min',v:kfmt(rate.in_per_min||0)},{k:'tokens out / min',v:kfmt(rate.out_per_min||0)},
+     {k:'generation p50',v:msf(gen.p50)},{k:'generation p95',v:msf(gen.p95)}]);
    renderInflight();
-   $('rcn').textContent=rec.length?rec.length+' kept':'';
-   $('atrecent').innerHTML=RECENT_HEAD+recentRows(rec);
-   const px=d.proxy||[];
-   $('pxn').textContent=px.length?px.length+' kept':'';
-   $('atproxy').innerHTML=PROXY_HEAD+proxyRows(px);
+   if(!_atSig)atFetch(); else atRender();
  }},
 gpus:{title:'GPUs',
  skel:()=>`<div id="gtiles" class="tiles"></div><div id="gcharts"></div>
@@ -1825,11 +1913,12 @@ function setPage(){
   $('ptitle').textContent=PAGES[page].title;
   $('trange').innerHTML=rangeSelector();
   $('page').innerHTML=PAGES[page].skel();
+  _atSig='';
   closeDrawer();
   if(D)PAGES[page].update(D);
   if(page==='agentci'&&PQ.task)setTimeout(()=>{if(_acTaskOpen!==PQ.task)acOpenTask(PQ.task);},400);
 }
-function onRangeChange(){_evSig='';fetchStats().then(()=>{if(D)PAGES[page].update(D);});}
+function onRangeChange(){_evSig='';_atSig='';fetchStats().then(()=>{if(D)PAGES[page].update(D);});}
 async function fetchStats(){
   try{ST=await(await fetch(withTok('/_dash/stats?range='+rangeName()),{cache:'no-store'})).json();}catch(e){}
 }
@@ -1846,7 +1935,7 @@ function renderHeader(d){
     `<span class="gh" title="compute utilization per GPU">${gpus.map(x=>`<span class="badge st-${STATE_CLASS[x.state]||'dim'}" title="GPU ${x.index}: ${x.state}"><i></i>${x.index}: ${x.util==null?'—':x.util+'%'}</span>`).join(' ')||'<span class="u">no GPU</span>'}</span><span class="sep"></span>`+
     `<span class="gh"><b>${(rate.req_per_min||0).toFixed(1)}</b><span class="u">req/min</span></span>`+
     `<span class="gh"><b>${tok.out_per_s!=null?tok.out_per_s:'—'}</b><span class="u">tok/s</span></span>`+
-    `<span class="gh"><b>${nf(d.gateway.stats.total)}</b><span class="u">req since start</span></span><span class="sep"></span>`+
+    `<span class="gh"><b>${nf(d.gateway.stats.total)}</b><span class="u">req since restart</span></span><span class="sep"></span>`+
     `<span class="gh"><b>${new Date().toLocaleTimeString()}</b></span>`;
 }
 document.querySelectorAll('#nav a').forEach(a=>a.onclick=()=>{location.hash='#/'+a.dataset.page;});

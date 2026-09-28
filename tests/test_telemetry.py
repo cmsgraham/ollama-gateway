@@ -59,12 +59,13 @@ def test_request_rows_and_stats(store):
     assert store.counts()["requests"] == 5
 
     s = store.stats(t0, t0 + 60, step=30)
-    assert s["requests"] == {"total": 4, "ok": 3, "failed": 1, "aborted": 0, "drop": 0,
+    assert s["requests"] == {"total": 4, "ok": 3, "failed": 1, "aborted": 0, "cancelled": 0, "drop": 0,
                              "fallback": 1, "capped": 1, "empty": 1, "passthrough": 1}
     assert s["latency_ms"]["p50"] == 300 and s["latency_ms"]["max"] == 500
     assert s["ttft_ms"]["n"] == 2 and s["ttft_ms"]["p50"] == 40
     assert s["queue_ms"]["max"] == 200
-    assert s["tokens"] == {"in": 31, "out": 16, "out_per_s": round(16 / 0.66, 1)}   # rows 1,2,4 all timed
+    assert s["tokens"] == {"in": 31, "out": 16, "out_per_s": round(16 / 0.66, 1), "in_per_s": None, "streamed": 0}
+    assert [r["id"] for r in store.requests(min_ms=400)] == [4, 3]
     assert s["routing"] == {"explicit": 1, "override": 1, "fallback": 1, "alias": 1}
     assert len(s["series"]) == 3 and s["series"][0]["req"] == 4 and s["series"][0]["passthrough"] == 1
     assert s["series"][0]["p95_ms"] == 480
@@ -173,7 +174,9 @@ def test_manifest_digests(tmp_path):
     man.write_text(json.dumps({"layers": [
         {"mediaType": "application/vnd.ollama.image.model", "digest": "sha256:" + "c" * 64},
         {"mediaType": "application/vnd.ollama.image.template", "digest": "sha256:" + "d" * 64}]}))
-    assert telemetry.manifest_digests(str(tmp_path)) == {"c" * 64: "qwen3:8b"}
+    twin = tmp_path / "manifests" / "registry.ollama.ai" / "library" / "qwen3" / "8b-32k"
+    twin.write_text(man.read_text())                       # same blob, another tag
+    assert telemetry.manifest_digests(str(tmp_path)) == {"c" * 64: ["qwen3:8b", "qwen3:8b-32k"]}
     assert telemetry.manifest_digests(str(tmp_path / "missing")) == {}
 
 
@@ -316,6 +319,66 @@ def test_failed_request_is_recorded_with_events(gw):
         assert r["status"] == "FAILED" and "boom" in r["error"]
         types = [e["type"] for e in gw.tel().events()]
         assert "request.failed" in types
+    finally:
+        front.shutdown()
+        up.shutdown()
+
+
+def test_journal_follower_backfills_through_a_stub(gw, tmp_path, monkeypatch):
+    """The follower shells out to journalctl; a stub proves the pipeline from
+    journal line to placement row to event without a real journal."""
+    d1 = "e" * 64
+    stub = tmp_path / "journalctl"
+    stub.write_text("#!/bin/sh\n"
+                    "case \"$*\" in *-f*) exit 0;; esac\n"
+                    f"echo '1700000000.000000 time=x msg=\"using llama-server for model\" model=/b/sha256-{d1}'\n"
+                    "echo '1700000001.000000 load_tensors:        CUDA1 model buffer size =  1234.50 MiB'\n"
+                    "echo '1700000002.000000 llama_kv_cache:      CUDA1 KV buffer size =   100.00 MiB'\n")
+    stub.chmod(0o755)
+    gw.JOURNAL_CMD = str(stub)
+    monkeypatch.setattr(gw, "model_name_for_digest", lambda d: "stub:latest")
+    gw.journal_follower()
+    pl = gw.tel().placements()
+    assert pl[d1]["model"] == "stub:latest" and pl[d1]["gpus"] == {1: {"model_mib": 1234.5, "kv_mib": 100.0, "compute_mib": 0.0}}
+    assert [e["type"] for e in gw.tel().events(type="model.placed")] == ["model.placed"]
+    # a second run starts at the stored load and stores nothing twice
+    gw.journal_follower()
+    assert gw.tel().counts()["placements"] == 2 and len(gw.tel().events(type="model.placed")) == 1
+
+
+def test_cancel_ends_a_live_generation(gw):
+    class _Slow(_MockOllama):
+        delay = 1.5
+    up = _serve(_Slow)
+    gw.UPSTREAM = f"http://127.0.0.1:{up.server_port}"
+    gw._caps_cache["m"] = (None, frozenset({"completion"}))
+    front = _serve(gw.Handler)
+    try:
+        def go():
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{front.server_port}/api/chat",
+                data=json.dumps({"model": "m", "messages": []}).encode(),
+                headers={"Content-Type": "application/json"})
+            try:
+                urllib.request.urlopen(req, timeout=10).read()
+            except Exception:
+                pass
+        t = threading.Thread(target=go)
+        t.start()
+        for _ in range(50):
+            snap = gw.inflight_snapshot()
+            if snap and snap[0].get("gen_start") is not None or (snap and snap[0]["phase_ui"] in ("prefill", "connecting")):
+                break
+            time.sleep(0.05)
+        snap = gw.inflight_snapshot()
+        assert snap and snap[0]["phase_ui"] in ("prefill", "connecting") and snap[0]["ctx"] > 0
+        rid = snap[0]["id"]
+        time.sleep(0.3)
+        assert gw.inflight_cancel(rid) is not None
+        t.join(10)
+        r = gw.tel().requests()[0]
+        assert r["status"] == "cancelled"
+        assert gw.tel().stats(time.time() - 60)["requests"]["cancelled"] == 1
     finally:
         front.shutdown()
         up.shutdown()

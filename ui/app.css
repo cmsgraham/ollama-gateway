@@ -509,3 +509,15 @@ nav a em{font-style:normal}
 .btn.sm{padding:3px 9px;font-size:11.5px}
 tr.hilite td{background:rgba(255,169,77,.08)}
 @media(max-width:760px){.ghead{display:none}.tile.kpi.wide{grid-column:span 2}}
+/* ---------- activity (wave 2) ---------- */
+.ifsub{font-size:11.5px;margin-top:-2px;font-variant-numeric:tabular-nums}
+.ifx{font-size:11px;padding:2px 8px;border-radius:6px;color:var(--dim)}
+tr.anom-warn td:first-child{box-shadow:inset 3px 0 0 var(--warn)}
+tr.anom-bad td:first-child{box-shadow:inset 3px 0 0 var(--bad)}
+#atfilters .inp{font-size:12px;padding:4px 8px}
+@media(max-width:760px){
+  .ifmain{flex-wrap:wrap;row-gap:5px}
+  .ifmodel{flex:1 1 60%;min-width:160px}
+  .ifmeta{white-space:normal}
+  .iftime{min-width:44px;font-size:16px}
+}

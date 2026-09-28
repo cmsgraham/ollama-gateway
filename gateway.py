@@ -711,7 +711,7 @@ def classify_source(ua: str, addr: str, path: str, has_tools: bool, requested: s
     return (ua or "").split("/")[0][:24]
 
 
-def inflight_start(path, model, ptok, streaming, cap=0, source="", ua="", client=""):
+def inflight_start(path, model, ptok, streaming, cap=0, source="", ua="", client="", ctx=0):
     with _inflight_lock:
         _req_seq[0] += 1
         rid = _req_seq[0]
@@ -722,9 +722,61 @@ def inflight_start(path, model, ptok, streaming, cap=0, source="", ua="", client
                           "stream": streaming, "phase": "queued", "start": now,
                           "queued_at": now, "run_at": None, "wall": time.time(),
                           "last": now, "first_byte": None, "out": 0, "cap": cap,
-                          "stall_limit": stall_limit,
+                          "stall_limit": stall_limit, "ctx": ctx,
                           "source": source, "ua": ua, "client": client}
     return rid
+
+
+def close_upstream(resp):
+    """End an upstream stream from another thread. close() alone leaves a reader
+    blocked in recv() until the next byte arrives; shutting the socket down makes
+    that recv return at once, so the handler ends the client's response now."""
+    try:
+        sock = resp.fp.raw._sock            # http.client -> socket.SocketIO -> socket
+        sock.shutdown(socket.SHUT_RDWR)
+    except Exception:
+        pass
+    try:
+        resp.close()
+    except Exception:
+        pass
+
+
+def inflight_cancel(rid, who="operator"):
+    """Abort a live generation the way the watchdog does: close its upstream
+    stream so the handler ends the client's response. Returns the row, or None."""
+    with _inflight_lock:
+        r = _inflight.get(rid)
+        if not r:
+            return None
+        r["aborted"] = f"cancelled by {who}"
+        r["cancelled"] = True
+        resp = r.get("resp")
+    if resp is not None:
+        close_upstream(resp)
+    return r
+
+
+def final_status(rid):
+    """ok, unless the tracker says the stream was aborted or cancelled: a closed
+    upstream reads as a clean end-of-stream, so the record must ask the tracker."""
+    with _inflight_lock:
+        r = _inflight.get(rid) or {}
+        if r.get("aborted"):
+            return "cancelled" if r.get("cancelled") else "aborted"
+    return "ok"
+
+
+def _phase_ui(r):
+    """queued → prefill → decoding, with cancelled/aborted on top (GW-ACT-006).
+    A non-streaming reply arrives whole, so it stays in 'prefill' until done."""
+    if r.get("aborted"):
+        return "cancelled" if r.get("cancelled") else "aborted"
+    if r["phase"] == "queued":
+        return "queued"
+    if r.get("first_byte") is None:
+        return "prefill" if r.get("gen_start") else "connecting"
+    return "decoding"
 
 
 def inflight_timings(rid):
@@ -785,6 +837,7 @@ def inflight_snapshot():
             queued = ((r["run_at"] if r.get("run_at") else now) - r["queued_at"])
             out.append({"id": r["id"], "path": r["path"], "model": r["model"],
                         "tokens": r["tokens"], "stream": r["stream"], "phase": r["phase"],
+                        "phase_ui": _phase_ui(r), "ctx": r.get("ctx") or 0,
                         "elapsed_ms": int(elapsed * 1000), "stall_ms": int(stall * 1000),
                         "queue_ms": int(queued * 1000), "started": r.get("wall"),
                         "ttfb_ms": int(ttfb * 1000) if ttfb is not None else None,
@@ -837,10 +890,7 @@ def watchdog():
                         r["aborted"] = reason
                         victims.append((r["id"], r["model"], reason, int(elapsed), r["resp"]))
             for rid, model, reason, elapsed, resp in victims:      # close outside the lock
-                try:
-                    resp.close()
-                except Exception:
-                    pass
+                close_upstream(resp)
                 _stats["errors"] += 1
                 log(f"[watchdog] aborted #{rid} {model} — {reason} (elapsed {elapsed}s)")
                 emit_event("request.aborted", f"watchdog aborted #{rid} {model}: {reason}",
@@ -1682,7 +1732,8 @@ _digest_names = {"at": 0.0, "map": {}}
 
 
 def model_name_for_digest(digest):
-    """name:tag for a GGUF blob digest, from the manifests on disk (re-read on a miss)."""
+    """name:tag for a GGUF blob digest, from the manifests on disk (re-read on a
+    miss). When several tags share the blob, the one Ollama has loaded wins."""
     now = time.time()
     if digest not in _digest_names["map"] and now - _digest_names["at"] > 5:
         try:
@@ -1690,7 +1741,14 @@ def model_name_for_digest(digest):
         except Exception:
             pass
         _digest_names["at"] = now
-    return _digest_names["map"].get(digest)
+    names = _digest_names["map"].get(digest) or []
+    if not names:
+        return None
+    try:
+        loaded = {m["name"] for m in cached("loaded", 2, get_loaded)}
+    except Exception:
+        loaded = set()
+    return next((n for n in names if n in loaded), names[0])
 
 
 def _placement_event(model, gpu, mib):
@@ -1699,17 +1757,25 @@ def _placement_event(model, gpu, mib):
                source="ollama")
 
 
+JOURNAL_CMD = os.environ.get("OLLAMA_JOURNAL_CMD", "journalctl")   # a stub in tests
+JOURNAL_BACKFILL_DAYS = 7          # first run; later runs start at the last stored load
+JOURNAL_GREP = "buffer size =|using llama-server for model"
+
+
 def journal_follower():
     """Follow the Ollama service journal (GW-TEL-003): the only source on this host
-    of which GPU holds which model. Backfills the last 36 h once, then tails."""
+    of which GPU holds which model. Backfills from the last stored load (a week on
+    the first run — the journal is slow to scan, so the filter runs server-side),
+    then tails."""
     parser = telemetry.JournalParser(tel(), model_name_for_digest, on_event=_placement_event)
     try:
         latest = max((p["ts"] for p in tel().placements().values()), default=0.0)
     except Exception:
         latest = 0.0
-    for args, follow in ((["--since", "-36h"], False), (["-f", "-n", "0"], True)):
+    since = f"@{int(latest) - 60}" if latest else f"-{JOURNAL_BACKFILL_DAYS}d"
+    for args, follow in ((["--since", since, "-g", JOURNAL_GREP], False), (["-f", "-n", "0"], True)):
         try:
-            proc = subprocess.Popen(["journalctl", "-u", OLLAMA_UNIT, "-o", "short-unix", *args],
+            proc = subprocess.Popen([JOURNAL_CMD, "-u", OLLAMA_UNIT, "-o", "short-unix", *args],
                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
         except Exception as e:
             log(f"[journal] cannot follow {OLLAMA_UNIT}: {e!r}")
@@ -1720,15 +1786,14 @@ def journal_follower():
                 ts = float(ts_s)
             except ValueError:
                 ts, msg = None, line
-            if not follow and telemetry._RE_LOAD.search(msg) and ts is not None and ts <= latest:
-                parser.digest = None        # this load is already stored: skip its buffer lines
-                continue
             try:
                 parser.feed(msg, ts=ts)
             except Exception as e:
                 print(f"[journal] {e!r}", file=sys.stderr)
         if not follow:
             proc.wait()
+            n = len(tel().placements())
+            log(f"[journal] backfill from {since}: {n} placed model(s) known")
 
 
 def gpu_history_snapshot():
@@ -2079,7 +2144,8 @@ def telemetry_api(path, query):
         return {"rows": tel().requests(
             since=since, until=until, kind=one("kind"), model=one("model"), source=one("source"),
             status=one("status"), route=one("route"), run_id=one("run"), task_id=one("task"),
-            q=one("q"), limit=min(int(one("limit", 200)), 2000), offset=int(one("offset", 0)))}
+            q=one("q"), min_ms=int(one("min_ms", 0) or 0),
+            limit=min(int(one("limit", 200)), 2000), offset=int(one("offset", 0)))}
     if path == "/_dash/request":
         return tel().request(int(one("id", 0))) or {"error": "no such request"}
     if path == "/_dash/events":
@@ -2439,6 +2505,20 @@ class Handler(BaseHTTPRequestHandler):
             log("[dash] usage/savings counters reset")
             emit_event("usage.reset", "usage counters reset from the dashboard", severity="warning")
             self._send_bytes(200, "application/json", b'{"ok":true}')
+        elif action == "cancel":
+            # Abort a live generation (GW-ACT-011): the client gets a clean end.
+            try:
+                rid = int(body.get("id"))
+            except (TypeError, ValueError):
+                rid = None
+            r = inflight_cancel(rid)
+            if r:
+                log(f"[dash] cancelled #{rid} {r.get('model')} ({r.get('phase')})")
+                emit_event("request.cancelled", f"#{rid} {r.get('model')} cancelled from the dashboard",
+                           severity="warning", entity_type="request", entity_id=rid,
+                           meta={"model": r.get("model"), "phase": r.get("phase")}, correlation_id=rid)
+            self._send_bytes(200, "application/json",
+                             json.dumps({"ok": True, "cancelled": bool(r)}).encode())
         elif action == "clear_inflight":
             # Remove ONE tracker row (e.g. a leaked/orphaned "connecting…" entry).
             # This only clears the dashboard's bookkeeping — it does not abort a
@@ -2632,7 +2712,7 @@ class Handler(BaseHTTPRequestHandler):
         _client = (self.client_address[0] if self.client_address else "") or ""
         _src = classify_source(_ua, _client, self.path, bool(body.get("tools")), requested)
         rid = inflight_start(self.path, model, ptok, streaming, eff_cap,
-                             source=_src, ua=_ua[:160], client=_client)
+                             source=_src, ua=_ua[:160], client=_client, ctx=ctx)
         _wall0 = time.time()
         base_row = {"id": rid, "ts": _wall0, "path": self.path, "requested": requested,
                     "tokens": ptok, "stream": streaming, "why": why,
@@ -2681,6 +2761,25 @@ class Handler(BaseHTTPRequestHandler):
                         if not first:
                             raise IOError("empty upstream response")
                     except Exception as e:
+                        with _inflight_lock:
+                            _row = _inflight.get(rid) or {}
+                            _ab, _cancelled = _row.get("aborted"), _row.get("cancelled")
+                        if _ab:
+                            # an operator cancel or a watchdog abort during prefill is
+                            # not an upstream failure: no fallback, one honest record
+                            status = "cancelled" if _cancelled else "aborted"
+                            log(f"  {status} before first byte ({m}): {_ab}")
+                            record({**base_row, "t": _now(), "ts_end": time.time(),
+                                    "model": m, "in": 0, "out": 0, "ctx": ctx,
+                                    "fallback": m != model,
+                                    "route": "fallback" if m != model else route,
+                                    "status": status, "error": _ab, **inflight_timings(rid),
+                                    "ms": int((time.monotonic() - t0) * 1000)})
+                            err = {"error": {"message": f"gateway: request {status}: {_ab}",
+                                             "type": "cancelled"}} if oai else {"error": f"gateway: {status}: {_ab}"}
+                            self._send_bytes(499 if _cancelled else 504, "application/json",
+                                             json.dumps(err).encode())
+                            return
                         # surface Ollama's actual error message (e.g. "model does not
                         # support images"), not just the bare status code
                         detail = ""
@@ -2774,14 +2873,17 @@ class Handler(BaseHTTPRequestHandler):
                             self.wfile.write(json.dumps(
                                 native_final_to_oai(nat_final, rid)).encode())
                             self.wfile.flush()
-                        status = "ok"
+                        status = final_status(rid)
+                        if status != "ok":
+                            log(f"  {status} mid-stream ({m}): stream closed")
                     except Exception as e:
                         # distinguish a watchdog abort from an ordinary client/upstream drop
                         with _inflight_lock:
-                            ab = (_inflight.get(rid) or {}).get("aborted")
+                            _row = _inflight.get(rid) or {}
+                            ab, cancelled = _row.get("aborted"), _row.get("cancelled")
                         if ab:
-                            status = "aborted"
-                            log(f"  aborted mid-stream ({m}): {ab}")
+                            status = "cancelled" if cancelled else "aborted"
+                            log(f"  {status} mid-stream ({m}): {ab}")
                         else:
                             status = "drop"
                             log(f"  mid-stream drop ({m}): {e!r}")

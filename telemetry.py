@@ -104,6 +104,10 @@ class Store:
             self._db.execute("PRAGMA journal_mode=WAL")
             self._db.execute("PRAGMA synchronous=NORMAL")
             self._db.executescript(SCHEMA)
+            cols = {r[1] for r in self._db.execute("PRAGMA table_info(requests)")}
+            if "decode_ms" not in cols:                  # added after the first deploy
+                self._db.execute("ALTER TABLE requests ADD COLUMN decode_ms INTEGER")
+                self._db.commit()
         self._last_prune = 0.0
 
     # ------------------------------------------------------------- requests
@@ -118,7 +122,7 @@ class Store:
             "route": doc.get("route"), "fallback": 1 if doc.get("fallback") else 0,
             "status": doc.get("status"),
             "queue_ms": doc.get("queue_ms"), "ttft_ms": doc.get("ttft_ms"),
-            "gen_ms": doc.get("gen_ms"), "ms": doc.get("ms"),
+            "gen_ms": doc.get("gen_ms"), "decode_ms": doc.get("decode_ms"), "ms": doc.get("ms"),
             "tin": doc.get("in"), "tout": doc.get("out"), "ctx": doc.get("ctx"),
             "cap": doc.get("cap"), "done_reason": doc.get("done_reason"),
             "cap_kind": doc.get("cap_kind"),
@@ -145,7 +149,7 @@ class Store:
 
     def requests(self, since=None, until=None, kind=None, model=None, source=None,
                  status=None, route=None, run_id=None, task_id=None, q=None,
-                 limit=200, offset=0):
+                 min_ms=0, limit=200, offset=0):
         """Filtered request rows (newest first) for the Activity history."""
         where, args = [], []
         if since is not None:
@@ -157,6 +161,8 @@ class Store:
                          ("run_id", run_id), ("task_id", task_id)):
             if val:
                 where.append(f"{col} = ?"); args.append(val)
+        if min_ms:
+            where.append("ms >= ?"); args.append(int(min_ms))
         if q:
             like = f"%{q}%"
             where.append("(requested LIKE ? OR model LIKE ? OR source LIKE ? OR client LIKE ? "
@@ -192,7 +198,7 @@ class Store:
         with self._lock:
             rows = self._db.execute(
                 "SELECT ts, kind, model, source, route, fallback, status, queue_ms, ttft_ms, "
-                "gen_ms, ms, tin, tout, cap_kind, flags FROM requests WHERE ts >= ? AND ts < ?",
+                "gen_ms, decode_ms, ms, tin, tout, cap_kind, flags FROM requests WHERE ts >= ? AND ts < ?",
                 (since, until)).fetchall()
         smart = [r for r in rows if r["kind"] == "smart"]
         passthrough = [r for r in rows if r["kind"] == "passthrough"]
@@ -209,6 +215,7 @@ class Store:
         counts = {"total": len(smart), "ok": len(ok),
                   "failed": sum(1 for r in smart if r["status"] == "FAILED"),
                   "aborted": sum(1 for r in smart if r["status"] == "aborted"),
+                  "cancelled": sum(1 for r in smart if r["status"] == "cancelled"),
                   "drop": sum(1 for r in smart if r["status"] == "drop"),
                   "fallback": sum(1 for r in smart if r["fallback"]),
                   "capped": sum(1 for r in smart if r["cap_kind"]),
@@ -235,7 +242,7 @@ class Store:
                 b["req"] += 1
                 b["in"] += r["tin"] or 0
                 b["out"] += r["tout"] or 0
-                if r["status"] in ("FAILED", "aborted", "drop"):
+                if r["status"] in ("FAILED", "aborted", "drop", "cancelled"):
                     b["failed"] += 1
                 if r["fallback"]:
                     b["fallback"] += 1
@@ -291,6 +298,10 @@ class Store:
         timed_ok = [r for r in ok if r["gen_ms"]]
         gen_total_s = sum(r["gen_ms"] for r in timed_ok) / 1000.0
         tout_timed = sum((r["tout"] or 0) for r in timed_ok)
+        # prefill rate only where TTFT is a prefill (streamed replies: decode followed)
+        streamed = [r for r in ok if r["decode_ms"] and r["ttft_ms"]]
+        prefill_s = sum(r["ttft_ms"] for r in streamed) / 1000.0
+        tin_streamed = sum((r["tin"] or 0) for r in streamed)
         return {
             "since": since, "until": until, "step": step,
             "requests": counts,
@@ -299,7 +310,9 @@ class Store:
             "queue_ms": dist([r["queue_ms"] for r in smart]),
             "gen_ms": dist([r["gen_ms"] for r in ok]),
             "tokens": {"in": tin, "out": tout,
-                       "out_per_s": round(tout_timed / gen_total_s, 1) if gen_total_s > 0 else None},
+                       "out_per_s": round(tout_timed / gen_total_s, 1) if gen_total_s > 0 else None,
+                       "in_per_s": round(tin_streamed / prefill_s) if prefill_s > 0 else None,
+                       "streamed": len(streamed)},
             "rate": {"req_per_min": round(len(smart) / span_min, 2),
                      "in_per_min": round(tin / span_min), "out_per_min": round(tout / span_min)},
             "routing": routing,
@@ -422,6 +435,14 @@ class Store:
                 (ts or time.time(), model, digest, gpu, model_mib, kv_mib, compute_mib))
             self._db.commit()
 
+    def has_placement(self, digest, ts, tolerance=2.0):
+        """Is this load (digest at this journal time) already stored?"""
+        with self._lock:
+            row = self._db.execute(
+                "SELECT 1 FROM placements WHERE digest=? AND ts BETWEEN ? AND ? LIMIT 1",
+                (digest, ts - tolerance, ts + tolerance)).fetchone()
+        return row is not None
+
     def placements(self):
         """The latest load of every digest: {digest: {model, ts, gpus: {gpu: {...}}}}."""
         # a load is the run of rows from one "using llama-server" line; the parser
@@ -488,10 +509,14 @@ class JournalParser:
     def feed(self, line, ts=None):
         m = _RE_LOAD.search(line)
         if m:
+            load_ts = ts or time.time()
+            if ts is not None and self.store.has_placement(m.group(2), ts):
+                self.digest = None          # already stored: skip this load's buffer lines
+                return "known"
             self.digest = m.group(2)
             self.model = self.name_for_digest(self.digest)
             self.seen = {}
-            self.load_ts = ts or time.time()
+            self.load_ts = load_ts
             return "load"
         if not self.digest:
             return None
@@ -509,7 +534,9 @@ class JournalParser:
 
 
 def manifest_digests(models_dir):
-    """{gguf blob digest: 'name:tag'} from the manifests Ollama keeps on disk."""
+    """{gguf blob digest: ['name:tag', ...]} from the manifests Ollama keeps on disk.
+    Several tags share one blob (qwen3:8b and qwen3:8b-32k differ only in params),
+    so a digest names every tag it backs; the caller picks the one in use."""
     out = {}
     root = os.path.join(models_dir, "manifests")
     for dirpath, _dirs, files in os.walk(root):
@@ -527,5 +554,7 @@ def manifest_digests(models_dir):
                 if layer.get("mediaType", "").endswith(".model"):
                     dg = (layer.get("digest") or "").split(":")[-1]
                     if dg:
-                        out[dg] = f"{name}:{fn}"
+                        out.setdefault(dg, []).append(f"{name}:{fn}")
+    for names in out.values():
+        names.sort()
     return out
