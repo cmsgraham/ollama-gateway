@@ -105,7 +105,7 @@ function table(cols,rows,o){
   o=o||{};
   const head=`<tr>`+cols.map(c=>`<th${c.num?' class="num"':''}${c.title?` title="${escC(c.title)}"`:''}>${c.h}</th>`).join('')+`</tr>`;
   if(!rows.length)return `<table${o.cls?` class="${o.cls}"`:''}>${head}<tr><td colspan="${cols.length}" class="idle">${escC(o.empty||'nothing in this range')}</td></tr></table>`;
-  return `<table${o.cls?` class="${o.cls}"`:''}>${head}`+rows.map(r=>`<tr${r._cls?` class="${r._cls}"`:''}${r._onclick?` onclick="${r._onclick}" style="cursor:pointer"`:''}>`+cols.map(c=>`<td${c.num?' class="num'+(c.dim?' dim':'')+'"':(c.dim?' class="dim"':'')}>${c.f?c.f(r):escC(r[c.k])}</td>`).join('')+`</tr>`).join('')+`</table>`;}
+  return `<table${o.cls?` class="${o.cls}"`:''}>${head}`+rows.map(r=>`<tr${r._cls?` class="${r._cls}"`:''}${r._onclick?` onclick="${r._onclick}" tabindex="0" onkeydown="if(event.key==='Enter'){${r._onclick}}" style="cursor:pointer"`:''}>`+cols.map(c=>`<td${c.num?' class="num'+(c.dim?' dim':'')+'"':(c.dim?' class="dim"':'')}>${c.f?c.f(r):escC(r[c.k])}</td>`).join('')+`</tr>`).join('')+`</table>`;}
 
 /* ---------- request detail drawer (GW-ACT-012); also the target of linkRequest ---------- */
 async function openRequest(id){

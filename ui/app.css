@@ -1,7 +1,7 @@
   :root{
     --bg:#0b0c0f; --side:#08090c; --panel:#12141a; --panel2:#181b22;
     --line:#20242c; --line2:#2c313b;
-    --fg:#e8eaee; --dim:#939ca8; --faint:#5f6771;
+    --fg:#e8eaee; --dim:#939ca8; --faint:#7a8391;
     --acc:#ffa94d; --acc-dim:#c77f33;
     --ok:#51cf66; --warn:#fcc419; --bad:#ff6b6b; --blue:#4dabf7; --purple:#b197fc;
   }
@@ -23,7 +23,7 @@
   .brand{display:flex;align-items:center;gap:10px;padding:18px 18px 16px;
          font-weight:700;letter-spacing:.4px;font-size:14.5px}
   .brand .mark{width:26px;height:26px;border-radius:8px;flex:none;
-         background:linear-gradient(135deg,var(--acc),#ff7849);
+         background:var(--acc);
          display:flex;align-items:center;justify-content:center;color:#1a1206;font-size:13px;font-weight:800}
   .brand small{display:block;font-weight:400;font-size:10px;color:var(--faint);letter-spacing:1px}
   nav{padding:6px 10px;display:flex;flex-direction:column;gap:2px}
@@ -38,7 +38,7 @@
   .sfoot{margin-top:auto;padding:14px 18px;border-top:1px solid var(--line);font-size:11.5px;color:var(--dim)}
   .sfoot .dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--bad);
               margin-right:7px;vertical-align:middle}
-  .sfoot .dot.up{background:var(--ok);box-shadow:0 0 8px rgba(81,207,102,.5)}
+  .sfoot .dot.up{background:var(--ok)}
 
   main{flex:1;min-width:0;display:flex;flex-direction:column}
   .topbar{display:flex;align-items:center;gap:14px;padding:0 26px;height:54px;flex:none;
@@ -251,13 +251,13 @@
   .sec>h3:after{content:'';flex:1;height:1px;background:var(--line)}
   .sec>h3 .cnt{color:var(--faint);font-weight:500;letter-spacing:0}
 
-  .tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(158px,1fr));gap:12px;margin-bottom:30px}
-  .tile{background:var(--panel);border:1px solid var(--line);border-radius:11px;padding:13px 15px;min-width:0}
+  .tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-bottom:22px}
+  .tile{background:var(--panel);border:1px solid var(--line);border-radius:9px;padding:11px 13px;min-width:0}
   .tile .l{font-size:10px;letter-spacing:1px;text-transform:uppercase;color:var(--faint);margin-bottom:5px}
-  .tile .v{font-size:21px;font-weight:650;font-variant-numeric:tabular-nums;line-height:1.15;
+  .tile .v{font-size:20px;font-weight:650;font-variant-numeric:tabular-nums;line-height:1.15;
            overflow-wrap:anywhere}
   .tile .s{font-size:11.5px;color:var(--dim);margin-top:3px}
-  .tile.hl{border-color:rgba(255,169,77,.4);background:linear-gradient(180deg,rgba(255,169,77,.07),var(--panel))}
+  .tile.hl{border-color:rgba(255,169,77,.45)}
   .tile.hl .v{color:var(--acc)}
   /* --- usage card: cost and tokens of ONE period, always together ------------- */
   .ucard{grid-column:span 2;user-select:none}
@@ -563,3 +563,14 @@ tr.anom-bad td:first-child{box-shadow:inset 3px 0 0 var(--bad)}
 .lgt td{padding:3px 8px;border-bottom:1px solid var(--line);vertical-align:top}
 .lgt th{position:sticky;top:0;background:var(--panel)}
 .lgt tr.lg-error td:last-child{color:var(--bad)} .lgt tr.lg-warn td:last-child{color:var(--warn)} .lgt tr.lg-action td:last-child{color:var(--acc)}
+
+/* ---------- visual refinement (wave 6) ---------- */
+.content{max-width:1800px}
+table tr:hover td{background:rgba(255,255,255,.025)}
+td{padding:6px 10px}
+.num,.mv,.gh,.mono{font-variant-numeric:tabular-nums}
+.sec>table th,.lgt th{position:sticky;top:54px;background:var(--bg);z-index:2}
+:focus-visible{outline:2px solid var(--acc);outline-offset:2px;border-radius:4px}
+tr[tabindex]:focus-visible td{background:rgba(255,169,77,.07)}
+.btn:focus-visible,.inp:focus-visible,.rbtn:focus-visible{outline:2px solid var(--acc);outline-offset:1px}
+@media(max-width:760px){.sec>table th,.lgt th{position:static}}
