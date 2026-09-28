@@ -48,6 +48,36 @@ Everything else (`/api/tags`, `/api/embeddings`, `/v1/*`, pulls) is passed throu
   in `ragcore.py` (`OLLAMA = ...`). Then restart the RAG servers.
 - **Cline**: Settings → Ollama → Base URL `http://127.0.0.1:11500`.
 
+## Dashboard and telemetry (rebuilt 2026-09-27)
+
+The UI is static files in `ui/` (`index.html`, `app.css`, `components.js`,
+`app.js`), read per request under `/` and `/ui/*` — edit and refresh, no
+restart. Backend changes (`gateway.py`, `telemetry.py`, `health.py`) need
+`sudo systemctl restart ollama-gateway.service`, done only when `/_dash/data`
+shows an empty in-flight list: a restart aborts whatever is generating.
+
+Everything time-ranged comes from `telemetry.db` (SQLite, beside this file):
+
+- `requests` — one row per completed request: measured queue / TTFT /
+  generation time, tokens, route reason, status, and the agent-ci
+  run/task/stage/project headers when present (90 days).
+- `gpu_samples` — every 5 s: VRAM, compute, temperature, power and limit,
+  clocks, fan, throttle mask, PCIe gen/width and throughput (8 days).
+- `events` — model, GPU, routing, gateway, policy and agent-ci events with a
+  severity, an entity and a correlation id (90 days).
+- `placements` — which GPU holds which model, from the Ollama journal's
+  per-device buffer lines at load (the only source of that fact on this host).
+
+Read-only JSON, all under `/_dash/` and scoped by `?range=15m|1h|6h|24h|7d`:
+`stats`, `requests`, `request?id=`, `events`, `gpu`, `models`, `intel`,
+`trace?run=|task=`, `runs`, `placements`, `health`, `telemetry`.
+
+Derived states and findings are rules in `health.py` and carry the numbers
+that fired them. Not measurable here and shown as such: per-process GPU
+memory (WSL2) and KV-cache usage (Ollama).
+
+Tests: `python3 -m pytest tests -q`.
+
 ## Config
 All knobs are at the top of `gateway.py`: `CTX_BUCKETS`, `CTX_CAP`,
 `MODEL_ALIASES`, `FALLBACK_CHAIN`, timeouts, and the `ENABLE_COMPLEXITY_ROUTING`
