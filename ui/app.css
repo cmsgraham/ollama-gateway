@@ -526,3 +526,33 @@ tr.anom-bad td:first-child{box-shadow:inset 3px 0 0 var(--bad)}
       border:1px solid var(--line);border-radius:10px;background:var(--panel);font-variant-numeric:tabular-nums}
 .acgw .ctitle{margin:0;flex-basis:100%}
 .acgw .u{color:var(--faint);font-size:11px}
+/* ---------- GPU console (wave 4) ---------- */
+.trkbox{margin-top:6px}
+.trk{display:grid;grid-template-columns:118px 1fr;gap:10px;align-items:center;margin-bottom:4px}
+.trkl{font-size:11.5px;color:var(--dim);display:flex;flex-direction:column;gap:1px}
+.trkl b{color:var(--fg);font-variant-numeric:tabular-nums;font-size:14px}
+.trkl .u{color:var(--faint);font-size:10.5px;margin-left:2px}
+.trksvg{width:100%;height:64px;display:block;background:var(--panel);border:1px solid var(--line);border-radius:8px;cursor:crosshair}
+.trksvg .grid{stroke:var(--line2);stroke-width:1}
+.trksvg .ln{fill:none;stroke-width:2;stroke-linejoin:round;stroke-linecap:round;vector-effect:non-scaling-stroke}
+.trksvg .tick{fill:var(--faint);font-size:9px}
+.trksvg .thr{stroke:var(--warn);stroke-width:1;stroke-dasharray:none;opacity:.55;vector-effect:non-scaling-stroke}
+.trksvg .thr.bad{stroke:var(--bad)}
+.trksvg .thrl{fill:var(--faint);font-size:8.5px}
+.trksvg .xh{stroke:rgba(255,255,255,.35);stroke-width:1;vector-effect:non-scaling-stroke}
+.trksvg .xd{stroke:var(--panel);stroke-width:2}
+.trkaxis{display:flex;justify-content:space-between;font-size:10.5px;color:var(--faint);margin-top:2px;font-variant-numeric:tabular-nums}
+.gpucard{background:var(--panel);border:1px solid var(--line);border-radius:11px;padding:13px 15px;margin-bottom:16px}
+.gpucard.hilite{border-color:rgba(255,169,77,.5)}
+.gpuh{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:8px;font-size:13px}
+.gpuh b{font-size:15px}
+.gpugrid{display:grid;grid-template-columns:minmax(300px,1.1fr) minmax(320px,2fr);gap:14px 26px}
+@media(max-width:900px){.gpugrid{grid-template-columns:1fr}}
+.insight{display:grid;grid-template-columns:auto 1fr auto;gap:12px;align-items:center;padding:6px 0;border-bottom:1px solid var(--line);font-size:12.5px}
+.insight .mono{font-size:11px}
+.unav{font-size:11.5px;color:var(--faint)}
+@media(max-width:760px){
+  .attn-r,.insight{grid-template-columns:1fr;gap:4px}
+  .attn-r .mono,.insight .mono{font-size:10.5px}
+}
+#geff td:first-child,#geff a.obj{white-space:nowrap}

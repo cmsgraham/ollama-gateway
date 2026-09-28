@@ -132,3 +132,53 @@ def health(stats15, gpus, inflight, gpu_summary15, backend_ok=True, stats1h=None
     state = ("healthy", "degraded", "critical")[worst]
     reasons.sort(key=lambda r: -sev[r["severity"]])
     return {"state": state, "reasons": reasons}
+
+
+# ------------------------------------------------- GPU insights over a range
+SATURATED_SHARE = 0.20
+THERMAL_SHARE = 0.10
+POWER_IDLE_SHARE = 0.10
+INSIGHT_IDLE_ALLOC = 0.50
+
+
+def gpu_insights(summary, hours_label="the range"):
+    """Deterministic findings per GPU from Store.gpu_summary() over the selected
+    range (GW-GPU-019..022, GW-GPU-026). Each carries the ratios that fired it."""
+    out = []
+    for s in summary or []:
+        i, n = s["gpu"], s.get("samples") or 0
+        if not n:
+            continue
+        mins = round(n * 5 / 60)
+        ia = s.get("idle_alloc_ratio") or 0
+        if ia >= INSIGHT_IDLE_ALLOC and (s.get("used_avg") or 0) > 0:
+            out.append({"gpu": i, "rule": "idle_allocation", "severity": "warning",
+                        "message": f"Idle allocation: GPU {i} held {(s['used_avg'] or 0) / 1024:.1f} GiB of VRAM "
+                                   f"while compute stayed below {GPU_ACTIVE_UTIL}% for {ia:.0%} of {hours_label} "
+                                   f"(~{round(mins * ia)} of {mins} min)",
+                        "numbers": {"idle_alloc_ratio": ia, "used_avg_mib": s.get("used_avg")}})
+        sat = s.get("saturated_ratio") or 0
+        if sat >= SATURATED_SHARE:
+            out.append({"gpu": i, "rule": "sustained_saturation", "severity": "warning",
+                        "message": f"Sustained saturation: GPU {i} was at or above {GPU_SATURATED_UTIL}% compute "
+                                   f"for {sat:.0%} of {hours_label}",
+                        "numbers": {"saturated_ratio": sat}})
+        hot = s.get("hot_ratio") or 0
+        if hot >= THERMAL_SHARE or (s.get("temp_max") or 0) >= GPU_TEMP_CRIT:
+            out.append({"gpu": i, "rule": "thermal_risk", "severity": "critical" if (s.get("temp_max") or 0) >= GPU_TEMP_CRIT else "warning",
+                        "message": f"Thermal: GPU {i} reached {s.get('temp_max')}°C and sat at or above {GPU_TEMP_WARN}°C "
+                                   f"for {hot:.0%} of {hours_label}",
+                        "numbers": {"temp_max": s.get("temp_max"), "hot_ratio": hot}})
+        th = s.get("throttled_ratio") or 0
+        if th > 0:
+            out.append({"gpu": i, "rule": "throttling", "severity": "warning",
+                        "message": f"Throttling: GPU {i} reported a thermal, slowdown or power-brake event in "
+                                   f"{th:.0%} of samples",
+                        "numbers": {"throttled_ratio": th}})
+        pi = s.get("power_idle_ratio") or 0
+        if pi >= POWER_IDLE_SHARE:
+            out.append({"gpu": i, "rule": "inefficient_power", "severity": "warning",
+                        "message": f"Power without work: GPU {i} drew at least 60% of its power limit while compute "
+                                   f"stayed below {GPU_ACTIVE_UTIL}% for {pi:.0%} of {hours_label}",
+                        "numbers": {"power_idle_ratio": pi, "avg_power": s.get("avg_power"), "plimit": s.get("plimit")}})
+    return out

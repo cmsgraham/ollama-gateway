@@ -65,3 +65,18 @@ def test_degraded_is_one_warning():
     assert h["state"] == "critical" and h["reasons"][0]["rule"] == "gpu_thermal"
     h = health.health(stats(), [gpu()], [{"phase": "queued"}] * 6, [])
     assert h["state"] == "critical" and h["reasons"][0]["rule"] == "queue"
+
+
+def test_gpu_insights_fire_on_ratios():
+    summ = [{"gpu": 0, "samples": 180, "idle_alloc_ratio": 0.8, "used_avg": 18000, "saturated_ratio": 0.0,
+             "hot_ratio": 0.0, "temp_max": 70, "throttled_ratio": 0.0, "power_idle_ratio": 0.0},
+            {"gpu": 1, "samples": 180, "idle_alloc_ratio": 0.0, "used_avg": 100, "saturated_ratio": 0.3,
+             "hot_ratio": 0.2, "temp_max": 89, "throttled_ratio": 0.05, "power_idle_ratio": 0.5,
+             "avg_power": 200, "plimit": 250},
+            {"gpu": 2, "samples": 0}]
+    ins = health.gpu_insights(summ, "the last hour")
+    rules = [(i["gpu"], i["rule"]) for i in ins]
+    assert rules == [(0, "idle_allocation"), (1, "sustained_saturation"), (1, "thermal_risk"),
+                     (1, "throttling"), (1, "inefficient_power")]
+    assert "17.6 GiB" in ins[0]["message"] and "80%" in ins[0]["message"] and "12 of 15 min" in ins[0]["message"]
+    assert ins[2]["severity"] == "critical" and ins[2]["numbers"]["temp_max"] == 89

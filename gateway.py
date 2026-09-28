@@ -2123,6 +2123,60 @@ def health_report():
     return rep
 
 
+def gpu_console(name, since, until, step):
+    """The GPU page over a range (GW-GPU-008..026): series, per-GPU summary and
+    insights, the models placed on each card with their weight/KV allocation,
+    what is running or queued on it now, its context occupancy and its output
+    throughput over the range — all from measured records."""
+    series = tel().gpu_series(since, until, step)
+    summary = tel().gpu_summary(since, until)
+    label = {"15m": "the last 15 min", "1h": "the last hour", "6h": "the last 6 h",
+             "24h": "the last 24 h", "7d": "the last 7 days"}.get(name, "the range")
+    insights = health.gpu_insights(summary, label)
+    placements = cached("placements", 5, lambda: tel().placements())
+    loaded = {m["name"] for m in cached("loaded", 2, get_loaded)}
+    st = range_stats(name) if name in telemetry.RANGES else tel().stats(since, until, step)
+    by_model = {m["model"]: m for m in st.get("by_model", [])}
+    inflight = inflight_snapshot()
+    gpus = {}
+    for p in placements.values():
+        for g, v in p["gpus"].items():
+            if (v.get("model_mib") or 0) <= 0:
+                continue
+            gi = gpus.setdefault(int(g), {"models": [], "active": 0, "queued": 0, "ctx_used": 0,
+                                          "ctx_max": 0, "tout": 0, "gen_ms": 0, "req": 0})
+            name_ = p.get("model") or p["digest"][:12]
+            m = by_model.get(name_) or {}
+            gi["models"].append({"model": name_, "loaded": name_ in loaded,
+                                 "model_mib": v.get("model_mib"), "kv_mib": v.get("kv_mib"),
+                                 "compute_mib": v.get("compute_mib"),
+                                 "req": m.get("req", 0), "tok_s": m.get("tok_s"), "share": m.get("share")})
+            gi["req"] += m.get("req", 0)
+            gi["tout"] += m.get("out", 0)
+            for r in inflight:
+                if r["model"] == name_:
+                    if r["phase"] == "queued":
+                        gi["queued"] += 1
+                    else:
+                        gi["active"] += 1
+                        gi["ctx_used"] += (r.get("tokens") or 0) + (r.get("out") or 0)
+                        gi["ctx_max"] += r.get("ctx") or 0
+    # generation seconds per GPU over the range, for tokens/s and GPU-s per request
+    for m in st.get("by_model", []):
+        for p in placements.values():
+            if p.get("model") == m["model"]:
+                for g, v in p["gpus"].items():
+                    if (v.get("model_mib") or 0) > 0 and int(g) in gpus:
+                        gpus[int(g)]["gen_ms"] += int((m.get("gen_s") or 0) * 1000)
+    for gi in gpus.values():
+        gi["models"].sort(key=lambda x: -(x["model_mib"] or 0))
+    return {"range": name, "since": since, "until": until, "step": step,
+            "series": series, "summary": summary, "insights": insights,
+            "per_gpu": {str(k): v for k, v in gpus.items()},
+            "unavailable": {"process_mapping": "WSL2 hides process names and per-process memory from nvidia-smi",
+                            "kv_cache_usage": "Ollama exposes the KV cache allocation at load, not its use"}}
+
+
 def _range_bounds(q):
     """(since, until, step) for a ?range= query (15m/1h/6h/24h/7d, default 1h)."""
     name = (q.get("range") or ["1h"])[0]
@@ -2154,9 +2208,7 @@ def telemetry_api(path, query):
             entity_type=one("entity_type"), entity_id=one("entity_id"),
             correlation_id=one("correlation"), limit=min(int(one("limit", 200)), 2000))}
     if path == "/_dash/gpu":
-        return {"since": since, "until": until, "step": step,
-                "series": tel().gpu_series(since, until, step),
-                "summary": tel().gpu_summary(since, until)}
+        return gpu_console((q.get("range") or ["1h"])[0], since, until, step)
     if path == "/_dash/placements":
         return tel().placements()
     if path == "/_dash/runs":

@@ -283,6 +283,8 @@ class Store:
             timed = [(o, g) for o, g in zip(m.pop("_out_timed"), gen) if g]
             gen_s = sum(g for _o, g in timed) / 1000.0
             m["tok_s"] = round(sum(o for o, _g in timed) / gen_s, 1) if gen_s > 0 else None
+            m["gen_s"] = round(gen_s, 1)
+            m["gen_s_per_req"] = round(gen_s / m["ok"], 2) if m["ok"] else None
             m["share"] = round(100.0 * m["req"] / len(smart), 1) if smart else 0
             models.append(m)
         models.sort(key=lambda m: m["req"], reverse=True)
@@ -465,20 +467,36 @@ class Store:
         with self._lock:
             rows = self._db.execute(
                 "SELECT gpu, COUNT(*) n, SUM(CASE WHEN util >= 5 THEN 1 ELSE 0 END) active, "
-                "AVG(used) used, AVG(util) util, AVG(power) power, MAX(temp) temp_max, "
-                "SUM(CASE WHEN util < 5 AND used > total * 0.3 THEN 1 ELSE 0 END) idle_alloc "
+                "AVG(used) used, MAX(used) used_max, MAX(total) total, AVG(util) util, AVG(power) power, "
+                "MAX(power) power_max, MAX(plimit) plimit, MAX(temp) temp_max, AVG(temp) temp_avg, "
+                "SUM(CASE WHEN util < 5 AND used > total * 0.3 THEN 1 ELSE 0 END) idle_alloc, "
+                "SUM(CASE WHEN util >= 95 THEN 1 ELSE 0 END) saturated, "
+                "SUM(CASE WHEN temp >= 80 THEN 1 ELSE 0 END) hot, "
+                "SUM(CASE WHEN (throttle & 232) <> 0 THEN 1 ELSE 0 END) throttled, "
+                "SUM(CASE WHEN util < 5 AND plimit > 0 AND power >= plimit * 0.6 THEN 1 ELSE 0 END) power_idle, "
+                "AVG(rx) rx, AVG(tx) tx "
                 "FROM gpu_samples WHERE t >= ? AND t < ? GROUP BY gpu", (int(since), int(until))).fetchall()
         out = []
         for r in rows:
             n = r["n"] or 0
             hours = n * 5 / 3600.0            # samples are 5 s apart
-            out.append({"gpu": r["gpu"], "samples": n,
+            out.append({"gpu": r["gpu"], "samples": n, "hours": round(hours, 3),
                         "active_ratio": round(r["active"] / n, 3) if n else None,
                         "idle_alloc_ratio": round(r["idle_alloc"] / n, 3) if n else None,
+                        "saturated_ratio": round(r["saturated"] / n, 3) if n else None,
+                        "hot_ratio": round(r["hot"] / n, 3) if n else None,
+                        "throttled_ratio": round(r["throttled"] / n, 3) if n else None,
+                        "power_idle_ratio": round(r["power_idle"] / n, 3) if n else None,
                         "vram_hours_gib": round((r["used"] or 0) / 1024.0 * hours, 2),
+                        "used_avg": round(r["used"]) if r["used"] is not None else None,
+                        "used_max": r["used_max"], "total": r["total"],
                         "avg_util": round(r["util"]) if r["util"] is not None else None,
                         "avg_power": round(r["power"], 1) if r["power"] is not None else None,
+                        "power_max": r["power_max"], "plimit": r["plimit"],
                         "temp_max": r["temp_max"],
+                        "temp_avg": round(r["temp_avg"], 1) if r["temp_avg"] is not None else None,
+                        "rx_avg": round(r["rx"]) if r["rx"] is not None else None,
+                        "tx_avg": round(r["tx"]) if r["tx"] is not None else None,
                         "energy_wh": round((r["power"] or 0) * hours, 1)})
         return out
 

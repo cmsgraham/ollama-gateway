@@ -330,6 +330,63 @@ function routeStrip(rt){
     failover:</b> a failed attempt (timeout / upstream error) falls through to the next model in the chain (counted as fb).</div>`;
 }
 
+let _gpuSig='',_gpuData=null;
+async function gpuFetch(){
+  try{_gpuData=await(await fetch(withTok('/_dash/gpu?range='+rangeName()),{cache:'no-store'})).json();}catch(e){return;}
+  gpuRender();
+}
+function gpuRender(){
+  const d=D,G=_gpuData;if(!d||!G||!$('gcards'))return;
+  const gpus=d.gpu||[];const summ={};(G.summary||[]).forEach(s=>summ[s.gpu]=s);const per=G.per_gpu||{};
+  const ser={};(G.series||[]).forEach(x=>ser[x.gpu]=x.points);
+  const ins=G.insights||[];
+  $('ginsights').innerHTML=ins.length?`<div class="attn st-${ins.some(i=>i.severity==='critical')?'bad':'warn'}"><div class="attn-h">${badge(ins.some(i=>i.severity==='critical')?'critical':'degraded')} <b>${ins.length} insight${ins.length>1?'s':''} over ${escC(rangeLabel())}</b> <span class="faint">explicit rules over the samples · ratios beside each</span></div>`+
+    ins.map(i=>`<div class="insight"><span>${sevBadge(i.severity)}</span><span>${linkGpu(i.gpu)} · ${esc(i.message)}</span><span class="mono faint">${esc(Object.entries(i.numbers||{}).map(([k,v])=>k+'='+v).join(' '))}</span></div>`).join('')+`</div>`
+    :`<div class="s dim" style="margin-bottom:14px">${badge('healthy')} no efficiency, saturation, thermal, throttle or power rule fired over ${esc(rangeLabel())}</div>`;
+  const wide=(G.step||60)>=3600;const ft=t=>wide?dayhh(t):hhmm(t);
+  $('gcards').innerHTML=gpus.map(x=>{
+    const i=x.index,s=summ[i]||{},p=per[String(i)]||{models:[],active:0,queued:0,ctx_used:0,ctx_max:0,tout:0,gen_ms:0,req:0};
+    const pct=x.total?Math.round(x.used/x.total*100):0;
+    const thr=(x.throttle_reasons||[]).filter(r=>r!=='idle');
+    const facts=metricRows([
+      {k:'VRAM',v:`${gib(x.used)} / ${gib(x.total)}`,u:`GiB · ${pct}%`,cls:pct>=95?'warn':''},
+      {k:'compute',v:x.util==null?'—':x.util,u:'%'},
+      {k:'temperature',v:x.temp==null?'—':x.temp,u:'°C',cls:x.temp>=88?'bad':x.temp>=80?'warn':''},
+      {k:'power',v:x.power==null?'—':Math.round(x.power),u:`/ ${x.plimit==null?'—':Math.round(x.plimit)} W`},
+      {k:'core / memory clock',v:x.sm==null?'—':`${nf(x.sm)} / ${nf(x.mem)}`,u:'MHz'},
+      {k:'fan',v:x.fan==null?'unavailable':x.fan,u:x.fan==null?'':'%'},
+      {k:'throttle',v:thr.length?thr.join(', '):'none',cls:thr.some(r=>['hw_thermal','sw_thermal','hw_slowdown','power_brake'].includes(r))?'warn':'',title:'power_cap is the normal boost limiter under load'},
+      {k:'PCIe',v:x.pcie_gen==null?'—':`gen ${x.pcie_gen} ×${x.pcie_w}`,u:x.rx!=null?` · ${nf(x.rx)} / ${nf(x.tx)} MB/s rx/tx`:''},
+      {k:'requests on it',v:`${p.active} active · ${p.queued} queued`},
+      {k:'context in use',v:p.ctx_max?`${ktok(p.ctx_used)} / ${ktok(p.ctx_max)}`:'—',u:p.ctx_max?` · ${Math.round(100*p.ctx_used/p.ctx_max)}%`:'',title:'prompt + generated tokens of the requests running on this card vs their windows'},
+      {k:'output over range',v:p.gen_ms?((p.tout||0)/(p.gen_ms/1000)).toFixed(1):'—',u:' tok/s',title:'output tokens of the models placed here ÷ their generation seconds in the range'},
+      {k:'GPU-s per request',v:p.req&&p.gen_ms?(p.gen_ms/1000/p.req).toFixed(2):'—',u:' s'}]);
+    const models=(p.models||[]).length?table([
+      {h:'Model',f:m=>linkModel(m.model)},{h:'State',f:m=>badge(m.loaded?'loaded':'unloaded')},
+      {h:'Weights',num:1,f:m=>gib(m.model_mib)+' GiB'},{h:'KV cache',num:1,f:m=>m.kv_mib?gib(m.kv_mib)+' GiB':'—',title:'allocated at load (not usage)'},
+      {h:'Req',num:1,f:m=>nf(m.req||0)},{h:'Share',num:1,dim:1,f:m=>m.share!=null?m.share+'%':'—'},{h:'tok/s',num:1,dim:1,f:m=>m.tok_s!=null?m.tok_s:'—'}],p.models):emptyState('no model placed here (per the Ollama journal)');
+    const pts=ser[i]||[];
+    const tr=pts.length?tracks('g'+i,pts,[
+      {k:'util',label:'compute',unit:'%',max:100,color:'var(--ok)',thresholds:[{v:95,label:'saturated'}],fmt:v=>Math.round(v),fmtTime:ft},
+      {k:'used',label:'VRAM',unit:' GiB',max:x.total||24576,color:'var(--blue)',thresholds:[{v:(x.total||24576)*0.9,label:'90%'}],fmt:v=>(v/1024).toFixed(1)},
+      {k:'temp',label:'temperature',unit:'°C',max:100,color:'var(--acc)',thresholds:[{v:80,label:'80'},{v:88,label:'88',cls:'bad'}],fmt:v=>Math.round(v)},
+      {k:'power',label:'power',unit:' W',max:Math.max(x.plimit||250,10),color:'var(--purple)',thresholds:[{v:x.plimit||250,label:'limit'}],fmt:v=>Math.round(v)}],{fmtTime:ft}):emptyState('no samples in this range');
+    return `<div class="gpucard${PQ.g===String(i)?' hilite':''}" id="gpu-${i}"><div class="gpuh"><b>GPU ${i}</b> ${badge(x.state)} <span class="dim">${esc((x.name||'').replace('NVIDIA GeForce ',''))}</span>
+        <span class="faint">${s.samples?`${nf(s.samples)} samples · active ${Math.round((s.active_ratio||0)*100)}% · idle-allocated ${Math.round((s.idle_alloc_ratio||0)*100)}% of ${esc(rangeLabel())}`:''}</span></div>
+      <div class="gpugrid"><div>${facts}<div style="margin-top:10px">${models}</div></div><div>${tr}</div></div></div>`;}).join('');
+  $('geff').innerHTML=table([
+    {h:'GPU',f:s=>linkGpu(s.gpu)},{h:'Samples',num:1,dim:1,f:s=>nf(s.samples)},
+    {h:'Active time',num:1,f:s=>s.active_ratio!=null?Math.round(s.active_ratio*100)+'%':'—'},
+    {h:'Idle-allocated',num:1,f:s=>s.idle_alloc_ratio!=null?`<span class="${s.idle_alloc_ratio>=0.5?'s-warn':''}">${Math.round(s.idle_alloc_ratio*100)}%</span>`:'—'},
+    {h:'Saturated',num:1,dim:1,f:s=>s.saturated_ratio!=null?Math.round(s.saturated_ratio*100)+'%':'—'},
+    {h:'VRAM avg / max',num:1,f:s=>`${gib(s.used_avg)} / ${gib(s.used_max)} GiB`},{h:'VRAM-hours',num:1,f:s=>s.vram_hours_gib+' GiB·h'},
+    {h:'Compute avg',num:1,f:s=>s.avg_util!=null?s.avg_util+'%':'—'},{h:'Power avg / max',num:1,f:s=>`${s.avg_power!=null?s.avg_power:'—'} / ${s.power_max!=null?Math.round(s.power_max):'—'} W`},
+    {h:'Temp avg / max',num:1,f:s=>`${s.temp_avg!=null?s.temp_avg:'—'} / ${s.temp_max!=null?s.temp_max:'—'} °C`},
+    {h:'GPU-s / req',num:1,f:s=>{const p=per[String(s.gpu)];return p&&p.req&&p.gen_ms?(p.gen_ms/1000/p.req).toFixed(2)+' s':'—';}},
+    {h:'Energy',num:1,f:s=>s.energy_wh+' Wh'}],G.summary||[],{empty:'no samples in this range'});
+  const un=G.unavailable||{};
+  $('gunav').innerHTML=`Unavailable on this host: `+Object.entries(un).map(([k,v])=>`<b>${esc(k.replace('_',' '))}</b> — ${esc(v)}`).join(' · ');
+}
 const GPU_TEMP_WARN=80;      // temp line turns red at/above this °C (thermal watch)
 const HSERIES=[{k:'mem',c:'#4dabf7',f:g=>g.tot?g.u/g.tot*100:0},
                {k:'util',c:'#51cf66',f:g=>g.util},
@@ -1691,23 +1748,26 @@ activity:{title:'Activity',
    if(!_atSig)atFetch(); else atRender();
  }},
 gpus:{title:'GPUs',
- skel:()=>`<div id="gtiles" class="tiles"></div><div id="gcharts"></div>
-   <div class="note">Memory %, utilization % and temperature °C on a 0–100 scale, sampled every 5 s, 1 h retained (in memory — resets on gateway restart).</div>`,
+ skel:()=>`<div class="tiles" id="gtiles"></div>
+   <div id="ginsights"></div>
+   <div id="gcards"></div>
+   <div class="sec"><h3>Efficiency <span class="cnt" id="grng"></span></h3><div id="geff"></div>
+     <div class="note">Active-time ratio = samples with compute ≥ 5% over all samples in the range. Idle-allocated = samples with compute &lt; 5% while more than 30% of VRAM was held. VRAM-hours = average VRAM held × hours. GPU-seconds per request = generation seconds attributed to this card ÷ completed requests of the models placed on it (a split model charges both cards). Energy = average draw × hours.</div></div>
+   <div class="unav" id="gunav"></div>`,
  update(d){
    const gpus=d.gpu||[];
-   $('gtiles').innerHTML=gpus.map(x=>{
-     const pct=x.total?Math.round(x.used/x.total*100):0;
-     return `<div class="tile"><div class="l">GPU ${x.index} · ${esc((x.name||'').replace('NVIDIA GeForce ',''))}</div>
-       <div class="v">${pct}<span class="dim" style="font-size:13px">% mem</span></div>
-       <div class="s mono">${fmt(x.used)} MiB · ${x.util}% util · ${x.temp==null?'—':x.temp+'°C'} · ${x.power==null?'—':Math.round(x.power)+' W'}</div></div>`;
-   }).join('')||'<div class="idle">no nvidia-smi</div>';
-   const hist=d.gpu_history||[];
-   if(hist.length){
-     const idxs=hist[hist.length-1].g.map(x=>x.i);
-     if($('gcharts').childElementCount!==idxs.length)
-       $('gcharts').innerHTML=idxs.map(i=>`<div class="gblk"><div class="ghead" id="gch${i}"></div><canvas id="gc${i}"></canvas></div>`).join('');
-     drawHist(hist,'gc',150);
-   } else $('gcharts').innerHTML='<div class="idle">collecting samples…</div>';
+   if(!gpus.length){$('gtiles').innerHTML='';$('gcards').innerHTML=emptyState('no nvidia-smi on this host');return;}
+   $('grng').textContent=rangeLabel();
+   const byState=gpus.reduce((a,x)=>{a[x.state]=(a[x.state]||0)+1;return a;},{});
+   const vramUsed=gpus.reduce((a,x)=>a+(x.used||0),0),vramTot=gpus.reduce((a,x)=>a+(x.total||0),0);
+   $('gtiles').innerHTML=
+     kpi({label:'GPUs',value:nf(gpus.length),sub:Object.entries(byState).map(([k,v])=>`${v} ${badge(k)}`).join(' ')})+
+     kpi({label:'VRAM',value:`${gib(vramUsed)}<span class="u">/ ${gib(vramTot)} GiB</span>`,sub:`${pctf(vramUsed,vramTot)} allocated`})+
+     kpi({label:'Compute',value:Math.round(gpus.reduce((a,x)=>a+(x.util||0),0)/gpus.length),unit:'% avg',sub:gpus.map(x=>`${x.index}: ${x.util==null?'—':x.util+'%'}`).join(' · ')})+
+     kpi({label:'Power',value:Math.round(gpus.reduce((a,x)=>a+(x.power||0),0)),unit:'W',sub:`limit ${Math.round(gpus.reduce((a,x)=>a+(x.plimit||0),0))} W`})+
+     kpi({label:'Hottest',value:Math.max(...gpus.map(x=>x.temp||0)),unit:'°C',state:Math.max(...gpus.map(x=>x.temp||0))>=88?'critical':Math.max(...gpus.map(x=>x.temp||0))>=80?'degraded':'',sub:`warn ${80}° · critical ${88}°`});
+   if(!_gpuSig||_gpuSig!==rangeName()+'|'+Math.floor(Date.now()/10000)){_gpuSig=rangeName()+'|'+Math.floor(Date.now()/10000);gpuFetch();}
+   else gpuRender();
  }},
 models:{title:'Models',
  skel:()=>`<div class="sec"><h3>Serving Cline</h3><div id="mctl"></div></div>
@@ -1982,7 +2042,7 @@ function setPage(){
   if(D)PAGES[page].update(D);
   if(page==='agentci'&&PQ.task)setTimeout(()=>{if(_acTaskOpen!==PQ.task)acOpenTask(PQ.task);},400);
 }
-function onRangeChange(){_evSig='';_atSig='';fetchStats().then(()=>{if(D)PAGES[page].update(D);});}
+function onRangeChange(){_evSig='';_atSig='';_gpuSig='';fetchStats().then(()=>{if(D)PAGES[page].update(D);});}
 async function fetchStats(){
   try{ST=await(await fetch(withTok('/_dash/stats?range='+rangeName()),{cache:'no-store'})).json();}catch(e){}
 }

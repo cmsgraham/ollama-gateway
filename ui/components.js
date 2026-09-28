@@ -126,3 +126,50 @@ async function openRequest(id){
     `<div class="row" style="margin-top:10px">${linkEvents('correlation='+encodeURIComponent(d.id),'events for this request')}</div>`;
   box.style.display='block';}
 function closeDrawer(){const b=$c('_drawer');if(b)b.style.display='none';}
+
+/* ---------- line tracks with one time axis (GW-GPU-014..017): several metrics of one
+   entity, each on its OWN scale, stacked and sharing x; a single hover reads all of
+   them at that time (never a dual axis). Inline SVG; 2px lines; hairline grid. ---------- */
+const _tracks={};
+function tracks(id,points,specs,o){
+  o=o||{};const W=o.width||720,H=o.height||64,PL=44,PR=8;
+  _tracks[id]={points,specs};
+  const n=points.length;if(!n)return emptyState(o.empty||'no samples in this range');
+  const t0=points[0].t,t1=points[n-1].t,span=Math.max(1,t1-t0);
+  const xs=points.map(p=>PL+(p.t-t0)/span*(W-PL-PR));
+  const html=specs.map((sp,si)=>{
+    const vals=points.map(p=>p[sp.k]);const known=vals.filter(v=>v!=null);
+    const max=sp.max!=null?sp.max:Math.max(...known,sp.min||0,1e-9)*1.05;const min=sp.min||0;
+    const y=v=>H-4-((Math.min(max,Math.max(min,v))-min)/(max-min||1))*(H-10);
+    let d='',pen=false;
+    vals.forEach((v,i)=>{if(v==null){pen=false;return;}d+=(pen?'L':'M')+xs[i].toFixed(1)+' '+y(v).toFixed(1);pen=true;});
+    const th=(sp.thresholds||[]).map(t=>`<line x1="${PL}" x2="${W-PR}" y1="${y(t.v).toFixed(1)}" y2="${y(t.v).toFixed(1)}" class="thr ${t.cls||''}"/><text x="${W-PR-2}" y="${(t.cls==='bad'?y(t.v)-3:y(t.v)+9).toFixed(1)}" class="thrl" text-anchor="end">${escC(t.label||t.v)}</text>`).join('');
+    const last=known.length?known[known.length-1]:null;
+    return `<div class="trk" data-id="${id}" data-si="${si}"><div class="trkl" title="latest bucket of the range"><span>${escC(sp.label)}</span><b>${last==null?'—':(sp.fmt?sp.fmt(last):last)}<span class="u">${escC(sp.unit||'')}</span></b></div>
+      <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" class="trksvg" onpointermove="trackHover(event)" onpointerleave="trackLeave(event)">
+        <line x1="${PL}" x2="${W-PR}" y1="${H-4}" y2="${H-4}" class="grid"/><line x1="${PL}" x2="${W-PR}" y1="${(H/2).toFixed(1)}" y2="${(H/2).toFixed(1)}" class="grid"/>
+        <text x="${PL-4}" y="9" class="tick" text-anchor="end">${sp.fmt?sp.fmt(max):Math.round(max)}</text><text x="${PL-4}" y="${H-4}" class="tick" text-anchor="end">${min}</text>
+        ${th}<path d="${d}" class="ln" style="stroke:${sp.color||'var(--blue)'}"/>
+        <line class="xh" x1="-10" x2="-10" y1="0" y2="${H}"/><circle class="xd" r="3.5" cx="-10" cy="-10" style="fill:${sp.color||'var(--blue)'}"/></svg></div>`;
+  }).join('');
+  const axis=`<div class="trkaxis" style="padding-left:${PL/W*100}%"><span>${escC(o.fmtTime?o.fmtTime(t0):hhmm(t0))}</span><span>${escC(o.fmtTime?o.fmtTime(t1):hhmm(t1))}</span></div>`;
+  return `<div class="trkbox" id="trk-${id}">${html}${axis}</div>`;}
+function trackHover(ev){
+  const svg=ev.currentTarget,trk=svg.parentElement,id=trk.dataset.id,T=_tracks[id];if(!T)return;
+  const box=svg.getBoundingClientRect();const W=svg.viewBox.baseVal.width,PL=44,PR=8;
+  const fx=(ev.clientX-box.left)/box.width*W;const n=T.points.length;const t0=T.points[0].t,t1=T.points[n-1].t;
+  const frac=Math.min(1,Math.max(0,(fx-PL)/(W-PL-PR)));const tt=t0+frac*(t1-t0);
+  let j=0,best=1e18;T.points.forEach((p,i)=>{const dd=Math.abs(p.t-tt);if(dd<best){best=dd;j=i;}});
+  const p=T.points[j];const x=PL+(p.t-t0)/Math.max(1,t1-t0)*(W-PL-PR);
+  document.querySelectorAll(`#trk-${id} .trk`).forEach(el=>{
+    const si=+el.dataset.si,sp=T.specs[si],s=el.querySelector('svg'),H=s.viewBox.baseVal.height;
+    const v=p[sp.k];const max=sp.max!=null?sp.max:Math.max(...T.points.map(q=>q[sp.k]).filter(q=>q!=null),sp.min||0,1e-9)*1.05;const min=sp.min||0;
+    const y=v==null?-10:H-4-((Math.min(max,Math.max(min,v))-min)/(max-min||1))*(H-10);
+    const xh=s.querySelector('.xh');xh.setAttribute('x1',x);xh.setAttribute('x2',x);
+    const xd=s.querySelector('.xd');xd.setAttribute('cx',x);xd.setAttribute('cy',y);});
+  let t=$c('_utip');if(!t){t=document.createElement('div');t.id='_utip';t.className='gputip';document.body.appendChild(t);}
+  t.textContent='';const h=document.createElement('div');h.className='tt-t';h.textContent=(T.specs[0]&&T.specs[0].fmtTime?T.specs[0].fmtTime(p.t):dayhh(p.t))+(p.n?' · '+p.n+' samples':'');t.appendChild(h);
+  T.specs.forEach(sp=>{const r=document.createElement('div');const b=document.createElement('b');b.textContent=p[sp.k]==null?'—':(sp.fmt?sp.fmt(p[sp.k]):p[sp.k])+(sp.unit||'');r.appendChild(b);r.appendChild(document.createTextNode(' '+sp.label));t.appendChild(r);});
+  (T.extraRows||[]).forEach(f=>{const row=f(p);if(!row)return;const r=document.createElement('div');const b=document.createElement('b');b.textContent=row[0];r.appendChild(b);r.appendChild(document.createTextNode(' '+row[1]));t.appendChild(r);});
+  t.style.display='block';chartTipMove(ev);}
+function trackLeave(ev){const id=ev.currentTarget.parentElement.dataset.id;document.querySelectorAll(`#trk-${id} .xh`).forEach(l=>{l.setAttribute('x1',-10);l.setAttribute('x2',-10);});document.querySelectorAll(`#trk-${id} .xd`).forEach(c=>c.setAttribute('cx',-10));chartTipHide();}
