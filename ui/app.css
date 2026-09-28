@@ -521,3 +521,8 @@ tr.anom-bad td:first-child{box-shadow:inset 3px 0 0 var(--bad)}
   .ifmeta{white-space:normal}
   .iftime{min-width:44px;font-size:16px}
 }
+/* ---------- agent-ci: gateway trace (wave 3) ---------- */
+.acgw{display:flex;flex-wrap:wrap;gap:6px 18px;align-items:baseline;font-size:12.5px;padding:8px 12px;margin:8px 0 14px;
+      border:1px solid var(--line);border-radius:10px;background:var(--panel);font-variant-numeric:tabular-nums}
+.acgw .ctitle{margin:0;flex-basis:100%}
+.acgw .u{color:var(--faint);font-size:11px}

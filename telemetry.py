@@ -321,6 +321,105 @@ class Store:
             "by_source": sorted(by_source.values(), key=lambda s: s["req"], reverse=True),
         }
 
+    # ----------------------------------------------------------- agent-ci
+    def runs(self, project=None, limit=50):
+        """Pipelines the gateway has seen: one row per run id with its window,
+        request count and tokens (GW-ACI-001 from the gateway's side)."""
+        where, args = ["kind='smart'", "run_id IS NOT NULL"], []
+        if project:
+            where.append("project = ?"); args.append(project)
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT run_id, MAX(task_id) task_id, MAX(project) project, MIN(ts) first, "
+                "MAX(COALESCE(ts_end, ts)) last, COUNT(*) n, SUM(tin) tin, SUM(tout) tout, "
+                "SUM(gen_ms) gen_ms, SUM(queue_ms) queue_ms, "
+                "SUM(CASE WHEN status <> 'ok' THEN 1 ELSE 0 END) failed "
+                "FROM requests WHERE " + " AND ".join(where) +
+                " GROUP BY run_id ORDER BY first DESC LIMIT ?", args + [int(limit)]).fetchall()
+        return [dict(r) for r in rows]
+
+    def trace(self, run_id=None, task_id=None, project=None, limit=400, placements=None):
+        """Everything the gateway measured for one pipeline run (or one task across
+        its runs): per-stage requests, tokens, queue, generation and GPU time,
+        models and routes; the run window; and the GPUs' activity during it
+        (GW-ACI-002..010)."""
+        where, args = ["kind='smart'"], []
+        if run_id:
+            where.append("run_id = ?"); args.append(run_id)
+        if task_id:
+            where.append("task_id = ?"); args.append(task_id)
+        if project:
+            where.append("project = ?"); args.append(project)
+        if not (run_id or task_id):
+            return {"error": "run or task required"}
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT id, ts, ts_end, rid, stage, model, requested, route, fallback, status, queue_ms, "
+                "ttft_ms, gen_ms, ms, tin, tout, cap_kind, flags, run_id, task_id, doc FROM requests "
+                "WHERE " + " AND ".join(where) + " ORDER BY ts", args).fetchall()
+        if not rows:
+            return {"run_id": run_id, "task_id": task_id, "requests": 0, "stages": [], "window": None}
+        placements = placements or {}
+        gpus_of = {}
+        for p in placements.values():
+            if p.get("model"):
+                gpus_of[p["model"]] = [g for g, v in p["gpus"].items() if (v.get("model_mib") or 0) > 0]
+        stages = {}
+        for r in rows:
+            st = stages.setdefault(r["stage"] or "unknown", {
+                "stage": r["stage"] or "unknown", "requests": 0, "ok": 0, "failed": 0, "fallback": 0,
+                "capped": 0, "tin": 0, "tout": 0, "queue_ms": 0, "gen_ms": 0, "gpu_ms": {},
+                "models": {}, "routes": {}, "_q": [], "_ttft": [], "first": r["ts"], "last": r["ts"]})
+            st["requests"] += 1
+            st["ok"] += 1 if r["status"] == "ok" else 0
+            st["failed"] += 0 if r["status"] == "ok" else 1
+            st["fallback"] += 1 if r["fallback"] else 0
+            st["capped"] += 1 if r["cap_kind"] else 0
+            st["tin"] += r["tin"] or 0
+            st["tout"] += r["tout"] or 0
+            st["queue_ms"] += r["queue_ms"] or 0
+            st["gen_ms"] += r["gen_ms"] or 0
+            st["_q"].append(r["queue_ms"])
+            st["_ttft"].append(r["ttft_ms"])
+            st["models"][r["model"] or "?"] = st["models"].get(r["model"] or "?", 0) + 1
+            st["routes"][r["route"] or "?"] = st["routes"].get(r["route"] or "?", 0) + 1
+            for g in gpus_of.get(r["model"], []):
+                st["gpu_ms"][g] = st["gpu_ms"].get(g, 0) + (r["gen_ms"] or 0)
+            st["first"] = min(st["first"], r["ts"])
+            st["last"] = max(st["last"], r["ts_end"] or r["ts"])
+        out_stages = []
+        for st in stages.values():
+            q, tt = st.pop("_q"), st.pop("_ttft")
+            st["queue_p95_ms"] = round(percentile(q, 95)) if any(v is not None for v in q) else None
+            st["queue_max_ms"] = max((v for v in q if v is not None), default=None)
+            st["ttft_p50_ms"] = round(percentile(tt, 50)) if any(v is not None for v in tt) else None
+            st["wall_s"] = round(st["last"] - st["first"], 1)
+            out_stages.append(st)
+        out_stages.sort(key=lambda s: s["first"])
+        first = rows[0]["ts"]
+        last = max((r["ts_end"] or r["ts"]) for r in rows)
+        wall = max(last - first, 0.001)
+        gen_total = sum((r["gen_ms"] or 0) for r in rows) / 1000.0
+        queue_total = sum((r["queue_ms"] or 0) for r in rows) / 1000.0
+        gpu = self.gpu_summary(first, last) if last - first >= 5 else []
+        reqs = []
+        for r in rows[-limit:]:
+            d = json.loads(r["doc"])
+            d["_id"] = r["id"]
+            d["gpus"] = gpus_of.get(r["model"], [])
+            reqs.append(d)
+        return {
+            "run_id": run_id, "task_id": task_id, "project": project,
+            "requests": len(rows), "failed": sum(1 for r in rows if r["status"] != "ok"),
+            "tokens": {"in": sum((r["tin"] or 0) for r in rows), "out": sum((r["tout"] or 0) for r in rows)},
+            "window": {"first": first, "last": last, "wall_s": round(wall, 1)},
+            "gateway_busy_s": round(gen_total, 1), "queue_s": round(queue_total, 1),
+            "busy_ratio": round(min(gen_total / wall, 1.0), 3),
+            "gpu": gpu,
+            "stages": out_stages,
+            "rows": reqs,
+        }
+
     # ------------------------------------------------------------------ gpu
     def add_gpu_sample(self, t, gpus):
         """gpus: list of dicts from gateway.get_gpu (index, used, total, util, temp,

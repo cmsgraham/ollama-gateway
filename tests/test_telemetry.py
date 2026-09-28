@@ -382,3 +382,42 @@ def test_cancel_ends_a_live_generation(gw):
     finally:
         front.shutdown()
         up.shutdown()
+
+
+def test_trace_and_runs_aggregate_a_pipeline(store):
+    now = time.time()
+    base = {"model": "qwen3-coder:30b", "status": "ok", "route": "explicit", "project": "demo"}
+    store.add_request({**base, "id": 1, "ts": now - 100, "ts_end": now - 90, "stage": "builder",
+                       "run_id": "run-1", "task_id": "TASK-1", "queue_ms": 0, "gen_ms": 8000, "ttft_ms": 500,
+                       "ms": 10000, "in": 100, "out": 50})
+    store.add_request({**base, "id": 2, "ts": now - 80, "ts_end": now - 70, "stage": "builder",
+                       "run_id": "run-1", "task_id": "TASK-1", "queue_ms": 4000, "gen_ms": 5000, "ttft_ms": 700,
+                       "ms": 10000, "in": 200, "out": 20, "fallback": True, "route": "fallback",
+                       "model": "qwen3:8b"})
+    store.add_request({**base, "id": 3, "ts": now - 60, "ts_end": now - 50, "stage": "reviewer",
+                       "run_id": "run-1", "task_id": "TASK-1", "queue_ms": 0, "gen_ms": 3000, "ttft_ms": 3000,
+                       "ms": 3200, "in": 400, "out": 30, "status": "FAILED", "model": "qwen3.8:27b"})
+    store.add_request({**base, "id": 4, "ts": now - 40, "stage": "builder", "run_id": "run-2",
+                       "task_id": "TASK-2", "gen_ms": 100, "ms": 100, "in": 1, "out": 1})
+    pl = {"d1": {"model": "qwen3-coder:30b", "gpus": {0: {"model_mib": 17000}, 1: {"model_mib": 1}}},
+          "d2": {"model": "qwen3:8b", "gpus": {1: {"model_mib": 5000}}}}
+    t = store.trace(run_id="run-1", placements=pl)
+    assert t["requests"] == 3 and t["failed"] == 1 and t["tokens"] == {"in": 700, "out": 100}
+    assert t["window"]["wall_s"] == 50.0 and t["gateway_busy_s"] == 16.0 and t["queue_s"] == 4.0
+    assert t["busy_ratio"] == round(16 / 50, 3)
+    st = {s["stage"]: s for s in t["stages"]}
+    assert st["builder"]["requests"] == 2 and st["builder"]["fallback"] == 1
+    assert st["builder"]["queue_p95_ms"] == 3800 and st["builder"]["queue_max_ms"] == 4000
+    assert st["builder"]["models"] == {"qwen3-coder:30b": 1, "qwen3:8b": 1}
+    assert st["builder"]["routes"] == {"explicit": 1, "fallback": 1}
+    assert st["builder"]["gpu_ms"] == {0: 8000, 1: 13000}       # 30b on both cards, 8b on GPU 1
+    assert st["reviewer"]["failed"] == 1 and st["reviewer"]["ttft_p50_ms"] == 3000
+    assert [r["id"] for r in t["rows"]] == [1, 2, 3] and t["rows"][1]["gpus"] == [1]
+    # by task across runs, and the run list
+    assert store.trace(task_id="TASK-1", project="demo")["requests"] == 3
+    assert store.trace(task_id="TASK-1", project="other")["requests"] == 0
+    assert "error" in store.trace()
+    runs = store.runs()
+    assert [r["run_id"] for r in runs] == ["run-2", "run-1"]
+    assert runs[1]["n"] == 3 and runs[1]["failed"] == 1 and runs[1]["tin"] == 700
+    assert [r["run_id"] for r in store.runs(project="demo")] == ["run-2", "run-1"]

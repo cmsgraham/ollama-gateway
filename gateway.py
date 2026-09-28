@@ -2159,6 +2159,12 @@ def telemetry_api(path, query):
                 "summary": tel().gpu_summary(since, until)}
     if path == "/_dash/placements":
         return tel().placements()
+    if path == "/_dash/runs":
+        return {"rows": tel().runs(project=one("project"), limit=min(int(one("limit", 50)), 500))}
+    if path == "/_dash/trace":
+        return tel().trace(run_id=one("run"), task_id=one("task"), project=one("project"),
+                           limit=min(int(one("limit", 400)), 2000),
+                           placements=cached("placements", 5, lambda: tel().placements()))
     if path == "/_dash/telemetry":
         return {"file": TELEMETRY_FILE, "counts": tel().counts()}
     return None
@@ -2207,7 +2213,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path.split("?", 1)[0] in ("/_dash/stats", "/_dash/requests", "/_dash/request",
                                           "/_dash/events", "/_dash/gpu", "/_dash/placements",
-                                          "/_dash/telemetry", "/_dash/health"):
+                                          "/_dash/telemetry", "/_dash/health", "/_dash/runs",
+                                          "/_dash/trace"):
             u = urlparse(self.path)
             try:
                 body = telemetry_api(u.path, u.query)

@@ -542,12 +542,74 @@ function acTaskPanel(d){
       lr.findings.map(f=>`<div class="acblk"><span class="mono ${f.status==='resolved'?'s-ok':'s-warn'}">${acEsc(f.id)} [${acEsc(f.priority||'')}] ${acEsc(f.status||'')}</span> `+
         `${f.file?`<span class="faint mono">${acEsc(f.file)}${f.start?':'+f.start:''}</span> `:''}${acEsc(f.title||'')}</div>`).join('')+`</div>`;
   }
+  if((d.escalations||[]).length) h+=`<div class="sec"><h3>Escalations <span class="cnt">${d.escalations.length}</span></h3><table><tr><th>when</th><th>run</th><th>#</th><th>trigger</th><th>cell → model</th><th>why this cell</th><th>result</th><th class="num">wall</th><th class="num">cost</th><th class="num">tokens</th><th class="num">files</th></tr>`+
+    d.escalations.map(e=>`<tr><td class="faint">${acEsc((e.ts||'').slice(5,16).replace('T',' '))}</td><td class="mono">${acEsc((e.run_id||'').slice(4,19))}</td><td>${e.escalation_no||''}/${e.cap||''}</td>`+
+      `<td class="mono">${acEsc(e.stall_kind||'')}</td><td class="mono">${acEsc((e.cell||{}).name||'')} <span class="faint">${acEsc((e.cell||{}).model||'')}${(e.cell||{}).effort?' · '+acEsc(e.cell.effort):''}${(e.cell||{}).mode?' · '+acEsc(e.cell.mode):''}</span></td>`+
+      `<td class="faint wrap" title="${acEsc((e.route||{}).reason||'')}">${acEsc((e.route||{}).rule||'')}</td>`+
+      `<td class="${e.exit_code===0?'s-ok':'s-warn'}">${acEsc(e.termination||'')}${e.exit_code!=null&&e.exit_code!==0?' ('+e.exit_code+')':''}</td>`+
+      `<td class="num">${e.wall_seconds!=null?acDur(e.wall_seconds):''}</td><td class="num">${e.cost_usd!=null?'$'+Number(e.cost_usd).toFixed(2):''}</td>`+
+      `<td class="num">${acTok((e.prompt_tokens||0)+(e.completion_tokens||0))}</td><td class="num">${e.files_changed!=null?e.files_changed:''}</td></tr>`).join('')+`</table></div>`;
+  h+=`<div class="sec"><h3>Gateway trace <span class="cnt" title="Every gateway request this task made, joined by the run/task headers agent-ci sends: stage, model, route, GPU, queue and generation time. Runs from before 2026-09-27 sent no headers and have no trace.">?</span></h3><div id="actrace" class="dim">loading…</div></div>`;
+  setTimeout(()=>acLoadTrace(d.id),0);
   if((d.runs||[]).length) h+=`<div class="sec"><h3>Runs</h3><table><tr><th>run</th><th>status</th><th>attempts</th><th>started</th><th>why it stopped</th><th></th></tr>`+
     d.runs.map(r=>`<tr><td class="mono">${acEsc((r.run_id||'').slice(4,19))}</td><td>${acEsc(r.status||'')}</td><td>${r.attempt||''}</td>`+
       `<td class="faint">${acEsc((r.started_at||'').slice(0,16).replace('T',' '))}</td>`+
       `<td class="faint wrap">${acEsc(r.stall_kind||'')}${r.failure_reason?' — '+acEsc(r.failure_reason.slice(0,120)):''}${r.commit?' · '+acEsc(r.commit):''}</td>`+
       `<td><a href="#" onclick="acShowRun('${acEsc(r.run_id||'')}');return false">transcript</a></td></tr>`).join('')+`</table></div>`;
   return h+'</div>';
+}
+
+// ---- gateway trace of a task / a run (GW-ACI-002..010)
+function acProjectDir(){const r=(_acStatus&&_acStatus.project_root)||'';return r.split(/[\\/]/).filter(Boolean).pop()||'';}
+function acTraceStages(t){
+  const stages=t.stages||[];if(!stages.length)return '';
+  return table([
+    {h:'Stage',f:s=>`<b>${esc(s.stage)}</b>`},{h:'Req',num:1,f:s=>nf(s.requests)},
+    {h:'Models',f:s=>Object.entries(s.models||{}).map(([m,n])=>`${linkModel(m)}<span class="faint"> ×${n}</span>`).join(' ')},
+    {h:'Route',f:s=>Object.entries(s.routes||{}).map(([r,n])=>`<span class="${r==='fallback'?'s-warn':'dim'}">${esc(r)} ×${n}</span>`).join(' ')},
+    {h:'GPU time',f:s=>Object.entries(s.gpu_ms||{}).map(([g,ms])=>`${linkGpu(g,'GPU '+g)} ${msf(ms)}`).join(' · ')||'<span class="faint">placement unknown</span>',title:'generation seconds attributed to each GPU holding the model (a split model charges both)'},
+    {h:'Queue Σ',num:1,f:s=>msf(s.queue_ms)},{h:'Queue p95',num:1,dim:1,f:s=>msf(s.queue_p95_ms)},{h:'Gen Σ',num:1,f:s=>msf(s.gen_ms)},
+    {h:'TTFT p50',num:1,dim:1,f:s=>msf(s.ttft_p50_ms)},{h:'In → out',num:1,f:s=>`<span class="mono">${ktok(s.tin)} <span class="faint">→</span> ${ktok(s.tout)}</span>`},
+    {h:'Wall',num:1,dim:1,f:s=>s.wall_s+' s'},{h:'Failed',num:1,f:s=>s.failed?`<span class="s-bad">${s.failed}</span>`:'0'},{h:'Fallback',num:1,f:s=>s.fallback?`<span class="s-warn">${s.fallback}</span>`:'0'}],stages);}
+function acTraceSummary(t){
+  const w=t.window||{};const g=(t.gpu||[]);
+  const gpuLine=g.length?g.map(x=>`${linkGpu(x.gpu)} active ${Math.round((x.active_ratio||0)*100)}% · idle-allocated ${Math.round((x.idle_alloc_ratio||0)*100)}% · ${x.energy_wh} Wh`).join(' · '):'<span class="faint">window too short for GPU samples</span>';
+  return metricRows([
+    {k:'gateway requests',v:nf(t.requests)},{k:'failed',v:nf(t.failed||0),cls:t.failed?'bad':''},
+    {k:'wall (first → last request)',v:w.wall_s!=null?acDur(w.wall_s):'—'},
+    {k:'gateway generating',v:acDur(t.gateway_busy_s||0),u:t.busy_ratio!=null?Math.round(t.busy_ratio*100)+'% of wall':'',title:'sum of generation time over the wall clock of the run: the rest is the pipeline thinking, testing, or waiting'},
+    {k:'waiting for the slot',v:acDur(t.queue_s||0)},{k:'tokens',v:`${ktok((t.tokens||{}).in)} → ${ktok((t.tokens||{}).out)}`}])+
+    `<div class="s dim" style="margin-top:6px">GPU activity during the run: ${gpuLine}</div>`;}
+async function acLoadTrace(taskId){
+  const el=$('actrace');if(!el)return;
+  let t;try{t=await(await fetch(withTok('/_dash/trace?task='+encodeURIComponent(taskId)+'&project='+encodeURIComponent(acProjectDir())+'&limit=60'),{cache:'no-store'})).json();}catch(e){el.innerHTML='<span class="s-bad">trace unavailable</span>';return;}
+  if(!t||!t.requests){el.innerHTML=emptyState('no gateway records carry this task id (runs before 2026-09-27 sent no correlation headers)');return;}
+  el.className='';
+  el.innerHTML=acTraceSummary(t)+`<div style="margin-top:10px">${acTraceStages(t)}</div>`+
+    `<div style="margin-top:10px"><div class="ctitle">last ${t.rows.length} of ${t.requests} requests · click a row for the record</div>`+
+    table([{h:'Time',f:r=>`<span class="mono dim">${esc(r.t)}</span>`},{h:'Run',f:r=>`<span class="mono faint">${esc((r.run_id||'').slice(4,19))}</span>`},{h:'Stage',f:r=>esc(r.stage||'')},
+      {h:'Model',f:r=>linkModel(r.model)},{h:'Route',f:r=>`<span class="${r.route==='fallback'?'s-warn':'dim'}">${esc(r.route||'')}</span>`},
+      {h:'GPU',f:r=>(r.gpus||[]).map(g=>linkGpu(g,String(g))).join('+')||'<span class="faint">—</span>'},
+      {h:'Queue',num:1,dim:1,f:r=>msf(r.queue_ms)},{h:'Gen',num:1,f:r=>msf(r.gen_ms)},{h:'Total',num:1,f:r=>`<b>${msf(r.ms)}</b>`},
+      {h:'In → out',num:1,f:r=>`<span class="mono">${ktok(r.in)} <span class="faint">→</span> ${ktok(r.out)}</span>`},
+      {h:'Status',f:r=>statusCell(r.status)}],t.rows.slice().reverse().map(r=>Object.assign({},r,{_onclick:`openRequest(${r._id})`})))+`</div>`;
+}
+let _acGwAt=0,_acGwRun='',_acGwHtml='';
+async function acRenderGw(st){
+  const el=$('acgw');if(!el)return;
+  const a=st.active_run;const runId=a?a.run_id:((st.last_finished||{}).run_id||'');
+  if(!runId){el.innerHTML='';return;}
+  if(runId===_acGwRun&&Date.now()-_acGwAt<10000){el.innerHTML=_acGwHtml;return;}
+  _acGwRun=runId;_acGwAt=Date.now();
+  let t;try{t=await(await fetch(withTok('/_dash/trace?run='+encodeURIComponent(runId)+'&limit=1'),{cache:'no-store'})).json();}catch(e){return;}
+  if(!t||!t.requests){_acGwHtml='';el.innerHTML='';return;}
+  const g=(t.gpu||[]);
+  _acGwHtml=`<div class="acgw"><span class="ctitle">${a?'this run':'last run'} through the gateway · ${esc((runId||'').slice(4,19))}</span>`+
+    `<span><b>${nf(t.requests)}</b><span class="u"> requests</span></span><span><b>${acDur(t.gateway_busy_s||0)}</b><span class="u"> generating · ${Math.round((t.busy_ratio||0)*100)}% of wall</span></span>`+
+    `<span><b>${acDur(t.queue_s||0)}</b><span class="u"> queued</span></span>`+
+    g.map(x=>`<span>${linkGpu(x.gpu)} <b>${Math.round((x.active_ratio||0)*100)}%</b><span class="u"> active</span></span>`).join('')+
+    `<span>${(t.stages||[]).map(s=>`${esc(s.stage)} ${msf(s.gen_ms)}`).join(' · ')}</span></div>`;
+  el.innerHTML=_acGwHtml;
 }
 
 // ---- ask the local model about this project
@@ -1355,6 +1417,7 @@ function acRender(st,tr){
   acRenderTokens(st);
   acSet('acstep',acStepper(st));
   acSet('acprog',acProgress(st)+acChain(st));
+  acRenderGw(st);
   acSet('acact',acActivity(st));
   // pin the action log to its newest lines: the whole point is what is
   // happening NOW, and a scrollbar that rests at the top hides exactly that
@@ -1433,6 +1496,7 @@ agentci:{title:'agent-ci',
    </div>
    <div class="acbar" id="acbar"></div>
    <div id="acprog"></div>
+   <div id="acgw"></div>
    <div class="sec mxsec"><div class="mxtitle">Stages
      <span class="dim">— every task, every stage, and how it was resolved</span>
      <button class="btn ghost mxref" onclick="acLoadMatrix(true)">refresh</button></div>
