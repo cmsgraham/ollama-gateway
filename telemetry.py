@@ -198,7 +198,7 @@ class Store:
         with self._lock:
             rows = self._db.execute(
                 "SELECT ts, kind, model, source, route, fallback, status, queue_ms, ttft_ms, "
-                "gen_ms, decode_ms, ms, tin, tout, cap_kind, flags FROM requests WHERE ts >= ? AND ts < ?",
+                "gen_ms, decode_ms, ms, tin, tout, cap_kind, flags, stage FROM requests WHERE ts >= ? AND ts < ?",
                 (since, until)).fetchall()
         smart = [r for r in rows if r["kind"] == "smart"]
         passthrough = [r for r in rows if r["kind"] == "passthrough"]
@@ -263,6 +263,7 @@ class Store:
             m["out"] += r["tout"] or 0
             m["fallback"] += 1 if r["fallback"] else 0
             m["capped"] += 1 if r["cap_kind"] else 0
+            m["queue_s"] = round(m.get("queue_s", 0) + (r["queue_ms"] or 0) / 1000.0, 1)
             if r["status"] == "ok":
                 m["ok"] += 1
                 m["_ms"].append(r["ms"])
@@ -292,10 +293,41 @@ class Store:
         by_source = {}
         for r in smart:
             s = by_source.setdefault(r["source"] or "?", {"source": r["source"] or "?", "req": 0,
-                                                         "in": 0, "out": 0})
+                                                         "in": 0, "out": 0, "queue_s": 0.0, "gen_s": 0.0})
             s["req"] += 1
             s["in"] += r["tin"] or 0
             s["out"] += r["tout"] or 0
+            s["queue_s"] = round(s["queue_s"] + (r["queue_ms"] or 0) / 1000.0, 1)
+            s["gen_s"] = round(s["gen_s"] + (r["gen_ms"] or 0) / 1000.0, 1)
+
+        def _group(key):
+            groups = {}
+            for r in smart:
+                g = groups.setdefault(r[key] or "?", {key: r[key] or "?", "req": 0, "ok": 0, "capped": 0,
+                                                     "fallback": 0, "in": 0, "out": 0, "queue_s": 0.0,
+                                                     "gen_s": 0.0, "_ms": []})
+                g["req"] += 1
+                g["ok"] += 1 if r["status"] == "ok" else 0
+                g["capped"] += 1 if r["cap_kind"] else 0
+                g["fallback"] += 1 if r["fallback"] else 0
+                g["in"] += r["tin"] or 0
+                g["out"] += r["tout"] or 0
+                g["queue_s"] += (r["queue_ms"] or 0) / 1000.0
+                g["gen_s"] += (r["gen_ms"] or 0) / 1000.0
+                if r["status"] == "ok" and r["ms"] is not None:
+                    g["_ms"].append(r["ms"])
+            out = []
+            for g in groups.values():
+                ms = g.pop("_ms")
+                g["p50_ms"] = round(percentile(ms, 50)) if ms else None
+                g["p95_ms"] = round(percentile(ms, 95)) if ms else None
+                g["ok_rate"] = round(g["ok"] / g["req"], 3) if g["req"] else None
+                g["queue_s"] = round(g["queue_s"], 1)
+                g["gen_s"] = round(g["gen_s"], 1)
+                out.append(g)
+            out.sort(key=lambda g: -g["req"])
+            return out
+        queued = sum(1 for r in smart if (r["queue_ms"] or 0) > 0)
 
         timed_ok = [r for r in ok if r["gen_ms"]]
         gen_total_s = sum(r["gen_ms"] for r in timed_ok) / 1000.0
@@ -321,6 +353,9 @@ class Store:
             "series": buckets,
             "by_model": models,
             "by_source": sorted(by_source.values(), key=lambda s: s["req"], reverse=True),
+            "by_route": _group("route"),
+            "by_stage": [g for g in _group("stage") if g["stage"] != "?"],
+            "queued_share": round(queued / len(smart), 3) if smart else None,
         }
 
     # ----------------------------------------------------------- agent-ci
@@ -549,6 +584,62 @@ class Store:
             d["meta"] = json.loads(d["meta"]) if d["meta"] else None
             out.append(d)
         return out
+
+    # ------------------------------------------------------------ anomalies
+    #: onset type -> clearing type; an episode runs from the onset to the clear
+    EPISODE_PAIRS = {"gpu.thermal": "gpu.thermal_cleared", "gpu.throttle": "gpu.throttle_cleared",
+                     "gpu.unavailable": "gpu.recovered", "backend.unavailable": "backend.recovered",
+                     "health.degraded": "health.healthy", "health.critical": "health.healthy"}
+
+    def anomaly_episodes(self, since, until=None):
+        """Start, end, duration and frequency of anomalies over the range
+        (GW-INT-009), paired from onset and clearing events per entity."""
+        until = until or time.time()
+        types = list(self.EPISODE_PAIRS) + list(self.EPISODE_PAIRS.values())
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT ts, type, severity, entity_type, entity_id, message, meta FROM events "
+                "WHERE ts >= ? AND ts < ? AND type IN (%s) ORDER BY ts" % ",".join("?" * len(types)),
+                [since - 7 * 86400, until, *types]).fetchall()
+        open_ep, episodes = {}, []
+        for r in rows:
+            key = (r["entity_type"], r["entity_id"])
+            if r["type"] in self.EPISODE_PAIRS:
+                kind = r["type"]
+                cur = open_ep.get((key, kind))
+                if cur:
+                    if cur["severity"] != r["severity"]:      # escalated within the episode
+                        cur["severity"] = r["severity"]
+                        cur["message"] = r["message"]
+                    continue
+                open_ep[(key, kind)] = {"kind": kind, "entity_type": r["entity_type"],
+                                        "entity_id": r["entity_id"], "start": r["ts"], "end": None,
+                                        "severity": r["severity"], "message": r["message"]}
+            else:
+                for (k, kind), ep in list(open_ep.items()):
+                    if k == key and self.EPISODE_PAIRS.get(kind) == r["type"]:
+                        ep["end"] = r["ts"]
+                        episodes.append(ep)
+                        del open_ep[(k, kind)]
+        episodes.extend(open_ep.values())
+        out = []
+        for ep in episodes:
+            end = ep["end"] or until
+            if end < since:
+                continue
+            ep["duration_s"] = round(end - ep["start"], 1)
+            ep["open"] = ep["end"] is None
+            out.append(ep)
+        out.sort(key=lambda e: -e["start"])
+        freq = {}
+        for ep in out:
+            k = f"{ep['kind']}:{ep['entity_type']}:{ep['entity_id']}"
+            f = freq.setdefault(k, {"kind": ep["kind"], "entity_type": ep["entity_type"],
+                                    "entity_id": ep["entity_id"], "count": 0, "total_s": 0.0, "open": False})
+            f["count"] += 1
+            f["total_s"] = round(f["total_s"] + ep["duration_s"], 1)
+            f["open"] = f["open"] or ep["open"]
+        return {"episodes": out[:200], "frequency": sorted(freq.values(), key=lambda f: -f["count"])}
 
     # ----------------------------------------------------------- placements
     def add_placement(self, digest, gpu, model=None, model_mib=None, kv_mib=None,

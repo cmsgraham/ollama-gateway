@@ -511,3 +511,39 @@ def test_models_console_is_an_object_per_model(gw):
         assert d["models"][0]["name"] == "m:latest"          # most requests first
     finally:
         up.shutdown()
+
+
+def test_stats_groups_by_route_and_stage(store):
+    now = time.time()
+    store.add_request({"id": 1, "ts": now - 30, "model": "a", "status": "ok", "ms": 100, "route": "explicit",
+                       "stage": "builder", "queue_ms": 0, "gen_ms": 80, "in": 1, "out": 1})
+    store.add_request({"id": 2, "ts": now - 20, "model": "a", "status": "ok", "ms": 900, "route": "fallback",
+                       "fallback": True, "stage": "reviewer", "queue_ms": 6000, "gen_ms": 800, "in": 1, "out": 1,
+                       "cap_kind": "output"})
+    store.add_request({"id": 3, "ts": now - 10, "model": "b", "status": "FAILED", "ms": 50, "route": "capability",
+                       "stage": "builder", "queue_ms": 7000})
+    s = store.stats(now - 60, now)
+    rt = {g["route"]: g for g in s["by_route"]}
+    assert rt["fallback"]["capped"] == 1 and rt["fallback"]["p50_ms"] == 900 and rt["capability"]["ok_rate"] == 0.0
+    st = {g["stage"]: g for g in s["by_stage"]}
+    assert st["builder"]["req"] == 2 and st["builder"]["queue_s"] == 7.0 and st["reviewer"]["queue_s"] == 6.0
+    assert s["queued_share"] == round(2 / 3, 3)
+    assert {m["model"]: m.get("queue_s") for m in s["by_model"]} == {"a": 6.0, "b": 7.0}
+
+
+def test_anomaly_episodes_pair_onsets_with_clears(store):
+    now = time.time()
+    store.add_event("gpu.thermal", "GPU 0 at 82", severity="warning", entity_type="gpu", entity_id=0, ts=now - 600)
+    store.add_event("gpu.thermal", "GPU 0 at 90", severity="critical", entity_type="gpu", entity_id=0, ts=now - 500)
+    store.add_event("gpu.thermal_cleared", "back", entity_type="gpu", entity_id=0, ts=now - 400)
+    store.add_event("gpu.throttle", "GPU 1 throttling", severity="warning", entity_type="gpu", entity_id=1, ts=now - 300)
+    store.add_event("backend.unavailable", "down", severity="critical", entity_type="backend", ts=now - 200)
+    store.add_event("backend.recovered", "up", entity_type="backend", ts=now - 100)
+    store.add_event("gpu.thermal", "GPU 0 at 81", severity="warning", entity_type="gpu", entity_id=0, ts=now - 50)
+    ep = store.anomaly_episodes(now - 3600, now)
+    kinds = [(e["kind"], e["open"], e["severity"]) for e in ep["episodes"]]
+    assert kinds == [("gpu.thermal", True, "warning"), ("backend.unavailable", False, "critical"),
+                     ("gpu.throttle", True, "warning"), ("gpu.thermal", False, "critical")]
+    assert ep["episodes"][3]["duration_s"] == 200.0 and ep["episodes"][1]["duration_s"] == 100.0
+    freq = {f["kind"] + str(f["entity_id"]): f for f in ep["frequency"]}
+    assert freq["gpu.thermal0"]["count"] == 2 and freq["gpu.thermal0"]["open"] is True

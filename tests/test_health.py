@@ -80,3 +80,22 @@ def test_gpu_insights_fire_on_ratios():
                      (1, "throttling"), (1, "inefficient_power")]
     assert "17.6 GiB" in ins[0]["message"] and "80%" in ins[0]["message"] and "12 of 15 min" in ins[0]["message"]
     assert ins[2]["severity"] == "critical" and ins[2]["numbers"]["temp_max"] == 89
+
+
+def test_model_capacity_and_recommendations():
+    models = [{"name": "big", "state": "loaded", "residency_s": 7200, "loaded": {"vram": 18 * 2**30},
+               "range": {"req": 1}},
+              {"name": "busy", "state": "loaded", "residency_s": 7200, "loaded": {"vram": 6 * 2**30},
+               "range": {"req": 40}},
+              {"name": "fresh", "state": "loaded", "residency_s": 60, "loaded": {"vram": 6 * 2**30}, "range": {"req": 0}},
+              {"name": "off", "state": "unloaded", "residency_s": None, "range": {"req": 0}}]
+    mi = health.model_insights(models, "the last hour")
+    assert [m["entity_id"] for m in mi] == ["big"] and "2.0 h" in mi[0]["message"] and "18.0 GB" in mi[0]["message"]
+    ci = health.capacity_insights({"queue_ms": {"p95": 8000}, "queued_share": 0.5},
+                                  [{"gpu": 0, "active_ratio": 0.9}], "the last hour")
+    assert ci and ci[0]["rule"] == "under_sized_capacity" and "50%" in ci[0]["message"]
+    assert health.capacity_insights({"queue_ms": {"p95": 8000}, "queued_share": 0.1}, [], "x") == []
+    recs = health.recommendations(mi + ci + [{"rule": "capped_turns", "severity": "warning", "message": "m",
+                                              "numbers": {"capped": 5}}, {"rule": "nothing", "message": "n"}])
+    assert [r["rule"] for r in recs] == ["over_provisioned", "under_sized_capacity", "capped_turns"]
+    assert all(r["recommendation"] for r in recs)

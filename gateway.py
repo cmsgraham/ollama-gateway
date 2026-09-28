@@ -1817,6 +1817,16 @@ def gpu_sampler():
                 ok = True
             except Exception:
                 ok = False
+            try:
+                hs = cached("health", 3, health_report)["state"]
+                if _watch.get("health") is not None and hs != _watch["health"]:
+                    reasons = [r["message"] for r in cached("health", 3, health_report)["reasons"]][:4]
+                    emit_event(f"health.{hs}", f"gateway is {hs}" + (": " + "; ".join(reasons) if reasons else ""),
+                               severity="critical" if hs == "critical" else "warning" if hs == "degraded" else "info",
+                               entity_type="gateway", entity_id="gateway", meta={"reasons": reasons})
+                _watch["health"] = hs
+            except Exception as e:
+                print(f"[watch] health: {e!r}", file=sys.stderr)
             ok = backend_ok()
             if _watch["backend"] is not None and _watch["backend"] != ok:
                 if ok:
@@ -2015,6 +2025,15 @@ def models_console(range_name):
     usage = compute_savings()
     all_time = {m["model"]: m for m in usage.get("by_model", [])}
     total_req = max(1, sum(m["req"] for m in by_model.values()))
+    total_gen = sum((m.get("gen_s") or 0) for m in by_model.values()) or 0.0
+    total_tok = sum((m.get("in", 0) + m.get("out", 0)) for m in by_model.values()) or 0
+    total_vram = sum((g.get("total") or 0) for g in (cached("gpu", 2, get_gpu) or [])) or 0
+    loaded_since = {}
+    try:
+        for e in tel().events(type="model.loaded", limit=200):
+            loaded_since.setdefault(e["entity_id"], e["ts"])
+    except Exception:
+        pass
     out = []
     for m in installed:
         name = m["name"]
@@ -2033,9 +2052,19 @@ def models_console(range_name):
         q = sum(1 for r in inflight if r["model"] == name and r["phase"] == "queued")
         bm = by_model.get(name) or {}
         at = all_time.get(name) or {}
+        res = None
+        if name in loaded:
+            since_ts = loaded_since.get(name) or (pl["ts"] if pl else None)
+            res = round(time.time() - since_ts) if since_ts else None
+        vram_mib = sum((v.get("model_mib") or 0) + (v.get("kv_mib") or 0) for v in (gpus or {}).values())
         out.append({
             "name": name, "state": state, "size": m.get("size", 0), "modified": m.get("modified"),
             "loaded": loaded.get(name), "gpus": gpus, "placed_at": pl["ts"] if pl else None,
+            "residency_s": res,
+            "distribution": {"traffic": round(100.0 * bm.get("req", 0) / total_req, 1) if by_model else None,
+                             "compute": round(100.0 * (bm.get("gen_s") or 0) / total_gen, 1) if total_gen else None,
+                             "tokens": round(100.0 * (bm.get("in", 0) + bm.get("out", 0)) / total_tok, 1) if total_tok else None,
+                             "vram": round(100.0 * vram_mib / total_vram, 1) if (total_vram and name in loaded and gpus) else None},
             "meta": model_meta(name), "override": get_override() == name,
             "alias_default": name in set(MODEL_ALIASES.values()),
             "live": {"active": act, "queued": q},
@@ -2058,8 +2087,49 @@ def models_console(range_name):
             out.append({"name": name, "state": "unavailable", "size": 0, "meta": {}, "gpus": None,
                         "live": {"active": 0, "queued": 0}, "range": bm, "all_time": all_time.get(name) or {}})
     out.sort(key=lambda x: (-x["range"].get("req", 0), x["name"]))
+    label = RANGE_LABELS.get(range_name, "the range")
     return {"range": range_name, "models": out, "switch": sw, "override": get_override(),
-            "aliases": MODEL_ALIASES}
+            "aliases": MODEL_ALIASES, "insights": health.model_insights(out, label)}
+
+
+RANGE_LABELS = {"15m": "the last 15 min", "1h": "the last hour", "6h": "the last 6 h",
+                "24h": "the last 24 h", "7d": "the last 7 days"}
+
+
+def previous_stats(name):
+    """The same-length period before the range, for period-over-period deltas (GW-INT-008)."""
+    secs = telemetry.range_seconds(name)
+    until = time.time() - secs
+    return cached(f"stats_prev:{name}", 30, lambda: tel().stats(until - secs, until, telemetry.range_step(name)))
+
+
+def intelligence(name):
+    """Deterministic findings and recommendations over the range (GW-INT-003..005,
+    GW-INT-009, GW-INT-010) plus the previous-period stats for comparison."""
+    name = name if name in telemetry.RANGES else "1h"
+    label = RANGE_LABELS.get(name, "the range")
+    st = range_stats(name)
+    since = time.time() - telemetry.range_seconds(name)
+    summ = cached(f"gpu_summary:{name}", 30, lambda: tel().gpu_summary(since, time.time()))
+    findings = []
+    findings += health.gpu_insights(summ, label)
+    findings += health.capacity_insights(st, summ, label)
+    try:
+        findings += (cached(f"models:{name}", 10, lambda: models_console(name)) or {}).get("insights") or []
+    except Exception:
+        pass
+    live = cached("health", 3, health_report)
+    recs = health.recommendations(findings + (live.get("reasons") or []))
+    # queue bottlenecks (GW-INT-003): who waited and who held the slot
+    holders = sorted(((m["model"], m.get("gen_s") or 0) for m in st.get("by_model", [])), key=lambda x: -x[1])[:5]
+    waiters = sorted(((m["model"], m.get("queue_s") or 0) for m in st.get("by_model", [])), key=lambda x: -x[1])[:5]
+    stages = sorted(((g["stage"], g["queue_s"]) for g in st.get("by_stage", [])), key=lambda x: -x[1])[:5]
+    sources = sorted(((g["source"], g.get("queue_s") or 0) for g in st.get("by_source", [])), key=lambda x: -x[1])[:5]
+    return {"range": name, "findings": findings, "recommendations": recs,
+            "queue": {"queued_share": st.get("queued_share"), "wait": st.get("queue_ms"),
+                      "held_by": holders, "waited": waiters, "stages": stages, "sources": sources},
+            "previous": previous_stats(name), "current": st,
+            "episodes": cached(f"episodes:{name}", 15, lambda: tel().anomaly_episodes(since))}
 
 
 def get_installed():
@@ -2401,6 +2471,10 @@ def gpu_console(name, since, until, step):
                         gpus[int(g)]["gen_ms"] += int((m.get("gen_s") or 0) * 1000)
     for gi in gpus.values():
         gi["models"].sort(key=lambda x: -(x["model_mib"] or 0))
+    for sm in summary:
+        gi = gpus.get(sm["gpu"])
+        sm["tokens_out"] = gi["tout"] if gi else 0
+        sm["tokens_per_wh"] = round(gi["tout"] / sm["energy_wh"], 1) if (gi and sm.get("energy_wh")) else None
     return {"range": name, "since": since, "until": until, "step": step,
             "series": series, "summary": summary, "insights": insights,
             "per_gpu": {str(k): v for k, v in gpus.items()},
@@ -2444,6 +2518,8 @@ def telemetry_api(path, query):
         return tel().placements()
     if path == "/_dash/models":
         return models_console((q.get("range") or ["1h"])[0])
+    if path == "/_dash/intel":
+        return intelligence((q.get("range") or ["1h"])[0])
     if path == "/_dash/runs":
         return {"rows": tel().runs(project=one("project"), limit=min(int(one("limit", 50)), 500))}
     if path == "/_dash/trace":
@@ -2499,7 +2575,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.split("?", 1)[0] in ("/_dash/stats", "/_dash/requests", "/_dash/request",
                                           "/_dash/events", "/_dash/gpu", "/_dash/placements",
                                           "/_dash/telemetry", "/_dash/health", "/_dash/runs",
-                                          "/_dash/trace", "/_dash/models"):
+                                          "/_dash/trace", "/_dash/models", "/_dash/intel"):
             u = urlparse(self.path)
             try:
                 body = telemetry_api(u.path, u.query)

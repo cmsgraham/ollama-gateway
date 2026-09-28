@@ -182,3 +182,85 @@ def gpu_insights(summary, hours_label="the range"):
                                    f"stayed below {GPU_ACTIVE_UTIL}% for {pi:.0%} of {hours_label}",
                         "numbers": {"power_idle_ratio": pi, "avg_power": s.get("avg_power"), "plimit": s.get("plimit")}})
     return out
+
+
+# --------------------------------------------- operational intelligence rules
+OVERPROVISIONED_RESIDENCY_S = 3600
+OVERPROVISIONED_MAX_REQ = 3
+CAPACITY_QUEUED_SHARE = 0.30
+CAPACITY_QUEUE_P95_MS = 5000
+
+
+def model_insights(models, range_label="the range"):
+    """Over-provisioned models (GW-INT-004): resident for a long time, holding
+    VRAM, serving almost nothing in the range. `models` is models_console()['models']."""
+    out = []
+    for m in models or []:
+        res = m.get("residency_s")
+        if m.get("state") != "loaded" or res is None or res < OVERPROVISIONED_RESIDENCY_S:
+            continue
+        req = (m.get("range") or {}).get("req", 0)
+        if req > OVERPROVISIONED_MAX_REQ:
+            continue
+        vram = ((m.get("loaded") or {}).get("vram") or 0) / 2**30
+        out.append({"rule": "over_provisioned", "severity": "warning", "entity_type": "model",
+                    "entity_id": m["name"],
+                    "message": f"{m['name']} has been resident for {res / 3600:.1f} h holding {vram:.1f} GB of VRAM "
+                               f"while serving {req} request{'s' if req != 1 else ''} in {range_label}",
+                    "numbers": {"residency_s": res, "req": req, "vram_gb": round(vram, 1)},
+                    "recommendation": f"unload {m['name']} when idle if its warm-up time is acceptable"
+                                      f" (`ollama stop`, or a shorter keep-alive)"})
+    return out
+
+
+def capacity_insights(stats, gpu_summary, range_label="the range"):
+    """Under-sized capacity (GW-INT-005): a real share of requests waited for the
+    slot and the wait was long, while compute stayed busy."""
+    out = []
+    q = (stats or {}).get("queue_ms") or {}
+    share = (stats or {}).get("queued_share") or 0
+    busy = max((g.get("active_ratio") or 0) for g in (gpu_summary or [])) if gpu_summary else 0
+    if share >= CAPACITY_QUEUED_SHARE and (q.get("p95") or 0) >= CAPACITY_QUEUE_P95_MS:
+        out.append({"rule": "under_sized_capacity", "severity": "warning", "entity_type": "gateway",
+                    "entity_id": None,
+                    "message": f"{share:.0%} of requests waited for the generation slot in {range_label}, "
+                               f"p95 wait {q['p95'] / 1000:.1f} s, while the busiest GPU was active {busy:.0%} of the time",
+                    "numbers": {"queued_share": share, "queue_p95_ms": q.get("p95"), "gpu_active_ratio": busy},
+                    "recommendation": "the single generation slot is the bottleneck: stagger the clients, "
+                                      "shorten prompts, or serve the small model on its own Ollama instance"})
+    return out
+
+
+def recommendations(findings):
+    """Operator recommendations (GW-INT-010): only from findings that carry one,
+    each quoting the numbers that produced it."""
+    out = []
+    for f in findings or []:
+        rec = f.get("recommendation")
+        if not rec:
+            rule = f.get("rule")
+            if rule == "idle_allocation":
+                rec = "unload the idle model or lower its keep-alive so the VRAM serves something"
+            elif rule == "capped_turns":
+                rec = "raise the output cap for this client or ask it for shorter turns; each capped reply is a truncated answer"
+            elif rule == "empty_replies":
+                rec = "check the reasoning budget of the thinking model: replies that hit the cap while reasoning carry no answer"
+            elif rule == "fallback_spike":
+                rec = "the primary model is failing requests; check its Ollama log lines before trusting the fallback's answers"
+            elif rule == "sustained_saturation":
+                rec = "the card is compute-bound: fewer concurrent clients or a smaller quantization would raise tokens/s"
+            elif rule == "thermal_risk":
+                rec = "improve airflow or lower the power limit; sustained heat throttles clocks"
+            elif rule == "inefficient_power":
+                rec = "power drawn without compute: an idle model kept warm, or a stuck process; check the GPU page"
+            elif rule == "request_failures":
+                rec = "open the failed requests on Activity; the route reason and error name the failing component"
+            elif rule == "backend_unavailable":
+                rec = "restart ollama.service; every request will fail until it answers"
+            elif rule == "queue":
+                rec = "requests are waiting for the single slot; cancel a runaway generation or stagger the clients"
+        if rec:
+            out.append({"rule": f.get("rule"), "severity": f.get("severity"), "entity_type": f.get("entity_type"),
+                        "entity_id": f.get("entity_id"), "message": f.get("message"),
+                        "numbers": f.get("numbers"), "recommendation": rec})
+    return out

@@ -135,6 +135,11 @@ function policyTile(p){
   if(!a)return `<div class="tile"><div class="l">Action policy</div><div class="v dim" style="font-size:15px">off</div><div class="s">no task has pushed one</div></div>`;
   const last=(p.events||[]).filter(e=>e.task===a.task).slice(-1)[0];
   return `<div class="tile ${p.vetoes?'hl':''}" title="tool calls are vetoed before the client executes them"><div class="l">Action policy</div><div class="v" style="font-size:15px">${esc(a.task)}</div><div class="s">${p.vetoes?'<span class="s-warn">'+fmt(p.vetoes)+' vetoed</span>':'<span class="s-ok">0 vetoed</span>'} · ${(a.protected_paths||[]).length} protected · install ${a.allow_install?'allowed':'declared only'}${last?'<br><span class="dim" title="'+esc(last.refused.map(r=>r.reason).join(' | '))+'">last: '+esc(last.refused[0].tool)+' — '+esc(last.refused[0].reason.slice(0,60))+'</span>':''}</div></div>`;}
+function recsPanel(intel){
+  const rs=(intel&&intel.recommendations)||[];
+  if(!rs.length)return '';
+  return `<div class="sec"><h3>Recommendations <span class="cnt" title="Each one is derived from a rule over measured telemetry and quotes the numbers that produced it. Nothing here is generated from prose.">?</span></h3>`+
+    rs.map(r=>`<div class="rec"><span>${sevBadge(r.severity||'warning')}</span><div><div>${esc(r.message||'')}</div><div class="s"><b>→</b> ${esc(r.recommendation)}</div></div><span class="mono faint">${esc(Object.entries(r.numbers||{}).map(([k,v])=>k+'='+(typeof v==='number'?(Math.round(v*100)/100):v)).join(' '))}</span></div>`).join('')+`</div>`;}
 function policyLine(p){
   p=p||{};const a=p.active;
   if(!a)return `<span class="dim">action policy: off — no task has pushed one</span>`;
@@ -386,7 +391,7 @@ function gpuRender(){
     {h:'Compute avg',num:1,f:s=>s.avg_util!=null?s.avg_util+'%':'—'},{h:'Power avg / max',num:1,f:s=>`${s.avg_power!=null?s.avg_power:'—'} / ${s.power_max!=null?Math.round(s.power_max):'—'} W`},
     {h:'Temp avg / max',num:1,f:s=>`${s.temp_avg!=null?s.temp_avg:'—'} / ${s.temp_max!=null?s.temp_max:'—'} °C`},
     {h:'GPU-s / req',num:1,f:s=>{const p=per[String(s.gpu)];return p&&p.req&&p.gen_ms?(p.gen_ms/1000/p.req).toFixed(2)+' s':'—';}},
-    {h:'Energy',num:1,f:s=>s.energy_wh+' Wh'}],G.summary||[],{empty:'no samples in this range'});
+    {h:'Energy',num:1,f:s=>s.energy_wh+' Wh'},{h:'tokens/Wh',num:1,f:s=>s.tokens_per_wh!=null?nf(s.tokens_per_wh):'—',title:'output tokens of the models placed on this card ÷ energy over the range (a split model charges both cards)'}],G.summary||[],{empty:'no samples in this range'});
   const un=G.unavailable||{};
   $('gunav').innerHTML=`Unavailable on this host: `+Object.entries(un).map(([k,v])=>`<b>${esc(k.replace('_',' '))}</b> — ${esc(v)}`).join(' · ');
 }
@@ -1606,6 +1611,7 @@ agentci:{title:'agent-ci',
 overview:{title:'Overview',
  skel:()=>`<div id="ovattn"></div>
    <div class="tiles" id="ovtiles"></div>
+   <div id="ovrecs"></div>
    <div class="cols2">
      <div class="sec"><h3>Requests <span class="cnt" id="ovrng"></span></h3><div id="ovreq"></div></div>
      <div class="sec"><h3>Latency <span class="cnt" title="Percentiles over every completed request in the range. TTFT = time to the first streamed byte after the model got the request; queue = time waiting for the generation slot.">?</span></h3><div id="ovlat"></div></div>
@@ -1629,6 +1635,7 @@ overview:{title:'Overview',
    const g=d.gateway,u=d.usage||{},ct=d.control||{},h=d.health||{state:'unknown',reasons:[]},st=ST||d.stats15||{};
    const req=st.requests||{},lat=st.latency_ms||{},ttft=st.ttft_ms||{},qu=st.queue_ms||{},gen=st.gen_ms||{},rate=st.rate||{},tok=st.tokens||{};
    const inf=d.inflight||[],queued=inf.filter(r=>r.phase==='queued').length,running=inf.length-queued;
+   const pv=(IN&&IN.range===rangeName()&&IN.previous&&(IN.previous.requests||{}).total)?IN.previous:null;
    const gpus=d.gpu||[],vramUsed=gpus.reduce((a,x)=>a+(x.used||0),0),vramTot=gpus.reduce((a,x)=>a+(x.total||0),0);
    const utilAvg=gpus.length?Math.round(gpus.reduce((a,x)=>a+(x.util||0),0)/gpus.length):null;
    const powerSum=gpus.reduce((a,x)=>a+(x.power||0),0);
@@ -1637,13 +1644,14 @@ overview:{title:'Overview',
    $('ovrng').textContent=rangeLabel();$('ovtrf').textContent=rangeLabel();
    $('ovtiles').innerHTML=
      kpi({label:'Health',value:badge(h.state),sub:h.reasons.length?`${h.reasons.length} condition${h.reasons.length>1?'s':''} · <a class="obj" href="#/overview">see above</a>`:'no rule fired in the last 15 min',title:'deterministic rules over the last 15 min'})+
-     kpi({label:'Requests',value:nf(req.total||0),sub:`${nf(req.ok||0)} ok · <span class="${errs?'s-bad':''}">${nf(errs)} failed</span> · ${nf(req.passthrough||0)} passthrough`,title:rangeLabel()})+
+     kpi({label:'Requests',value:nf(req.total||0),sub:`${nf(req.ok||0)} ok · <span class="${errs?'s-bad':''}">${nf(errs)} failed</span> · ${nf(req.passthrough||0)} passthrough${pv?'<br>'+delta(req.total||0,(pv.requests||{}).total||0):''}`,title:rangeLabel()})+
      kpi({label:'Queue',value:nf(queued),unit:'waiting',state:queued>=6?'critical':queued>=3?'degraded':'',sub:`${nf(running)} running · p95 wait ${msf(qu.p95)}`})+
      kpi({label:'Models',value:nf((d.loaded||[]).length),unit:'loaded',sub:`${nf((d.installed||[]).length)} installed · serving ${esc(ct.override||[...new Set(Object.values(g.config.aliases||{}))].join(', '))}`})+
      kpi({label:'GPU capacity',value:gpus.length?`${gib(vramUsed)}<span class="u">/ ${gib(vramTot)} GiB</span>`:null,sub:gpus.length?`${utilAvg}% util avg · ${Math.round(powerSum)} W · ${gpus.map(x=>linkGpu(x.index,x.index+': '+badge(x.state),true)).join(' ')}`:'no nvidia-smi',onclick:"location.hash='#/gpus'"})+
      kpi({label:'Throughput',value:(rate.req_per_min||0).toFixed(rate.req_per_min>=10?0:1),unit:'req/min',sub:`${tok.out_per_s!=null?tok.out_per_s+' tok/s out · ':''}${kfmt(rate.in_per_min||0)} in/min`})+
-     kpi({label:'Latency',value:lat.p50!=null?msf(lat.p50):null,unit:'p50',sub:`p95 ${msf(lat.p95)} · p99 ${msf(lat.p99)} · TTFT ${msf(ttft.p50)}`})+
-     kpi({label:'Errors',value:nf(errs),state:errs?'critical':'',sub:`${nf(req.failed||0)} failed · ${nf(req.aborted||0)} aborted · <span class="${req.fallback?'s-warn':''}">${nf(req.fallback||0)} fallback</span> · ${nf(req.capped||0)} capped`});
+     kpi({label:'Latency',value:lat.p50!=null?msf(lat.p50):null,unit:'p50',sub:`p95 ${msf(lat.p95)} · p99 ${msf(lat.p99)} · TTFT ${msf(ttft.p50)}${pv?'<br>'+delta(lat.p95,(pv.latency_ms||{}).p95,{lowerBetter:true,fmt:msf})+' p95':''}`})+
+     kpi({label:'Errors',value:nf(errs),state:errs?'critical':'',sub:`${nf(req.failed||0)} failed · ${nf(req.aborted||0)} aborted · <span class="${req.fallback?'s-warn':''}">${nf(req.fallback||0)} fallback</span> · ${nf(req.capped||0)} capped${pv?'<br>'+delta(errs,((pv.requests||{}).failed||0)+((pv.requests||{}).aborted||0)+((pv.requests||{}).drop||0),{lowerBetter:true}):''}`});
+   $('ovrecs').innerHTML=recsPanel(IN);
    $('ovreq').innerHTML=metricRows([
      {k:'active',v:nf(running)},{k:'queued',v:nf(queued),cls:queued>=3?'warn':''},{k:'completed',v:nf(req.ok||0)},
      {k:'failed',v:nf(req.failed||0),cls:req.failed?'bad':''},{k:'aborted by watchdog',v:nf(req.aborted||0),cls:req.aborted?'bad':''},
@@ -1713,6 +1721,10 @@ activity:{title:'Activity',
      <div class="sec"><h3>Throughput <span class="cnt" id="atrng"></span></h3><div id="attp"></div></div>
    </div>
    <div class="sec"><h3>In-flight <span class="cnt" id="ifn"></span></h3><div class="ifwrap" id="inflight"></div></div>
+   <div class="cols2">
+     <div class="sec"><h3>Routing effectiveness <span class="cnt" title="What happened after each kind of routing decision over the range: how often it happened, how often it ended ok, its latency and how often the reply was capped. 'capability' and 'complexity' are the gateway changing the model; 'fallback' is a retry after a failure.">?</span></h3><div id="atroute"></div></div>
+     <div class="sec"><h3>Queue bottlenecks <span class="cnt" title="Who held the single generation slot (generation seconds per model) and who waited for it (queue seconds per model, stage and source) over the range.">?</span></h3><div id="atbottle"></div></div>
+   </div>
    <div class="sec"><h3>Routing history <span class="cnt" id="rcn"></span></h3>
      <div class="row" style="margin-bottom:10px" id="atfilters">
        <input class="inp" id="fq" placeholder="search id, model, source, task…" style="max-width:220px" oninput="atQueueFetch()" value="${esc(PQ.q||'')}">
@@ -1748,6 +1760,15 @@ activity:{title:'Activity',
      {k:'tokens in / min',v:kfmt(rate.in_per_min||0)},{k:'tokens out / min',v:kfmt(rate.out_per_min||0)},
      {k:'generation p50',v:msf(gen.p50)},{k:'generation p95',v:msf(gen.p95)}]);
    renderInflight();
+   $('atroute').innerHTML=table([{h:'Decision',f:g=>`<span class="${g.route==='fallback'||g.route==='capability'?'s-warn':''}">${esc(g.route)}</span>`},{h:'Req',num:1,f:g=>nf(g.req)},
+     {h:'ok',num:1,f:g=>g.ok_rate!=null?`<span class="${g.ok_rate<0.9?'s-bad':''}">${Math.round(g.ok_rate*100)}%</span>`:'—'},{h:'p50',num:1,dim:1,f:g=>msf(g.p50_ms)},{h:'p95',num:1,dim:1,f:g=>msf(g.p95_ms)},
+     {h:'Capped',num:1,f:g=>g.req?pctf(g.capped,g.req):'—'},{h:'Queue Σ',num:1,dim:1,f:g=>g.queue_s+' s'},{h:'Gen Σ',num:1,dim:1,f:g=>g.gen_s+' s'}],st.by_route||[],{empty:'no routed requests in this range'});
+   const qb=(IN&&IN.range===rangeName()&&IN.queue)||null;
+   $('atbottle').innerHTML=qb?metricRows([{k:'requests that waited',v:qb.queued_share!=null?Math.round(qb.queued_share*100)+'%':'—',cls:qb.queued_share>=0.3?'warn':''},{k:'wait p95',v:msf((qb.wait||{}).p95)},{k:'wait max',v:msf((qb.wait||{}).max)}])+
+     `<div class="cols2" style="margin-top:8px"><div><div class="ctitle">held the slot (generation s)</div>${(qb.held_by||[]).filter(x=>x[1]>0).map(([m,v])=>`<div class="mr"><span class="mk">${linkModel(m)}</span><span class="mv">${acDur(v)}</span></div>`).join('')||emptyState('nothing generated')}</div>`+
+     `<div><div class="ctitle">waited (queue s) · by model</div>${(qb.waited||[]).filter(x=>x[1]>0).map(([m,v])=>`<div class="mr"><span class="mk">${linkModel(m)}</span><span class="mv">${acDur(v)}</span></div>`).join('')||emptyState('no request waited')}</div>`+
+     `<div><div class="ctitle">waited · by stage</div>${(qb.stages||[]).filter(x=>x[1]>0).map(([m,v])=>`<div class="mr"><span class="mk">${esc(m)}</span><span class="mv">${acDur(v)}</span></div>`).join('')||emptyState('no agent-ci stage waited')}</div>`+
+     `<div><div class="ctitle">waited · by source</div>${(qb.sources||[]).filter(x=>x[1]>0).map(([m,v])=>`<div class="mr"><span class="mk">${esc(m)}</span><span class="mv">${acDur(v)}</span></div>`).join('')||emptyState('no source waited')}</div></div>`:emptyState('loading…');
    if(!_atSig)atFetch(); else atRender();
  }},
 gpus:{title:'GPUs',
@@ -1778,7 +1799,9 @@ models:{title:'Models',
      <div class="row" style="margin-bottom:8px">
        <input class="inp" id="mfilter" placeholder="filter by name, family, capability…" oninput="modelsRender()" style="max-width:300px" value="${esc(PQ.q||'')}">
        <label class="dim" style="font-size:12px;display:flex;gap:6px;align-items:center"><input type="checkbox" id="mloadedonly" onchange="modelsRender()"> loaded only</label></div>
+     <div id="minsights"></div>
      <div id="mtable"></div>
+     <div class="row" style="margin-top:10px"><label class="dim" style="font-size:12px;display:flex;gap:6px;align-items:center"><input type="checkbox" id="mcompare" onchange="modelsRender()"> comparison view (raw efficiency and workload distribution, no score)</label></div>
      <div class="note">State is read from Ollama (loaded / loading / unloaded) and the switch routine (error). GPU placement comes from the Ollama journal at load; capabilities, context and quantization from <span class="mono">/api/show</span> — nothing is inferred. Workload, performance and usage columns follow the global range; click a model for its detail.</div></div>
    <div class="sec"><h3>Install model</h3>
      <div class="row" style="margin-bottom:8px">
@@ -1841,6 +1864,7 @@ logs:{title:'Logs',
        <input class="inp" id="evcorr" placeholder="correlation (request / run id)" oninput="fetchEvents()" style="max-width:220px" value="${esc(PQ.correlation||'')}">
        <span class="dim" style="font-size:11.5px">${rangeLabel()}</span></div>
      <div id="evlist"></div></div>
+   <div class="sec"><h3>Anomaly history <span class="cnt" title="Episodes paired from onset and clearing events: GPU thermal and throttle, GPU and backend availability, and the gateway's own health state. Duration is measured; open episodes are still running.">?</span></h3><div id="lanom"></div></div>
    <div class="sec"><h3>Gateway log <span class="cnt" id="lcount"></span></h3>
      <div class="row" style="margin-bottom:10px">
        <input class="inp" id="lfilter" placeholder="filter… text, #request id, model=name, task=id, [component]" style="flex:1;max-width:340px" oninput="renderLogs()" value="${esc(PQ.q||'')}">
@@ -1851,7 +1875,7 @@ logs:{title:'Logs',
        <button class="btn sm" id="lpause" onclick="logsPause()">pause</button></div>
      <div id="logbox" class="logtbl"></div>
      <div class="note">The gateway's own log, newest at the bottom. Every request line carries its <span class="mono">#id</span>, so a request opened on Activity links straight to its lines; events link the same way. Components are the bracketed tags ([switch], [caps], [watchdog], [journal], [policy], [dash], [usage]). Formatted view splits time, component and message; raw shows the line as written.</div></div>`,
- update(){ if(!_logPaused)fetchLogs(); fetchEvents(); }},
+ update(){ if(!_logPaused)fetchLogs(); fetchEvents(); renderAnomalies(); }},
 settings:{title:'Settings',
  skel:()=>`<div class="sec"><h3>Gateway configuration</h3><div class="cfglist" id="cfg"></div>
      <div class="note">Config is defined at the top of <span class="mono">gateway.py</span> — editing from the UI is a planned addition.</div></div>
@@ -1939,7 +1963,21 @@ function modelsRender(){
     else{va=a.name||'';vb=b.name||''}
     return (va<vb?-1:va>vb?1:0)*dir;});
   $('mcnt').textContent=rows.length+' models · ';
+  const ins=(_mdData.insights||[]);const mi=$('minsights');
+  if(mi)mi.innerHTML=ins.length?`<div class="attn st-warn" style="margin-bottom:10px"><div class="attn-h">${badge('degraded')} <b>${ins.length} over-provisioned model${ins.length>1?'s':''}</b> <span class="faint">resident ≥ 1 h, ≤ 3 requests in ${esc(rangeLabel())}</span></div>`+ins.map(i=>`<div class="attn-r"><span>${sevBadge(i.severity)}</span><span class="attn-m">${esc(i.message)}</span><span class="mono faint">${esc(Object.entries(i.numbers||{}).map(([k,v])=>k+'='+v).join(' '))}</span><span class="faint">→ ${esc(i.recommendation||'')}</span></div>`).join('')+`</div>`:'';
   const sth=(key,l,num)=>({h:`<span style="cursor:pointer" onclick="msort('${key}')">${l}${_msort.k===key?(_msort.d>0?' ▲':' ▼'):''}</span>`,num});
+  if(($('mcompare')||{}).checked){
+    const used=rows.filter(m=>(m.range||{}).req);
+    el.innerHTML=table([
+      Object.assign(sth('name','Model'),{f:m=>`<span class="mono">${esc(m.name)}</span>`}),{h:'State',f:m=>badge(m.state)},
+      Object.assign(sth('req','Req'),{num:1,f:m=>nf((m.range||{}).req||0)}),{h:'ok',num:1,f:m=>{const r=m.range||{};return r.req?pctf(r.ok||0,r.req):'—';}},
+      Object.assign(sth('tok_s','tok/s'),{num:1,f:m=>(m.range||{}).tok_s!=null?m.range.tok_s:'—'}),{h:'TTFT p50',num:1,dim:1,f:m=>msf((m.range||{}).ttft_p50_ms)},{h:'p50',num:1,dim:1,f:m=>msf((m.range||{}).p50_ms)},{h:'p95',num:1,dim:1,f:m=>msf((m.range||{}).p95_ms)},
+      {h:'GPU-s/req',num:1,f:m=>(m.range||{}).gen_s_per_req!=null?m.range.gen_s_per_req+' s':'—'},{h:'tok/GPU-s',num:1,dim:1,f:m=>{const r=m.range||{};return r.gen_s&&r.out?(r.out/r.gen_s).toFixed(1):'—';}},
+      {h:'Queue Σ',num:1,dim:1,f:m=>(m.range||{}).queue_s!=null?m.range.queue_s+' s':'—',title:'seconds this model\'s requests waited for the slot'},{h:'Gen Σ',num:1,dim:1,f:m=>(m.range||{}).gen_s!=null?acDur(m.range.gen_s):'—',title:'seconds this model held the slot'},
+      {h:'Traffic %',num:1,f:m=>(m.distribution||{}).traffic!=null?m.distribution.traffic+'%':'—'},{h:'Compute %',num:1,f:m=>(m.distribution||{}).compute!=null?m.distribution.compute+'%':'—'},{h:'Tokens %',num:1,f:m=>(m.distribution||{}).tokens!=null?m.distribution.tokens+'%':'—'},{h:'VRAM %',num:1,f:m=>(m.distribution||{}).vram!=null?m.distribution.vram+'%':'—',title:'weights + KV of this model over all VRAM on the box'},
+      {h:'Resident',num:1,dim:1,f:m=>m.residency_s!=null?acDur(m.residency_s):'—'}],
+      used.map(m=>Object.assign({},m,{_onclick:`openModel('${esc(m.name)}')`})),{empty:'no model served a request in this range'});
+    return;}
   el.innerHTML=table([
     Object.assign(sth('name','Model'),{f:m=>`<span class="mono">${esc(m.name)}</span>${m.override?' <span class="chip acc" style="padding:0 6px;font-size:10px">serving</span>':m.alias_default?' <span class="chip" style="padding:0 6px;font-size:10px">default</span>':''}`}),
     Object.assign(sth('state','State'),{f:m=>badge(m.state)}),
@@ -2055,10 +2093,19 @@ async function fetchEvents(){
   el.innerHTML=rows.length?rows.map(evRow).join(''):emptyState('no events in this range');
   const n=$('evn');if(n)n.textContent=rows.length?rows.length+' in range':'';
 }
+function renderAnomalies(){
+  const el=$('lanom');if(!el)return;const ep=(IN&&IN.range===rangeName()&&IN.episodes)||null;
+  if(!ep){el.innerHTML=emptyState('loading…');return;}
+  const eps=ep.episodes||[],fr=ep.frequency||[];
+  el.innerHTML=(fr.length?`<div class="row" style="gap:14px;margin-bottom:8px;font-size:12px">${fr.map(f=>`<span>${badge(f.open?'degraded':'healthy',f.kind.replace(/^[a-z]+\./,''))} ${f.entity_type==='gpu'?linkGpu(f.entity_id):esc(f.entity_type||'')} <b>×${f.count}</b> <span class="dim">${acDur(f.total_s)} total</span></span>`).join('')}</div>`:'')+
+    table([{h:'Started',f:e=>`<span class="mono dim">${esc(new Date(e.start*1000).toLocaleString([],{month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'}))}</span>`},{h:'Kind',f:e=>`<span class="mono">${esc(e.kind)}</span>`},{h:'Severity',f:e=>sevBadge(e.severity)},
+      {h:'Entity',f:e=>e.entity_type==='gpu'?linkGpu(e.entity_id):esc((e.entity_type||'')+(e.entity_id!=null?' '+e.entity_id:''))},{h:'Duration',num:1,f:e=>acDur(e.duration_s)+(e.open?' <span class="s-warn">open</span>':'')},{h:'What fired',f:e=>`<span class="wrap">${esc(e.message||'')}</span>`}],eps,{empty:'no anomaly episodes in this range'});
+}
 let _logPaused=false;
 function logsPause(){_logPaused=!_logPaused;const b=$('lpause');if(b)b.textContent=_logPaused?'resume':'pause';if(!_logPaused)fetchLogs();}
 const LOG_RE=/^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) (.*)$/;
 function parseLog(l){
+  l=String(l).replace(/\s+$/,'');
   const m=LOG_RE.exec(l);const msg=m?m[2]:l;const t=m?m[1].slice(11):'';
   const cm=/^\s*(#\d+)?\s*\[([a-z-]+)(?::[a-z]+)?\]/i.exec(msg);const rid=/#(\d+)/.exec(msg);
   const comp=cm?cm[2].toLowerCase():(/^#\d+ \//.test(msg.trim())||/^\s+#\d+ /.test(msg)?'request':'');
@@ -2072,7 +2119,7 @@ async function fetchLogs(){
 function renderLogs(){
   const box=$('logbox'); if(!box)return;
   const q=(($('lfilter')||{}).value||'').toLowerCase().trim();const sev=($('lsev')||{}).value||'';const comp=($('lcomp')||{}).value||'';const raw=($('lraw')||{}).checked;
-  const parsed=_loglines.map(l=>({l,p:parseLog(l)}));
+  const parsed=_loglines.map(l=>{l=String(l).replace(/\s+$/,'');return {l,p:parseLog(l)};});
   const comps=[...new Set(parsed.map(x=>x.p.comp).filter(Boolean))].sort();
   const cs=$('lcomp');if(cs&&cs.dataset.n!==String(comps.length)){const cur=cs.value;cs.innerHTML='<option value="">any component</option>'+comps.map(c=>`<option${c===cur?' selected':''}>${esc(c)}</option>`).join('');cs.dataset.n=String(comps.length);}
   const lines=parsed.filter(x=>(!q||x.l.toLowerCase().includes(q))&&(!sev||x.p.sev===sev)&&(!comp||x.p.comp===comp));
@@ -2107,9 +2154,21 @@ function setPage(){
   if(page==='agentci'&&PQ.task)setTimeout(()=>{if(_acTaskOpen!==PQ.task)acOpenTask(PQ.task);},400);
 }
 function onRangeChange(){_evSig='';_atSig='';_gpuSig='';_mdInvalid=true;fetchStats().then(()=>{if(D)PAGES[page].update(D);});}
+let IN=null,_inAt=0;
 async function fetchStats(){
   try{ST=await(await fetch(withTok('/_dash/stats?range='+rangeName()),{cache:'no-store'})).json();}catch(e){}
+  if(!IN||IN.range!==rangeName()||Date.now()-_inAt>20000){
+    try{IN=await(await fetch(withTok('/_dash/intel?range='+rangeName()),{cache:'no-store'})).json();_inAt=Date.now();}catch(e){}
+  }
 }
+// signed change vs the previous equal-length period (GW-INT-008)
+function delta(cur,prev,o){
+  o=o||{};if(cur==null||prev==null)return '';
+  const d=cur-prev;if(!prev&&!cur)return '';
+  const pct=prev?Math.round(100*d/prev):null;
+  const good=o.lowerBetter?d<=0:d>=0;const cls=d===0?'faint':good?'s-ok':'s-warn';
+  const txt=(d>0?'+':'')+(o.fmt?o.fmt(d):nf(d))+(pct!=null?' ('+(pct>0?'+':'')+pct+'%)':'');
+  return `<span class="${cls}" title="vs the previous ${escC(rangeLabel().replace('live · ',''))}">${txt} vs prev</span>`;}
 function renderHeader(d){
   const h=d.health||{state:'unknown',reasons:[]},st=ST||d.stats15||{},rate=st.rate||{},tok=st.tokens||{};
   const inf=d.inflight||[],queued=inf.filter(r=>r.phase==='queued').length,running=inf.length-queued;
