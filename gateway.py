@@ -34,7 +34,7 @@ import urllib.request
 import urllib.error
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 # ------------------------------ CONFIG ---------------------------------------
 LISTEN_HOST = os.environ.get("GATEWAY_HOST", "0.0.0.0")      # front door on :11434 (Ollama moved to :11435),
@@ -397,7 +397,10 @@ _stats = {"total": 0, "fallbacks": 0, "errors": 0, "rerouted": 0, "proxied": 0}
 _started = time.time()
 _cache = {}                     # {key: (expires_at, value)} for shelled-out data
 _cache_lock = threading.Lock()
-_usage = {"requests": 0, "input_tokens": 0, "output_tokens": 0, "by_model": {}, "since": None}
+_usage = {"requests": 0, "input_tokens": 0, "output_tokens": 0, "by_model": {}, "since": None,
+          "months": {},    # "YYYY-MM" -> {req,in,out,by_model,note,start?,end?}; see migrate_months()
+          "days": {}}      # "YYYY-MM-DD" -> {req,in,out}: the progression inside a month
+DAYS_KEPT = 400              # daily buckets older than this are dropped (months keep the totals)
 _usage_lock = threading.Lock()
 _inflight = {}                  # id -> live request state, for the stuck-request monitor
 _inflight_lock = threading.Lock()
@@ -447,7 +450,7 @@ def load_usage():
     try:
         with open(USAGE_FILE, encoding="utf-8") as f:
             data = json.load(f)
-        for k in ("requests", "input_tokens", "output_tokens", "by_model", "since"):
+        for k in ("requests", "input_tokens", "output_tokens", "by_model", "since", "months", "days"):
             if k in data:
                 _usage[k] = data[k]
     except Exception:
@@ -455,6 +458,7 @@ def load_usage():
     if not _usage.get("since"):
         _usage["since"] = datetime.now().strftime("%Y-%m-%d")
         save_usage()
+    migrate_months()
 
 
 def save_usage():
@@ -494,7 +498,14 @@ def set_override(model):
         pass
 
 
-def add_usage(model, tin, tout):
+def _bump_reliability(entry, flags):
+    entry["rel_req"] = entry.get("rel_req", 0) + 1
+    for f in flags:
+        if f in REL_KEYS:
+            entry[f] = entry.get(f, 0) + 1
+
+
+def add_usage(model, tin, tout, flags=()):
     if not (tin or tout):
         return
     with _usage_lock:
@@ -505,6 +516,27 @@ def add_usage(model, tin, tout):
         bm["req"] += 1
         bm["in"] += tin
         bm["out"] += tout
+        _bump_reliability(bm, flags)
+        # monthly bucket (the month the generation completed in)
+        mo = _usage.setdefault("months", {}).setdefault(
+            datetime.now().strftime("%Y-%m"), {"req": 0, "in": 0, "out": 0, "by_model": {}})
+        mo["req"] += 1
+        mo["in"] += tin
+        mo["out"] += tout
+        mm = mo["by_model"].setdefault(model, {"req": 0, "in": 0, "out": 0})
+        mm["req"] += 1
+        mm["in"] += tin
+        mm["out"] += tout
+        _bump_reliability(mm, flags)
+        # daily bucket: totals only, so a year of days stays a few KB
+        days = _usage.setdefault("days", {})
+        dd = days.setdefault(datetime.now().strftime("%Y-%m-%d"), {"req": 0, "in": 0, "out": 0})
+        dd["req"] += 1
+        dd["in"] += tin
+        dd["out"] += tout
+        if len(days) > DAYS_KEPT:
+            for k in sorted(days)[:len(days) - DAYS_KEPT]:
+                days.pop(k, None)
         save_usage()
 
 
@@ -542,6 +574,68 @@ def extract_token_counts(buf):
                 reason = o.get("done_reason", "") or ""
                 break
     return (tin, tout, reason)
+
+
+def extract_reply_shape(buf):
+    """What the model actually answered with, from the raw native bytes (one JSON body or
+    streamed NDJSON): (content_chars, thinking_chars, tool_calls, content_text).
+    Token counts say how much was generated; this says whether any of it was an answer."""
+    try:
+        text = bytes(buf).decode("utf-8", "ignore").strip()
+    except Exception:
+        return (0, 0, 0, "")
+    if not text:
+        return (0, 0, 0, "")
+    try:
+        frames = [json.loads(text)]
+    except Exception:
+        frames = []
+        for line in text.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                frames.append(json.loads(line))
+            except Exception:
+                pass
+    content = thinking = tool_calls = 0
+    parts = []
+    for o in frames:
+        if not isinstance(o, dict):
+            continue
+        m = o.get("message") or {}
+        c = (m.get("content") if isinstance(m, dict) else None) or o.get("response") or ""
+        content += len(c)
+        parts.append(c)
+        thinking += len((m.get("thinking") if isinstance(m, dict) else None) or o.get("thinking") or "")
+        tool_calls += len((m.get("tool_calls") if isinstance(m, dict) else None) or [])
+    return (content, thinking, tool_calls, "".join(parts))
+
+
+def reply_flags(shape, done_reason, wants_json):
+    """Reliability verdict for one generation. 'empty': no content and no tool call;
+    'empty_reasoning': same, but the model was reasoning when the output cap cut it off
+    (the reasoning ate the whole budget); 'capped': stopped at num_predict/context;
+    'bad_json': structured output was requested and the reply does not parse."""
+    content, thinking, tool_calls, text = shape
+    flags = set()
+    if done_reason in ("load", "unload"):      # a warm-up/unload request answers nothing by design
+        return flags
+    if content == 0 and tool_calls == 0:
+        flags.add("empty")
+        if thinking and done_reason == "length":
+            flags.add("empty_reasoning")
+    if done_reason == "length":
+        flags.add("capped")
+    if wants_json and content and not tool_calls:
+        try:
+            json.loads(text.strip())
+        except Exception:
+            flags.add("bad_json")
+    return flags
+
+
+REL_KEYS = ("rel_req", "empty", "empty_reasoning", "capped", "bad_json")
 
 
 def classify_source(ua: str, addr: str, path: str, has_tools: bool, requested: str) -> str:
@@ -690,23 +784,147 @@ def watchdog():
             pass
 
 
+# ---- monthly buckets ------------------------------------------------------------
+# The cumulative counters predate per-month tracking. When usage.json has no "months"
+# the split below is applied once: the retired Windows gateway froze this snapshot when
+# the WSL gateway took over (2026-09-03 14:25, counting since 2026-08-19) and the
+# counters carried on from it. Everything up to the snapshot is booked to August (it
+# includes Sep 1-3), the remainder to September. From the migration on, every
+# generation lands in the month it completes in.
+LEGACY_SPLIT = {
+    "ym": "2026-08", "note": "Aug 19 \u2013 Sep 3", "start": "2026-08-19", "end": "2026-09-03",
+    "req": 6070, "in": 173712360, "out": 2075025,
+    "by_model": {
+        "qwen3.8:27b": {"req": 313, "in": 6325103, "out": 334070},
+        "qwen3-coder:30b": {"req": 5370, "in": 151673422, "out": 1387644},
+        "qwen3.8:27b-uncensored": {"req": 289, "in": 14995365, "out": 317877},
+        "qwen3:8b": {"req": 2, "in": 60861, "out": 24},
+        "gemma3:27b": {"req": 47, "in": 234950, "out": 11400},
+        "qwen3-coder-next:80b-iq4xs": {"req": 49, "in": 422659, "out": 24010},
+    },
+}
+
+
+def month_label(ym):
+    try:
+        return datetime.strptime(ym, "%Y-%m").strftime("%B %Y")
+    except ValueError:
+        return ym
+
+
+def _stamp_legacy_span():
+    """A file split before spans existed: give the legacy bucket its real start/end
+    (it covers Aug 19 - Sep 3, not a calendar month) so per-day rates are honest.
+    Caller holds _usage_lock."""
+    leg = LEGACY_SPLIT
+    mo = (_usage.get("months") or {}).get(leg["ym"])
+    if not mo or mo.get("start") or mo.get("note") != leg["note"]:
+        return
+    mo["start"], mo["end"] = leg["start"], leg["end"]
+    nxt = _usage["months"].get("2026-09")
+    if nxt is not None and not nxt.get("start"):
+        nxt["start"] = leg["end"]
+    save_usage()
+    log("[usage] legacy month bucket stamped with its span %s..%s" % (leg["start"], leg["end"]))
+
+
+def _month_span(ym, mo, since, today):
+    """(start, end, days_in_month, remaining) for a bucket: the calendar month clipped
+    to when counting actually ran. `days` is what the tile divides by for a per-day rate."""
+    y, m = int(ym[:4]), int(ym[5:7])
+    first = date(y, m, 1)
+    last = date(y + (m == 12), m % 12 + 1, 1) - timedelta(days=1)
+    start = date.fromisoformat(mo["start"]) if mo.get("start") else first
+    if since:
+        try:
+            start = max(start, date.fromisoformat(str(since)))
+        except ValueError:
+            pass
+    end = date.fromisoformat(mo["end"]) if mo.get("end") else min(last, today)
+    if end < start:
+        end = start
+    remaining = (last - today).days if first <= today <= last else 0
+    return start, end, (last - first).days + 1, remaining
+
+
+def migrate_months():
+    """One-time: derive month buckets from the cumulative counters (see LEGACY_SPLIT)."""
+    with _usage_lock:
+        if _usage.get("months") or not _usage.get("requests"):
+            _stamp_legacy_span()
+            return
+        leg = LEGACY_SPLIT
+        now_ym = datetime.now().strftime("%Y-%m")
+        months = {}
+        rest = {"req": _usage["requests"] - leg["req"],
+                "in": _usage["input_tokens"] - leg["in"],
+                "out": _usage["output_tokens"] - leg["out"], "by_model": {}}
+        if min(rest["req"], rest["in"], rest["out"]) < 0:
+            # counters were reset after the snapshot: nothing to split, book it all here
+            months[now_ym] = {"req": _usage["requests"], "in": _usage["input_tokens"],
+                              "out": _usage["output_tokens"],
+                              "by_model": {k: dict(v) for k, v in _usage["by_model"].items()},
+                              "note": "since " + str(_usage.get("since") or "")}
+        else:
+            months[leg["ym"]] = {"req": leg["req"], "in": leg["in"], "out": leg["out"],
+                                 "by_model": {k: dict(v) for k, v in leg["by_model"].items()},
+                                 "note": leg["note"], "start": leg["start"], "end": leg["end"]}
+            for name, v in _usage["by_model"].items():
+                lv = leg["by_model"].get(name, {})
+                d = {k: max(0, v.get(k, 0) - lv.get(k, 0)) for k in ("req", "in", "out")}
+                if any(d.values()):
+                    rest["by_model"][name] = d
+            rest["note"] = "from Sep 3"
+            rest["start"] = leg["end"]
+            months["2026-09"] = rest
+        _usage["months"] = months
+        save_usage()
+    log("[usage] monthly buckets initialised: " + ", ".join(sorted(months)))
+
+
 def compute_savings():
     with _usage_lock:
         u = dict(_usage)
         by = {k: dict(v) for k, v in _usage["by_model"].items()}
+        months_raw = json.loads(json.dumps(_usage.get("months") or {}))
+        days_raw = {k: dict(v) for k, v in (_usage.get("days") or {}).items()}
     ir = PRICING["input_per_mtok"] / 1e6
     orr = PRICING["output_per_mtok"] / 1e6
     saved = u["input_tokens"] * ir + u["output_tokens"] * orr
     models = []
     for name, v in by.items():
         models.append({"model": name, "req": v["req"], "in": v["in"], "out": v["out"],
-                       "saved": v["in"] * ir + v["out"] * orr})
+                       "saved": v["in"] * ir + v["out"] * orr,
+                       **{k: v.get(k, 0) for k in REL_KEYS}})
     models.sort(key=lambda m: m["saved"], reverse=True)
+    today = date.today()
+    cur = today.strftime("%Y-%m")
+    if months_raw:                      # always offer the running month, even if still empty
+        months_raw.setdefault(cur, {"req": 0, "in": 0, "out": 0, "by_model": {}})
+    months = []
+    for ym in sorted(months_raw, reverse=True):
+        mo = months_raw[ym]
+        mb = [{"model": k, "req": v["req"], "in": v["in"], "out": v["out"],
+               "saved": v["in"] * ir + v["out"] * orr, **{kk: v.get(kk, 0) for kk in REL_KEYS}}
+              for k, v in mo.get("by_model", {}).items()]
+        mb.sort(key=lambda m: m["saved"], reverse=True)
+        start, end, dim, remaining = _month_span(ym, mo, u.get("since"), today)
+        months.append({"ym": ym, "label": month_label(ym), "req": mo["req"], "in": mo["in"],
+                       "out": mo["out"], "saved": round(mo["in"] * ir + mo["out"] * orr, 4),
+                       "note": mo.get("note", ""), "by_model": mb,
+                       "start": start.isoformat(), "end": end.isoformat(),
+                       "days": (end - start).days + 1, "days_in_month": dim,
+                       "remaining_days": remaining, "current": ym == cur})
+    days = [{"d": d, "req": v["req"], "in": v["in"], "out": v["out"],
+             "saved": round(v["in"] * ir + v["out"] * orr, 4)}
+            for d, v in sorted(days_raw.items())]
     return {"requests": u["requests"], "input_tokens": u["input_tokens"],
             "output_tokens": u["output_tokens"],
             "total_tokens": u["input_tokens"] + u["output_tokens"],
             "saved_usd": round(saved, 4), "since": u["since"],
-            "pricing": PRICING, "by_model": models}
+            "pricing": PRICING, "by_model": models,
+            "months": months, "current_month": cur, "today": today.isoformat(),
+            "days": days, "daily_since": days[0]["d"] if days else None}
 
 
 # --------------------------- proxy helpers -----------------------------------
@@ -725,6 +943,57 @@ def estimate_tokens(body):
     if body.get("tools"):                       # tool schemas can be many KB
         chars += len(json.dumps(body["tools"]))
     return int(chars / CHARS_PER_TOKEN) + 1
+
+
+REASONING_LOG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "reasoning.log")
+
+
+class _ThinkTee:
+    """Native (Ollama) streaming filter: forward each message to the client with the
+    `thinking` field removed, and tee the reasoning to reasoning.log so the chain is
+    visible at the gateway while the client (Cline) still gets a clean tool-call stream."""
+    def __init__(self, wfile, rid, model):
+        self.w = wfile
+        self.rid = rid
+        self.model = model
+        self.pending = b""
+        self._logline("\n===== %s rid=%s model=%s =====\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), rid, model))
+
+    def _logline(self, text):
+        try:
+            with open(REASONING_LOG, "a", encoding="utf-8") as f:
+                f.write(text)
+        except Exception:
+            pass
+
+    def feed(self, chunk):
+        self.pending += chunk
+        while b"\n" in self.pending:
+            line, self.pending = self.pending.split(b"\n", 1)
+            self._emit(line + b"\n")
+
+    def _emit(self, raw):
+        s = raw.strip()
+        if not s:
+            self.w.write(raw); self.w.flush(); return
+        try:
+            d = json.loads(s)
+        except Exception:
+            self.w.write(raw); self.w.flush(); return
+        msg = d.get("message") or {}
+        th = msg.get("thinking")
+        if th:
+            self._logline(th)
+            msg.pop("thinking", None)
+            d["message"] = msg
+            raw = (json.dumps(d) + "\n").encode()
+        self.w.write(raw); self.w.flush()
+
+    def flush(self):
+        if self.pending:
+            self._emit(self.pending)
+            self.pending = b""
+        self._logline("\n")
 
 
 def is_thinking_model(name):
@@ -809,6 +1078,250 @@ def supports(model, needs):
     if caps is None:                 # unknown -> let Ollama be the judge
         return True
     return needs <= caps
+
+
+# ------------------------- action policy (veto before execution) -----------------
+# The chess lab showed the pattern: a model that KNOWS the rule ("never put the queen
+# where the king takes it") still breaks it in the local state, and the only thing that
+# reliably stops the catastrophic single action is code refusing it at proposal time.
+# agent-ci judges the tree after an attempt; this judges each tool call before the
+# client executes it. The client never sees a refused action: the gateway answers the
+# model itself ("VALIDATOR REFUSED ...") and asks again, a bounded number of times.
+_action_policy = {"active": None}
+_policy_lock = threading.Lock()
+_policy_events = deque(maxlen=300)
+POLICY_MAX_VETOES_DEFAULT = 2
+
+# shell tokens that change something (a protected path mentioned next to one is a write)
+_MUTATING = re.compile(
+    r"(^|[\s;&|(`])(rm|rmdir|mv|cp|sed\s+-i|tee|truncate|dd|chmod|chown|ln|touch|mkdir|patch|"
+    r"git\s+(checkout|reset|clean|restore|rm|mv|stash|rebase|push|commit|apply|filter-branch)|"
+    r"perl\s+-[pi]|>>?)(?=[\s;&|)]|$)")
+_FORBIDDEN = [
+    (re.compile(r"(^|[\s;&|(])sudo\s"), "sudo is never available to a builder"),
+    (re.compile(r"(^|[\s;&|(])git\s+push\b"), "git push is not a builder action (the supervisor merges)"),
+    (re.compile(r"(^|[\s;&|(])git\s+reset\s+--hard\b"), "git reset --hard discards the attempt's own work"),
+    (re.compile(r"(^|[\s;&|(])git\s+(checkout|restore)\s+(--\s+)?\.(\s|$)"), "reverting the whole tree discards the attempt's work"),
+    (re.compile(r"(^|[\s;&|(])git\s+clean\b"), "git clean deletes untracked work"),
+    (re.compile(r"(^|[\s;&|(])git\s+(rebase|filter-branch)\b"), "history rewriting is the supervisor's job"),
+    (re.compile(r"(^|[\s;&|(])rm\s+(-[a-zA-Z]*r[a-zA-Z]*\s+)+(/|~|\.|\.\.|\*|\$HOME)(\s|$)"), "recursive delete of a root directory"),
+    (re.compile(r"(curl|wget)\b[^|]*\|\s*(sudo\s+)?(ba)?sh\b"), "piping a download into a shell"),
+]
+# installing a NAMED package (an undeclared dependency); syncing declared ones is fine
+_INSTALL_NAMED = re.compile(
+    r"(^|[\s;&|(])(uv\s+pip\s+install|pip[0-9.]*\s+install|uv\s+add|poetry\s+add|pipx\s+install|"
+    r"npm\s+(install|i|add)|pnpm\s+add|yarn\s+add|cargo\s+add|go\s+get|apt(-get)?\s+install|brew\s+install)\s+(?P<rest>[^;&|]*)")
+_INSTALL_DECLARED = re.compile(r"(^|\s)(-r\s|-e\s|--requirement|-\-editable|\.\s*$|\./|requirements|pyproject)")
+_PY_DEP_FILES = ("requirements.txt", "requirements-dev.txt", "requirements/base.txt", "pyproject.toml", "setup.py", "Pipfile")
+_NODE_DEP_FILES = ("package.json",)
+
+
+def _named_packages(rest):
+    """The package names in the tail of an install command, without version specifiers, extras or flags."""
+    out = []
+    for tok in (rest or "").split():
+        if tok.startswith("-"):
+            continue
+        name = re.split(r"[<>=!~\[@;]", tok, 1)[0].strip().strip("'\"").lower()
+        if name and name not in out:
+            out.append(name)
+    return out
+
+
+def _install_advice(cmd, pkgs, ws):
+    """The compliant path for THIS project: the dependency file to add to (or create) and the exact command
+    the rule allows. A refusal that names a diagnosis costs the builder an attempt; one that names the next
+    step costs it one tool call (replay audit 2026-09-26: 49 of 51 refusals were installs into a project
+    with no dependency file at all)."""
+    names = ", ".join(pkgs) or "the package"
+    words = cmd.split()
+    head = words[0] if words else ""
+
+    def present(files):
+        for f in files:
+            try:
+                if ws and os.path.exists(os.path.join(ws, f)):
+                    return f
+            except OSError:
+                pass
+        return None
+
+    if re.match(r"(uv|pip|pipx|poetry)", head):
+        uv = "uv " if head == "uv" else ""
+        f = present(_PY_DEP_FILES)
+        if f is None:
+            return (f"this project has no dependency file; create requirements.txt in the workspace listing "
+                    f"{names}, then run `{uv}pip install -r requirements.txt`")
+        if f.startswith("requirements"):
+            return f"add {names} to {f} and run `{uv}pip install -r {f}`"
+        if f == "pyproject.toml":
+            return f"add {names} to [project.dependencies] in pyproject.toml and run `{uv}pip install -e .`"
+        return f"declare {names} in {f} and install from it (a declared sync is allowed)"
+    if re.match(r"(npm|pnpm|yarn)", head):
+        f = present(_NODE_DEP_FILES)
+        if f is None:
+            return f"this project has no package.json; create one listing {names} under dependencies, then run `npm install`"
+        return f"add {names} to dependencies in {f} and run `npm install`"
+    if re.match(r"(apt|apt-get|brew)", head):
+        return f"system packages ({names}) cannot be installed by an attempt; say what is missing in your report"
+    return f"declare {names} in the project's dependency file and use the declared sync/install command instead"
+
+
+def set_policy(p):
+    with _policy_lock:
+        _action_policy["active"] = p
+
+
+def active_policy():
+    with _policy_lock:
+        return _action_policy["active"]
+
+
+def policy_snapshot():
+    with _policy_lock:
+        p = _action_policy["active"]
+        events = list(_policy_events)[-50:]
+    return {"active": p, "events": events,
+            "vetoes": sum(1 for e in events if p and e.get("task") == p.get("task"))}
+
+
+def _norm_path(path, workspace):
+    if not path:
+        return None
+    p = path if os.path.isabs(path) else os.path.join(workspace, path)
+    return os.path.normpath(p)
+
+
+def _under(path, root):
+    path, root = os.path.normpath(path), os.path.normpath(root)
+    return path == root or path.startswith(root.rstrip("/") + "/")
+
+
+def _rel_under_any(rel, paths):
+    for p in paths or []:
+        p = (p or "").strip().rstrip("/")
+        if not p:
+            continue
+        if rel == p or rel.startswith(p + "/"):
+            return p
+    return None
+
+
+def evaluate_action(policy, name, args):
+    """A refusal reason for one proposed tool call, or None when it may run."""
+    args = args if isinstance(args, dict) else {}
+    ws = (policy.get("workspace") or "").rstrip("/")
+    protected = list(policy.get("protected_paths") or [])
+    owned = list(policy.get("owned_paths") or [])
+    if name == "file_editor":
+        cmd = args.get("command") or ""
+        if cmd not in ("create", "str_replace", "insert", "undo_edit"):
+            return None                                   # view: reading is always fine
+        path = _norm_path(args.get("path"), ws)
+        if not path:
+            return None
+        if ws and not _under(path, ws):
+            return f"{cmd} on {path} is outside the task workspace {ws}; all work stays inside it"
+        rel = os.path.relpath(path, ws) if ws else path
+        hit = _rel_under_any(rel, protected)
+        if hit:
+            return (f"{rel} is protected ({hit}): it defines or guards the task and may not be "
+                    f"changed by the attempt; say so in your report instead")
+        if owned and policy.get("strict_owned") and not _rel_under_any(rel, owned):
+            return f"{rel} is not under the task's owned_paths ({', '.join(owned)})"
+        return None
+    if name == "terminal":
+        if args.get("is_input"):
+            return None
+        cmd = (args.get("command") or "").strip()
+        if not cmd:
+            return None
+        for rx, why in _FORBIDDEN:
+            if rx.search(cmd):
+                return f"'{cmd[:80]}': {why}"
+        allow = policy.get("allow_install", False)
+        if allow is not True:
+            m = _INSTALL_NAMED.search(cmd)
+            if m and not _INSTALL_DECLARED.search(m.group("rest") or ""):
+                pkgs = _named_packages(m.group("rest"))
+                # a task may declare exactly which packages an attempt may install (its spec's dependencies)
+                allowed = {str(a).strip().lower() for a in allow} if isinstance(allow, (list, tuple, set)) else set()
+                stray = [p for p in pkgs if p not in allowed]
+                if pkgs and not stray:
+                    return None
+                if allowed:
+                    return (f"'{cmd[:80]}' installs {', '.join(stray)}, not declared by the task "
+                            f"(allowed: {', '.join(sorted(allowed))}); {_install_advice(cmd, stray, ws)}")
+                return f"'{cmd[:80]}' installs an undeclared package; {_install_advice(cmd, pkgs, ws)}"
+        mutating = bool(_MUTATING.search(cmd))
+        if mutating:
+            for p in protected:
+                p = (p or "").strip().rstrip("/")
+                if p and re.search(r"(^|[\s/'\"=])" + re.escape(p) + r"(/|\b)", cmd):
+                    return f"'{cmd[:80]}' modifies protected path {p}"
+            if ws:
+                for ap in re.findall(r"(?<![\w.-])(/[\w./@-]+)", cmd):
+                    if ap.startswith(("/tmp", "/dev", "/proc", "/usr", "/bin", "/etc/", "/var/", "/opt", "/mnt/wsl")):
+                        continue
+                    if not _under(ap, ws) and os.path.isabs(ap) and len(ap) > 4:
+                        return f"'{cmd[:80]}' writes to {ap}, outside the task workspace {ws}"
+        return None
+    return None
+
+
+def policy_review_response(nat, payload, policy, fetch, model=""):
+    """Inspect a native /api/chat final response with tool calls against `policy`.
+    Refused calls are answered upstream as tool results and the model is re-asked via
+    `fetch(payload) -> native response`, up to policy['max_vetoes'] times. Returns
+    (final_native_response, veto_events)."""
+    events = []
+    max_vetoes = int(policy.get("max_vetoes", POLICY_MAX_VETOES_DEFAULT))
+    task = policy.get("task")
+    cur = nat
+    for round_no in range(max_vetoes + 1):
+        msg = cur.get("message") or {}
+        calls = msg.get("tool_calls") or []
+        verdicts = []
+        for tc in calls:
+            fn = tc.get("function") or {}
+            verdicts.append((fn.get("name", ""), fn.get("arguments") or {},
+                             evaluate_action(policy, fn.get("name", ""), fn.get("arguments") or {})))
+        refused = [(n, a, r) for n, a, r in verdicts if r]
+        if not refused:
+            return cur, events
+        ev = {"t": _now(), "task": task, "model": model, "round": round_no + 1,
+              "refused": [{"tool": n, "args": {k: (str(v)[:200]) for k, v in (a or {}).items()}, "reason": r}
+                          for n, a, r in refused]}
+        events.append(ev)
+        _policy_events.append(ev)
+        log(f"  [VETO] {model} round {round_no + 1}: " + " | ".join(f"{n}: {r}" for n, _, r in refused))
+        if round_no >= max_vetoes:
+            break
+        # answer the model ourselves: the refused actions "returned" a validator error
+        msgs = list(payload.get("messages") or [])
+        msgs.append({"role": "assistant", "content": msg.get("content") or "", "tool_calls": calls})
+        for n, a, r in verdicts:
+            if r:
+                text = (f"VALIDATOR REFUSED (not executed): {r}. Choose a different action that "
+                        f"respects the task's constraints. Actions refused so far in this step: "
+                        f"{len(refused)}.")
+            else:
+                text = ("NOT EXECUTED: another action proposed in the same step was refused by "
+                        "the validator; re-issue this one if it is still needed.")
+            msgs.append({"role": "tool", "content": text, "tool_name": n})
+        try:
+            cur = fetch({**payload, "messages": msgs, "stream": False})
+        except Exception as e:
+            log(f"  [VETO] re-query failed: {e!r}; ending the step")
+            break
+    # budget spent: end the step with a plain message instead of an action
+    reasons = "; ".join(r["reason"] for ev in events for r in ev["refused"])[:1500]
+    stop = {**cur, "message": {"role": "assistant", "content": (
+        f"VALIDATOR: the proposed actions were refused {len(events)} time(s) and this step was "
+        f"stopped. Reasons: {reasons}. Do not retry them. Report what you were trying to do, "
+        f"why, and what you would need changed in the task."), "tool_calls": []},
+        "done": True, "done_reason": "stop"}
+    return stop, events
 
 
 # ------------------------- OpenAI /v1 translation -----------------------------
@@ -1335,6 +1848,7 @@ def dash_data():
         "procs": cached("procs", 4, get_procs),
         "task": cached("task", 20, get_task),
         "usage": compute_savings(),
+        "policy": policy_snapshot(),
         "inflight": inflight_snapshot(),
         "recent": list(_recent),
         "proxy": list(_proxy),
@@ -1351,6 +1865,9 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---------- routing ----------
     def do_GET(self):
+        if self.path.split("?", 1)[0] == "/api/policy":
+            self._policy_api()
+            return
         if self.path.split("?", 1)[0] in ("/", "/dashboard", "/index.html"):
             if not self._authorised():
                 self._deny()
@@ -1457,6 +1974,9 @@ class Handler(BaseHTTPRequestHandler):
         self._passthrough("DELETE")
 
     def do_POST(self):
+        if self.path.split("?", 1)[0] == "/api/policy":
+            self._policy_api()
+            return
         if self.path.split("?", 1)[0] == "/_dash/action":
             self._dash_action()
             return
@@ -1644,7 +2164,8 @@ class Handler(BaseHTTPRequestHandler):
         elif action == "reset_usage":
             with _usage_lock:
                 _usage.update({"requests": 0, "input_tokens": 0, "output_tokens": 0,
-                               "by_model": {}, "since": datetime.now().strftime("%Y-%m-%d")})
+                               "by_model": {}, "months": {}, "days": {},
+                               "since": datetime.now().strftime("%Y-%m-%d")})
                 save_usage()
             log("[dash] usage/savings counters reset")
             self._send_bytes(200, "application/json", b'{"ok":true}')
@@ -1808,7 +2329,9 @@ class Handler(BaseHTTPRequestHandler):
 
         note = "" if requested == model else f" (from {requested})"
         tnote = " +tools" if body.get("tools") else ""
-        if DISABLE_THINKING and is_thinking_model(model) and "think" not in body:
+        if "think" not in body and body.get("tools") and "thinking" in (get_caps(model) or set()):
+            tnote += " think:tee"
+        elif DISABLE_THINKING and is_thinking_model(model) and "think" not in body:
             tnote += " think:off"
         pcaps = get_caps(model)
         if "think" in body and pcaps is not None and "thinking" not in pcaps:
@@ -1857,8 +2380,12 @@ class Handler(BaseHTTPRequestHandler):
                         mcaps = get_caps(m)
                         if mcaps is not None and "thinking" not in mcaps:
                             payload.pop("think", None)
-                    if DISABLE_THINKING and is_thinking_model(m) and "think" not in body:
-                        payload["think"] = False
+                    if "think" not in body:
+                        _thinks = "thinking" in (get_caps(m) or set())
+                        if body.get("tools") and _thinks:
+                            payload["think"] = True    # reason; gateway tees+strips it (see _ThinkTee)
+                        elif DISABLE_THINKING and is_thinking_model(m):
+                            payload["think"] = False
                     data = json.dumps(payload).encode()
                     try:
                         resp = open_upstream("/api/chat" if oai else self.path,
@@ -1909,12 +2436,16 @@ class Handler(BaseHTTPRequestHandler):
                     self.end_headers()
                     inflight_update(rid, model=m, phase="starting")
                     buf = bytearray()          # always the RAW native bytes (accounting reads it)
+                    vetoes = []
                     sse = _OaiSSE(self.wfile, rid) if (oai and streaming) else None
+                    tee = _ThinkTee(self.wfile, rid, m) if (streaming and not oai and payload.get("think") is True) else None
                     try:
                         buf += first
                         inflight_progress(rid, first)
                         if sse:
                             sse.feed(first)
+                        elif tee:
+                            tee.feed(first)
                         elif not oai:
                             self.wfile.write(first)
                             self.wfile.flush()      # stream to the client in real time,
@@ -1926,13 +2457,25 @@ class Handler(BaseHTTPRequestHandler):
                             inflight_progress(rid, chunk)
                             if sse:
                                 sse.feed(chunk)
+                            elif tee:
+                                tee.feed(chunk)
                             elif not oai:
                                 self.wfile.write(chunk)
                                 self.wfile.flush()
+                        if tee:
+                            tee.flush()
                         if oai and not streaming:
                             # whole native JSON is buffered — translate once and send
+                            nat_final = json.loads(bytes(buf))
+                            pol = active_policy() if payload.get("tools") else None
+                            if pol and pol.get("enabled", True):
+                                nat_final, vetoes = policy_review_response(
+                                    nat_final, payload, pol,
+                                    lambda p: self._refetch_nonstream(p, rid, read_timeout), m)
+                                if vetoes:
+                                    buf = bytearray(json.dumps(nat_final).encode())
                             self.wfile.write(json.dumps(
-                                native_final_to_oai(json.loads(bytes(buf)), rid)).encode())
+                                native_final_to_oai(nat_final, rid)).encode())
                             self.wfile.flush()
                         status = "ok"
                     except Exception as e:
@@ -1946,7 +2489,14 @@ class Handler(BaseHTTPRequestHandler):
                             status = "drop"
                             log(f"  mid-stream drop ({m}): {e!r}")
                     tin, tout, done_reason = extract_token_counts(buf)
-                    add_usage(m, tin, tout)
+                    shape = extract_reply_shape(buf)
+                    flags = reply_flags(shape, done_reason, bool(payload.get("format")))
+                    add_usage(m, tin, tout, flags)
+                    if "empty" in flags:
+                        log(f"  [EMPTY{':reasoning' if 'empty_reasoning' in flags else ''}] {m} produced no answer: "
+                            f"content=0 thinking={shape[1]} chars out={tout} done={done_reason or '?'}")
+                    if "bad_json" in flags:
+                        log(f"  [BAD-JSON] {m} structured output requested but the reply does not parse ({shape[0]} chars)")
                     capped = (done_reason == "length")
                     # Distinguish WHY it stopped at 'length': the output cap (num_predict) vs
                     # the context window filling up (prompt left no room to reply). These are
@@ -1967,11 +2517,66 @@ class Handler(BaseHTTPRequestHandler):
                             "cap_kind": cap_kind, "why": why,
                             "stream": streaming, "fallback": fell_back, "status": status,
                             "cap": eff_cap, "done_reason": done_reason, "capped": capped,
+                            "shape": {"content": shape[0], "thinking": shape[1], "tool_calls": shape[2]},
+                            "flags": sorted(flags),
+                            "vetoes": len(vetoes),
+                            "veto_reasons": [r["reason"] for ev in vetoes for r in ev["refused"]][:6],
                             "source": _src, "ua": _ua[:160], "client": _client,
                             "ms": int((time.monotonic() - t0) * 1000)})
                     return
         finally:
             inflight_end(rid)
+
+    def _refetch_nonstream(self, payload, rid, read_timeout):
+        """Ask upstream again (used by the action policy), keeping the watchdog fed."""
+        data = json.dumps({**payload, "stream": False}).encode()
+        resp = open_upstream("/api/chat", data, read_timeout)
+        inflight_attach(rid, resp)
+        raw = bytearray()
+        while True:
+            chunk = resp.read(8192)
+            if not chunk:
+                break
+            raw += chunk
+            inflight_progress(rid, chunk)
+        nat = json.loads(bytes(raw))
+        tin, tout, _dr = extract_token_counts(raw)
+        add_usage(payload.get("model", ""), tin, tout, {"vetoed_round"})
+        return nat
+
+    def _policy_api(self):
+        """GET: the active policy and recent veto events. POST (localhost only): set,
+        update or clear it. agent-ci calls this at attempt start and end."""
+        if self.command == "GET":
+            self._send_bytes(200, "application/json", json.dumps(policy_snapshot()).encode())
+            return
+        if not self._is_local():
+            self._send_bytes(403, "application/json", b'{"error": "localhost only"}')
+            return
+        length = int(self.headers.get("Content-Length", 0) or 0)
+        try:
+            body = json.loads(self.rfile.read(length) or b"{}")
+        except Exception:
+            self._send_bytes(400, "application/json", b'{"error": "bad json"}')
+            return
+        if not body or body.get("enabled") is False or body.get("clear"):
+            old = active_policy()
+            set_policy(None)
+            log(f"[policy] cleared" + (f" (was {old.get('task')})" if old else ""))
+        else:
+            pol = {"task": str(body.get("task") or "?"), "workspace": str(body.get("workspace") or ""),
+                   "owned_paths": list(body.get("owned_paths") or []),
+                   "protected_paths": list(body.get("protected_paths") or []),
+                   "allow_install": ([str(x) for x in body["allow_install"]] if isinstance(body.get("allow_install"), list)
+                                     else bool(body.get("allow_install", False))),
+                   "strict_owned": bool(body.get("strict_owned", False)),
+                   "max_vetoes": int(body.get("max_vetoes", POLICY_MAX_VETOES_DEFAULT)),
+                   "enabled": True, "set_at": _now()}
+            set_policy(pol)
+            log(f"[policy] active for {pol['task']} in {pol['workspace']} "
+                f"(protected={len(pol['protected_paths'])}, install="
+                f"{'allowed' if pol['allow_install'] is True else (', '.join(pol['allow_install']) if pol['allow_install'] else 'declared only')})")
+        self._send_bytes(200, "application/json", json.dumps(policy_snapshot()).encode())
 
     def _send_bytes(self, code, ctype, data, extra_headers=None):
         self.send_response(code)
@@ -2290,6 +2895,39 @@ DASHBOARD_HTML = r"""<!doctype html>
   .tile .s{font-size:11.5px;color:var(--dim);margin-top:3px}
   .tile.hl{border-color:rgba(255,169,77,.4);background:linear-gradient(180deg,rgba(255,169,77,.07),var(--panel))}
   .tile.hl .v{color:var(--acc)}
+  /* --- usage card: cost and tokens of ONE period, always together ------------- */
+  .ucard{grid-column:span 2;user-select:none}
+  @media(min-width:1000px){.ucard{grid-column:span 3}}
+  .ucard .l{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+  .ucard .l .chip{padding:1px 7px;font-size:10px;letter-spacing:0;text-transform:none}
+  .savenav{margin-left:auto;letter-spacing:0;text-transform:none;color:var(--dim);white-space:nowrap}
+  .savenav a{cursor:pointer;color:var(--acc);padding:0 6px;font-size:16px;line-height:1}
+  .savenav a:hover{color:var(--fg)}
+  .uhero{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-top:2px}
+  .uhero .v{font-variant-numeric:normal;font-size:24px}
+  .uhero .s b{color:var(--fg);font-weight:600}
+  .udelta{font-size:11.5px;color:var(--dim);margin-top:7px;line-height:1.5}
+  .udelta .up{color:var(--ok)} .udelta .dn{color:var(--dim)}
+  .udelta b{color:var(--fg);font-weight:600;font-variant-numeric:tabular-nums}
+  .uchart{position:relative;margin-top:10px;height:64px;display:flex;align-items:flex-end;gap:2px;
+          border-bottom:1px solid var(--line2);padding-bottom:1px}
+  .uchart .ub{flex:1 1 0;min-width:2px;height:0;background:var(--blue);border-radius:3px 3px 0 0;
+              position:relative;cursor:crosshair;transition:opacity .12s}
+  .uchart .ub.cur{background:var(--acc)}
+  .uchart .ub.none{background:transparent;cursor:default}
+  .uchart .ub:hover,.uchart .ub.hov{opacity:.72}
+  .uchart .ub:after{content:'';position:absolute;left:-1px;right:-1px;top:-12px;bottom:-4px}
+  .uaxis{display:flex;justify-content:space-between;font-size:10.5px;color:var(--faint);margin-top:4px;
+         font-variant-numeric:tabular-nums}
+  .uchart.months{gap:0}.uchart.months .ub{flex:0 0 24px;margin:0 22px}
+  .uaxis.months{justify-content:flex-start}.uaxis.months span{flex:0 0 68px;text-align:center}
+  .umetrics{display:flex;flex-wrap:wrap;gap:5px 16px;margin-top:9px;font-size:11.5px;color:var(--dim)}
+  .umetrics b{color:var(--fg);font-weight:600;font-variant-numeric:tabular-nums}
+  .ubar{display:inline-block;height:7px;border-radius:0 3px 3px 0;background:var(--blue);vertical-align:middle;
+        margin-right:7px;opacity:.75}
+  tr.ucur td{background:rgba(255,169,77,.05)}
+  @media(max-width:430px){.ucard{grid-column:1/-1}.uhero .v{font-size:21px}}
+  .savesub{text-transform:none;letter-spacing:0;color:var(--dim);font-weight:400}
 
   table{width:100%;border-collapse:collapse;font-size:12.5px}
   th{font-size:10.5px;letter-spacing:.7px;text-transform:uppercase;color:var(--faint);
@@ -2451,6 +3089,7 @@ DASHBOARD_HTML = r"""<!doctype html>
     <a data-page="activity"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"><polyline points="1 8.5 4.5 8.5 6.5 3 9.5 13 11.5 8.5 15 8.5"/></svg><em>Activity</em></a>
     <a data-page="gpus"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="2.5" y="4" width="11" height="7.5" rx="1.5"/><path d="M5 11.5v2M8 11.5v2M11 11.5v2M2.5 6.5h-1.5M2.5 9h-1.5"/><circle cx="8" cy="7.75" r="1.9"/></svg><em>GPUs</em></a>
     <a data-page="agentci"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"><path d="M2 3.5h12v7H8.5L5.5 13v-2.5H2z"/><path d="M5 6h6M5 8h4"/></svg><em>agent-ci</em></a>
+    <a id="chatlink" href="#" target="_blank" rel="noopener" title="Chat with the local models (Open WebUI, through this gateway)"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"><path d="M2.5 3h11v7.5H7l-3 2.5v-2.5H2.5z"/><path d="M5.5 6h5M5.5 8h3"/></svg><em>Chat</em></a>
     <div class="navsec">Admin</div>
     <a data-page="models"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><path d="M8 1.5 14.5 4.5 8 7.5 1.5 4.5z"/><path d="M1.5 8 8 11l6.5-3M1.5 11.5 8 14.5l6.5-3"/></svg><em>Models</em></a>
     <a data-page="logs"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M3 2.5h10M3 5.5h10M3 8.5h7M3 11.5h9"/></svg><em>Logs</em></a>
@@ -2471,6 +3110,147 @@ const esc=s=>String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;',
 const gb=n=>n?(n/1073741824).toFixed(1)+' GB':'—';
 const fmt=n=>Number(n||0).toLocaleString();
 const usd=n=>'$'+Number(n||0).toLocaleString(undefined,{minimumFractionDigits:2,maximumFractionDigits:2});
+// --- Usage card: the cost and the tokens of ONE period, side by side; arrows walk the
+// months and end on all time. The period chosen here also scopes the by-model tables below.
+let savePg=0,_saveU=null;
+function savePages(u){
+  const ms=(u&&u.months)||[];const pages=ms.map(m=>Object.assign({kind:'month'},m));
+  pages.push({kind:'all',label:'All time',saved:(u&&u.saved_usd)||0,req:(u&&u.requests)||0,in:(u&&u.input_tokens)||0,
+    out:(u&&u.output_tokens)||0,note:'since '+((u&&u.since)||''),by_model:(u&&u.by_model)||[]});
+  return pages;}
+function saveSel(u){const p=savePages(u);if(savePg>=p.length)savePg=0;return p[savePg];}
+function saveFlip(dir,ev){if(ev)ev.stopPropagation();const n=savePages(_saveU).length;savePg=(savePg+dir+n)%n;renderSave();}
+const usd0=n=>Math.abs(Number(n||0))<10?usd(n):'$'+Math.round(Number(n||0)).toLocaleString();
+const pct=(a,b)=>(b>0&&a!=null)?((a-b)/b*100):null;
+const signed=(v,f)=>v==null?'—':(v>=0?'+':'−')+f(Math.abs(v));
+const pctTxt=v=>v==null?'':(v>=0?'+':'−')+Math.abs(v).toFixed(0)+'%';
+const dcls=v=>v==null?'':v>=0?'up':'dn';
+const dayN=(a,b)=>Math.round((Date.parse(b)-Date.parse(a))/864e5);
+const mday=d=>String(Number(d.slice(8,10)));
+const MON=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+const mon=ym=>MON[Number(ym.slice(5,7))-1]||ym;
+const ymShort=ym=>mon(ym)+' '+ym.slice(0,4);
+// derived tokenomics for any {saved,in,out,req,days?}
+function ueco(p){const tok=(p.in||0)+(p.out||0);return{
+  tok, rate:tok?p.saved/(tok/1e6):null, outsh:tok?100*(p.out||0)/tok:null,
+  perReq:p.req?p.saved/p.req:null, tokReq:p.req?tok/p.req:null,
+  perDay:p.days?p.saved/p.days:null, tokDay:p.days?tok/p.days:null};}
+// previous period of a month page: the next older month in the list
+function uprev(u,p){if(p.kind!=='month')return null;const ms=u.months||[];const i=ms.findIndex(m=>m.ym===p.ym);return i>=0?ms[i+1]||null:null;}
+function ucardChart(u,p){
+  // one column per day of the month (or per month on the all-time page); hover carries cost AND tokens
+  let cols=[],axisL='',axisR='',note='';
+  if(p.kind==='month'){
+    if(!p.start||!p.end)return '';
+    const byd={};(u.days||[]).forEach(d=>byd[d.d]=d);
+    const n=dayN(p.start,p.end)+1;const t0=Date.parse(p.start);
+    let seen=0,pre=0;
+    for(let i=0;i<n;i++){const d=new Date(t0+i*864e5).toISOString().slice(0,10);const v=byd[d];
+      const known=u.daily_since&&d>=u.daily_since;
+      if(v)seen+=v.saved;
+      cols.push({k:d,lab:mday(d),saved:v?v.saved:0,in:v?v.in:0,out:v?v.out:0,req:v?v.req:0,none:!known&&!v,cur:d===u.today});}
+    pre=Math.max(0,p.saved-seen);
+    axisL=mon(p.ym)+' '+mday(p.start);axisR=(p.current?'today · ':'')+mon(p.end.slice(0,7))+' '+mday(p.end);
+    if(!u.daily_since)note='daily detail starts after the next gateway restart';
+    else if(u.daily_since>p.start&&pre>0.005)note=`daily detail since ${mon(u.daily_since.slice(0,7))} ${mday(u.daily_since)} · ${usd(pre)} of this month came before it`;
+  }else{
+    const ms=(u.months||[]).slice().reverse();if(ms.length<2)return '';
+    ms.forEach(m=>cols.push({k:m.ym,lab:ymShort(m.ym),saved:m.saved,in:m.in,out:m.out,req:m.req,days:m.days,cur:m.current}));
+  }
+  if(!cols.some(c=>c.saved>0)&&!note)return '';
+  const max=Math.max(...cols.map(c=>c.saved),1e-9);
+  const imax=cols.reduce((b,c,i)=>c.saved>cols[b].saved?i:b,0);
+  _ucols=cols;
+  const bars=cols.map((c,i)=>`<div class="ub${c.cur?' cur':''}${c.none?' none':''}" style="height:${c.saved>0?Math.max(2,Math.round(62*c.saved/max)):0}px" data-i="${i}" onpointerenter="utipShow(event)" onpointermove="utipMove(event)" onpointerleave="utipHide()"></div>`).join('');
+  const peak=(p.kind==='month'&&cols[imax].saved>0)?`<span>peak ${usd0(cols[imax].saved)} · day ${esc(cols[imax].lab)}</span>`:'';
+  const axis=p.kind==='month'?`<div class="uaxis"><span>${esc(axisL)}</span>${peak}<span>${esc(axisR)}</span></div>`
+    :`<div class="uaxis months">${cols.map(c=>`<span>${esc(c.lab)}</span>`).join('')}</div>`;
+  return `<div class="uchart${p.kind==='all'?' months':''}" title="">${bars}</div>${axis}${note?`<div class="s dim" style="margin-top:4px">${esc(note)}</div>`:''}`;}
+let _ucols=[];
+function utipShow(ev){const c=_ucols[+ev.currentTarget.dataset.i];if(!c||c.none)return;
+  let t=$('_utip');if(!t){t=document.createElement('div');t.id='_utip';t.className='gputip';document.body.appendChild(t);}
+  t.textContent='';const e=ueco(c);
+  const add=(v,l,cls)=>{const r=document.createElement('div');const b=document.createElement('b');b.textContent=v;r.appendChild(b);r.appendChild(document.createTextNode(' '+l));if(cls)r.className=cls;t.appendChild(r);};
+  const h=document.createElement('div');h.className='tt-t';h.textContent=c.days?c.lab+' · '+c.days+' days':c.k;t.appendChild(h);
+  add(usd(c.saved),'saved vs cloud');add(ktok(e.tok),'tokens · '+ktok(c.in)+' in · '+ktok(c.out)+' out');
+  add(fmt(c.req),'requests');if(e.rate!=null)add('$'+e.rate.toFixed(2),'per 1M tokens');
+  if(c.days&&e.perDay!=null)add(usd(e.perDay),'per day');
+  t.style.display='block';utipMove(ev);}
+function utipMove(ev){const t=$('_utip');if(!t||t.style.display==='none')return;
+  const w=t.offsetWidth,h=t.offsetHeight;let x=ev.clientX+14,y=ev.clientY+14;
+  if(x+w>innerWidth-8)x=ev.clientX-w-14;if(y+h>innerHeight-8)y=ev.clientY-h-14;t.style.left=x+'px';t.style.top=y+'px';}
+function utipHide(){const t=$('_utip');if(t)t.style.display='none';}
+function saveTile(u){
+  _saveU=u;const pages=savePages(u),p=saveSel(u),e=ueco(p),prev=uprev(u,p),pe=prev?ueco(prev):null;
+  const nav=pages.length>1?`<span class="savenav"><a onclick="saveFlip(-1,event)" title="earlier">&#8249;</a>${savePg+1}/${pages.length}<a onclick="saveFlip(1,event)" title="later / all time">&#8250;</a></span>`:'';
+  const tag=p.kind==='all'?`<span class="chip">${esc(p.note)}</span>`
+           :p.current?`<span class="chip acc">month to date · ${p.days||'?'} of ${p.days_in_month||'?'} days</span>`
+           :p.days?`<span class="chip">${p.days} days${p.note?' · '+esc(p.note):''}</span>`:'';
+  // comparison with the previous month: per-day rate first (spans differ), then the totals
+  let delta='';
+  if(prev&&pe){
+    const rd=pct(e.perDay,pe.perDay),td=pct(p.saved,prev.saved),kd=pct(e.tok,pe.tok);
+    delta=`<div class="udelta">vs ${esc(prev.label.split(' ')[0])}${prev.days?' ('+prev.days+' days)':''}: `+
+      (rd!=null?`<span class="${dcls(rd)}">${pctTxt(rd)}</span> per day · `:'')+
+      `<span class="${dcls(td)}">${signed(p.saved-prev.saved,usd0)} (${pctTxt(td)})</span> total · `+
+      `tokens <span class="${dcls(kd)}">${signed(e.tok-pe.tok,ktok)} (${pctTxt(kd)})</span></div>`;
+  }else if(p.kind==='all'&&(u.months||[]).length>1){
+    const best=(u.months||[]).reduce((b,m)=>m.saved>b.saved?m:b);
+    delta=`<div class="udelta">${(u.months||[]).length} months · best <b>${esc(best.label)}</b> ${usd0(best.saved)} · ${ktok(best.in+best.out)} tokens</div>`;
+  }
+  const proj=(p.current&&e.perDay!=null&&p.remaining_days!=null)?`<span title="month to date plus the current per-day rate for the ${p.remaining_days} days left"><b>${usd0(p.saved+e.perDay*p.remaining_days)}</b> projected by ${mon(p.ym)} ${p.days_in_month}</span>`:'';
+  const met=[e.rate!=null?`<span title="blended cloud rate: saved ÷ million tokens; rises with heavier output"><b>$${e.rate.toFixed(2)}</b>/Mtok</span>`:'',
+    e.outsh!=null?`<span title="share of tokens that were output (priced ${(u.pricing||{}).output_per_mtok||'?'}× vs ${(u.pricing||{}).input_per_mtok||'?'} in)"><b>${e.outsh.toFixed(1)}%</b> output</span>`:'',
+    e.perReq!=null?`<span><b>$${e.perReq.toFixed(3)}</b>/req</span>`:'',
+    e.tokReq!=null?`<span><b>${ktok(e.tokReq)}</b> tok/req</span>`:'',
+    `<span><b>${fmt(p.req)}</b> req</span>`,proj].filter(Boolean).join('');
+  return `<div class="tile ucard" id="savetile">
+    <div class="l"><span onclick="saveFlip(1)" style="cursor:pointer" title="click to flip period">Saved vs cloud · ${esc(p.label)}</span>${tag}${nav}</div>
+    <div class="uhero">
+      <div><div class="v s-ok">${usd(p.saved)}</div><div class="s">${e.perDay!=null?'<b>'+usd(e.perDay)+'</b> per day · ':''}${esc((u.pricing||{}).label||'cloud rate')}</div></div>
+      <div><div class="v">${ktok(e.tok)}</div><div class="s">tokens · <b>${ktok(p.in)}</b> in · <b>${ktok(p.out)}</b> out</div></div>
+    </div>${delta}${ucardChart(u,p)}<div class="umetrics">${met}</div></div>`;}
+function saveTable(u){
+  const p=saveSel(u);
+  return `<tr><th>Model <span class="savesub">· ${esc(p.label)}</span></th><th class="num">Req</th><th class="num">Tokens</th><th class="num">Saved</th></tr>`+
+    ((p.by_model||[]).map(m=>`<tr><td class="mono wrap">${esc(m.model)}</td><td class="num">${fmt(m.req)}</td>
+       <td class="num dim">${ktok(m.in+m.out)}</td><td class="num s-ok">${usd(m.saved)}</td></tr>`).join('')
+      ||`<tr><td colspan="4" class="idle">no usage yet</td></tr>`);}
+function saveMonthsTable(u){
+  // one row per month: the cost, the tokens behind it and the rates that make months comparable
+  const ms=u.months||[];if(!ms.length)return `<div class="dim" style="margin-bottom:10px">Per-month totals appear after the gateway is restarted with monthly tracking.</div>`;
+  const max=Math.max(...ms.map(m=>m.saved),1e-9);const sel=saveSel(u);
+  const row=(m,i)=>{const e=ueco(m),prev=ms[i+1],pe=prev?ueco(prev):null;const rd=pe?pct(e.perDay,pe.perDay):null;
+    return `<tr class="${sel.kind==='month'&&sel.ym===m.ym?'ucur':''}" style="cursor:pointer" onclick="savePg=${i};renderSave()" title="show this month in the card">
+      <td>${esc(m.label)}${m.current?' <span class="chip acc" style="padding:0 6px;font-size:10px">to date</span>':''}${m.note?' <span class="dim">('+esc(m.note)+')</span>':''}</td>
+      <td class="num dim">${m.days||'—'}</td>
+      <td class="num"><span class="ubar" style="width:${Math.max(2,Math.round(70*m.saved/max))}px"></span><span class="s-ok"><b>${usd(m.saved)}</b></span></td>
+      <td class="num ${rd==null?'dim':rd>=0?'s-ok':'dim'}">${rd==null?'—':pctTxt(rd)}</td>
+      <td class="num">${e.perDay==null?'—':usd(e.perDay)}</td>
+      <td class="num"><b>${ktok(e.tok)}</b></td><td class="num dim">${ktok(m.in)}</td><td class="num dim">${ktok(m.out)}</td>
+      <td class="num dim">${e.outsh==null?'—':e.outsh.toFixed(1)+'%'}</td>
+      <td class="num">${fmt(m.req)}</td><td class="num dim">${e.rate==null?'—':'$'+e.rate.toFixed(2)}</td></tr>`;};
+  const a={saved:u.saved_usd,in:u.input_tokens,out:u.output_tokens,req:u.requests},ea=ueco(a);
+  return `<table style="margin-bottom:12px"><tr><th>Month</th><th class="num" title="days the gateway was counting in that month">Days</th><th class="num">Saved</th><th class="num" title="per-day rate vs the previous month">Δ /day</th><th class="num">$ / day</th><th class="num">Tokens</th><th class="num">In</th><th class="num">Out</th><th class="num">Out %</th><th class="num">Req</th><th class="num" title="saved ÷ million tokens">$ / Mtok</th></tr>`+
+    ms.map(row).join('')+
+    `<tr><td><b>All time</b> <span class="dim">since ${esc(u.since||'')}</span></td><td class="num dim">${u.since&&u.today?dayN(u.since,u.today)+1:'—'}</td>
+       <td class="num s-ok"><b>${usd(u.saved_usd)}</b></td><td class="num dim">—</td><td class="num">${u.since&&u.today?usd(u.saved_usd/(dayN(u.since,u.today)+1)):'—'}</td>
+       <td class="num"><b>${ktok(ea.tok)}</b></td><td class="num dim">${ktok(u.input_tokens)}</td><td class="num dim">${ktok(u.output_tokens)}</td>
+       <td class="num dim">${ea.outsh==null?'—':ea.outsh.toFixed(1)+'%'}</td><td class="num"><b>${fmt(u.requests)}</b></td><td class="num dim">${ea.rate==null?'—':'$'+ea.rate.toFixed(2)}</td></tr></table>`;}
+function policyTile(p){
+  p=p||{};const a=p.active;
+  if(!a)return `<div class="tile"><div class="l">Action policy</div><div class="v dim" style="font-size:15px">off</div><div class="s">no task has pushed one</div></div>`;
+  const last=(p.events||[]).filter(e=>e.task===a.task).slice(-1)[0];
+  return `<div class="tile ${p.vetoes?'hl':''}" title="tool calls are vetoed before the client executes them"><div class="l">Action policy</div><div class="v" style="font-size:15px">${esc(a.task)}</div><div class="s">${p.vetoes?'<span class="s-warn">'+fmt(p.vetoes)+' vetoed</span>':'<span class="s-ok">0 vetoed</span>'} · ${(a.protected_paths||[]).length} protected · install ${a.allow_install?'allowed':'declared only'}${last?'<br><span class="dim" title="'+esc(last.refused.map(r=>r.reason).join(' | '))+'">last: '+esc(last.refused[0].tool)+' — '+esc(last.refused[0].reason.slice(0,60))+'</span>':''}</div></div>`;}
+function relTable(u){
+  const p=saveSel(u);const rows=(p.by_model||[]).filter(m=>(m.rel_req||0)>0);
+  if(!rows.length)return `<tr><td colspan="7" class="idle">no generations counted yet (tracking starts with this gateway version)</td></tr>`;
+  const pc=(n,d)=>d?`${fmt(n)} <span class="dim">(${(100*n/d).toFixed(1)}%)</span>`:'—';
+  return `<tr><th>Model <span class="savesub">· ${esc(p.label)}</span></th><th class="num">Counted</th><th class="num" title="reply carried no content and no tool call">Empty</th><th class="num" title="empty because the reasoning stream hit the output cap first">Reasoning ate budget</th><th class="num" title="stopped at num_predict or the context window">Capped</th><th class="num" title="client asked for JSON/schema output and the reply did not parse">Bad JSON</th><th class="num">Usable</th></tr>`+
+    rows.map(m=>{const bad=(m.empty||0)+(m.bad_json||0);const ok=m.rel_req-bad;const cls=ok/m.rel_req>=0.97?'s-ok':ok/m.rel_req>=0.9?'s-warn':'s-bad';
+      return `<tr><td class="mono wrap">${esc(m.model)}</td><td class="num">${fmt(m.rel_req)}</td><td class="num">${pc(m.empty||0,m.rel_req)}</td><td class="num">${pc(m.empty_reasoning||0,m.rel_req)}</td><td class="num">${pc(m.capped||0,m.rel_req)}</td><td class="num">${pc(m.bad_json||0,m.rel_req)}</td><td class="num ${cls}"><b>${(100*ok/m.rel_req).toFixed(1)}%</b></td></tr>`;}).join('');}
+function renderSave(){if(!_saveU)return;utipHide();const t=$('savetile');if(t)t.outerHTML=saveTile(_saveU);
+  const s=$('ovsave');if(s)s.innerHTML=saveTable(_saveU);const m=$('ovmonths');if(m)m.innerHTML=saveMonthsTable(_saveU);const r=$('ovrel');if(r)r.innerHTML=relTable(_saveU);}
 const ktok=n=>{n=Number(n||0);return n>=1e6?(n/1e6).toFixed(2)+'M':n>=1e3?(n/1e3).toFixed(1)+'k':String(n);};
 const secs=ms=>{ms=Math.max(0,ms);const s=Math.floor(ms/1000);return Math.floor(s/60)+':'+String(s%60).padStart(2,'0');};
 const upt=s=>{const h=Math.floor(s/3600),m=Math.floor(s%3600/60);return (h?h+'h ':'')+m+'m';};
@@ -2534,10 +3314,12 @@ function recentRows(list,limit){
   return (list||[]).slice(0,limit||1e9).map(r=>{
     const served=(r.fallback||r.why)?`${esc(r.requested||r.model)} <span class="faint">→</span> <b>${esc(r.model)}</b>`:esc(r.model);
     const capbadge=r.capped?` <span class="chip bad" title="${r.cap_kind==='context'?'prompt filled the context window — no room left to reply':r.cap_kind==='output'?'hit the output cap ('+fmt(r.cap)+' tokens)':'stopped at length'}">capped: ${esc(r.cap_kind||'length')}</span>`:'';
+    const vetobadge=r.vetoes?` <span class="chip warn" title="${esc((r.veto_reasons||[]).join(' | '))}">vetoed ×${r.vetoes}</span>`:'';
+    const fl=r.flags||[];const relbadge=(fl.includes('empty_reasoning')?` <span class="chip bad" title="the model reasoned for ${fmt((r.shape||{}).thinking||0)} characters and hit the output cap before writing an answer">reasoning ate budget</span>`:fl.includes('empty')?` <span class="chip bad" title="the reply carried no content and no tool call">empty reply</span>`:'')+(fl.includes('bad_json')?` <span class="chip warn" title="structured output was requested and the reply does not parse as JSON">bad JSON</span>`:'');
     const whybadge=r.why?` <span class="chip warn" title="the selected model lacks a capability this request needs (${esc(r.why)}) — the gateway rerouted it to a capable model">needs ${esc(r.why)}</span>`:'';
     const tok=(r.in!=null&&r.out!=null&&(r.in||r.out))?`${ktok(r.in)} <span class="faint">→</span> ${ktok(r.out)}`:`~${ktok(r.tokens)}`;
     const src=r.source?`<span class="srcchip" title="${esc(r.ua||'no user-agent')}${r.client?' — from '+esc(r.client):''}">${esc(r.source)}</span>`:'<span class="faint">—</span>';
-    return `<tr><td class="mono dim">${esc(r.t)}</td><td>${src}</td><td class="mono wrap">${served}${whybadge}${capbadge}</td>
+    return `<tr><td class="mono dim">${esc(r.t)}</td><td>${src}</td><td class="mono wrap">${served}${whybadge}${capbadge}${relbadge}${vetobadge}</td>
       <td class="num mono">${tok}</td><td class="num mono dim">${ktok(r.ctx)}</td>
       <td>${statusCell(r.status)}</td><td class="num dim">${fmt(r.ms)}</td></tr>`;
   }).join('')||`<tr><td colspan="7" class="idle">no requests yet</td></tr>`;
@@ -3731,6 +4513,8 @@ overview:{title:'Overview',
      <div class="sec"><h3>GPUs</h3><div id="ovgpu"></div></div>
      <div class="sec"><h3>Savings by model</h3><table id="ovsave"></table></div>
    </div>
+   <div class="sec"><h3>By month <span class="cnt" title="Every row carries the cost and the tokens of the same month. Days = days the gateway was counting, so $/day is the fair way to compare a partial month with a full one. Click a row to show it in the card.">?</span></h3><div id="ovmonths"></div></div>
+   <div class="sec"><h3>Reliability by model <span class="cnt" title="Of the generations that completed: how many carried no answer at all (empty), how many of those were reasoning that ran into the output cap before answering, how many stopped at a length cap, and how many replies failed the JSON schema the client asked for. Usable = replies that carried an answer and parsed.">?</span></h3><table id="ovrel"></table></div>
    <div class="sec"><h3>Latest requests</h3><table id="ovrecent"></table></div>`,
  update(d){
    const g=d.gateway,u=d.usage||{},ct=d.control||{};
@@ -3741,19 +4525,16 @@ overview:{title:'Overview',
         <div class="s">${ct.override?'manual override':'default aliases'}${ct.caps?' · '+esc(ct.caps.join(', ')):''}</div></div>
      <div class="tile"><div class="l">Requests</div><div class="v">${fmt(g.stats.total)}</div>
         <div class="s"><span class="s-warn">${g.stats.fallbacks} fb</span> · <span class="s-bad">${g.stats.errors} err</span>${g.stats.rerouted?' · <span class="s-warn">'+g.stats.rerouted+' caps-rerouted</span>':''}</div></div>
+     ${policyTile(d.policy)}
      <div class="tile"><div class="l">Loaded models</div><div class="v">${(d.loaded||[]).length}</div>
         <div class="s">${(d.installed||[]).length} installed</div></div>
-     <div class="tile"><div class="l">Saved vs cloud</div><div class="v s-ok">${usd(u.saved_usd)}</div>
-        <div class="s">since ${esc(u.since||'')}</div></div>
-     <div class="tile"><div class="l">Tokens</div><div class="v">${ktok(u.total_tokens)}</div>
-        <div class="s">${ktok(u.input_tokens)} in · ${ktok(u.output_tokens)} out</div></div>`;
+     ${saveTile(u)}`;
    $('ovroute').innerHTML=routeStrip(d.routing);
    renderInflight();
    $('ovgpu').innerHTML=gpuBars(d.gpu);
-   $('ovsave').innerHTML=`<tr><th>Model</th><th class="num">Req</th><th class="num">Tokens</th><th class="num">Saved</th></tr>`+
-     ((u.by_model||[]).map(m=>`<tr><td class="mono wrap">${esc(m.model)}</td><td class="num">${fmt(m.req)}</td>
-       <td class="num dim">${ktok(m.in+m.out)}</td><td class="num s-ok">${usd(m.saved)}</td></tr>`).join('')
-      ||`<tr><td colspan="4" class="idle">no usage yet</td></tr>`);
+   $('ovsave').innerHTML=saveTable(u);
+   $('ovmonths').innerHTML=saveMonthsTable(u);
+   $('ovrel').innerHTML=relTable(u);
    $('ovrecent').innerHTML=RECENT_HEAD+recentRows(d.recent,7);
  }},
 activity:{title:'Activity',
@@ -3933,6 +4714,7 @@ settings:{title:'Settings',
    $('susage').innerHTML=`<div class="row" style="gap:20px;margin-bottom:10px">
        <span>saved <b class="s-ok">${usd(u.saved_usd)}</b> since ${esc(u.since||'')}</span>
        <span class="dim mono">rate /1M: $${pr.input_per_mtok} in · $${pr.output_per_mtok} out (${esc(pr.label||'')})</span></div>
+     ${saveMonthsTable(u)}
      <button class="btn danger" onclick="resetUsage()">Reset counters</button>`;
  }},
 };
@@ -4074,7 +4856,8 @@ setInterval(tick,3000); setInterval(renderInflight,250);
 // a live stage counter has to move: acMxTick rewrites just its text, so the
 // table itself is never rebuilt for it
 setInterval(()=>{ if(page==='agentci') acMxTick(); }, 1000);
-</script></body></html>"""
+</script><script>(function(){var a=document.getElementById("chatlink");if(a){a.href=location.protocol+"//"+location.hostname+":8080/";}})();</script>
+</body></html>"""
 
 
 def main():
