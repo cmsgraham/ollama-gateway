@@ -149,7 +149,7 @@ def test_journal_parser_places_models(store, tmp_path):
     d1, d2 = "a" * 64, "b" * 64
     names = {d1: "qwen3.8:27b", d2: "qwen3:8b"}
     events = []
-    p = telemetry.JournalParser(store, names.get, on_event=lambda m, g, mib: events.append((m, g, mib)))
+    p = telemetry.JournalParser(store, names.get, on_event=lambda m, g, mib, ts: events.append((m, g, mib)))
     now = time.time()
     for line in JOURNAL.format(d1=d1, d2=d2).splitlines():
         p.feed(line, ts=now - 100)
@@ -421,3 +421,93 @@ def test_trace_and_runs_aggregate_a_pipeline(store):
     assert [r["run_id"] for r in runs] == ["run-2", "run-1"]
     assert runs[1]["n"] == 3 and runs[1]["failed"] == 1 and runs[1]["tin"] == 700
     assert [r["run_id"] for r in store.runs(project="demo")] == ["run-2", "run-1"]
+
+
+def test_transition_watchers_emit_events(gw):
+    gw.watch_models(["a", "b"])                     # first observation seeds only
+    gw.watch_models(["a", "c"])
+    types = [(e["type"], e["entity_id"]) for e in gw.tel().events(type="model.*")]
+    assert sorted(types) == [("model.loaded", "c"), ("model.unloaded", "b")]
+    g = lambda **kw: {"index": 0, "util": 10, "used": 1, "total": 2, "temp": 60, "throttle_reasons": [], **kw}
+    gw.watch_gpus([g()])
+    gw.watch_gpus([g(throttle_reasons=["power_cap"])])          # not a fault
+    gw.watch_gpus([g(throttle_reasons=["hw_thermal"], temp=85)])
+    gw.watch_gpus([g(throttle_reasons=["hw_thermal"], temp=90)])
+    gw.watch_gpus([g(temp=78)])                                  # warn-5 = 75: not cleared yet
+    gw.watch_gpus([g(temp=70)])
+    gw.watch_gpus([])
+    gw.watch_gpus([g()])
+    got = [e["type"] for e in reversed(gw.tel().events(type="gpu.*"))]
+    assert got == ["gpu.throttle", "gpu.thermal", "gpu.thermal", "gpu.throttle_cleared",
+                   "gpu.thermal_cleared", "gpu.unavailable", "gpu.recovered"]
+    sev = [e["severity"] for e in reversed(gw.tel().events(type="gpu.thermal"))]
+    assert sev == ["warning", "critical"]
+
+
+def test_agentci_events_are_ingested_once(gw):
+    st = [{"name": "demo", "events": [
+        {"timestamp": "2026-09-27T20:00:00+00:00", "run_id": "run-1", "task_id": "TASK-1",
+         "attempt": 1, "stage": "BUILDING", "event": "built"},
+        {"timestamp": "2026-09-27T20:05:00+00:00", "run_id": "run-1", "task_id": "TASK-1",
+         "attempt": 1, "stage": "HUMAN_REQUIRED", "event": "human_required", "reason": "max attempts"}]}]
+    gw.ingest_agentci_events(st)
+    gw._ac_seen.clear()                              # a restart forgets the memory set...
+    gw.ingest_agentci_events(st)                     # ...the store still dedupes
+    ev = gw.tel().events(type="agentci.*")
+    assert len(ev) == 2
+    assert ev[0]["type"] == "agentci.human_required" and ev[0]["severity"] == "error"
+    assert ev[0]["source"] == "agent-ci" and ev[0]["correlation_id"] == "run-1"
+    assert ev[0]["meta"]["project"] == "demo" and "max attempts" in ev[0]["message"]
+
+
+class _MockShow(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def _json(self, obj):
+        body = json.dumps(obj).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        if self.path == "/api/tags":
+            self._json({"models": [{"name": "m:latest", "size": 10, "modified_at": "2026-09-01T00:00:00Z"},
+                                   {"name": "n:latest", "size": 20, "modified_at": "2026-09-02T00:00:00Z"}]})
+        elif self.path == "/api/ps":
+            self._json({"models": [{"name": "m:latest", "size": 10, "size_vram": 10, "context_length": 4096,
+                                    "expires_at": "2026-09-28T00:00:00Z"}]})
+        else:
+            self._json({})
+
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", 0) or 0)
+        body = json.loads(self.rfile.read(n) or b"{}")
+        if body.get("model") == "m:latest":
+            self._json({"capabilities": ["completion", "tools"], "details": {"family": "qwen3", "parameter_size": "8B",
+                        "quantization_level": "Q4", "format": "gguf"}, "model_info": {"qwen3.context_length": 40960}})
+        else:
+            self._json({"error": "x"})
+
+
+def test_models_console_is_an_object_per_model(gw):
+    up = _serve(_MockShow)
+    gw.UPSTREAM = f"http://127.0.0.1:{up.server_port}"
+    try:
+        gw.tel().add_placement("d" * 64, 1, model="m:latest", model_mib=5000, kv_mib=100)
+        gw.tel().add_request({"id": 1, "ts": time.time() - 5, "model": "m:latest", "status": "ok", "ms": 100,
+                              "gen_ms": 50, "in": 10, "out": 5, "route": "explicit"})
+        d = gw.models_console("1h")
+        by = {m["name"]: m for m in d["models"]}
+        m = by["m:latest"]
+        assert m["state"] == "loaded" and m["gpus"] == {1: {"model_mib": 5000, "kv_mib": 100}}
+        assert m["meta"] == {"caps": ["completion", "tools"], "ctx": 40960, "family": "qwen3", "params": "8B",
+                             "quant": "Q4", "format": "gguf"}
+        assert m["range"]["req"] == 1 and m["range"]["share"] == 100.0 and m["range"]["tok_s"] == 100.0
+        n = by["n:latest"]
+        assert n["state"] == "unloaded" and n["gpus"] is None and n["meta"]["caps"] is None and n["meta"]["ctx"] is None
+        assert d["models"][0]["name"] == "m:latest"          # most requests first
+    finally:
+        up.shutdown()

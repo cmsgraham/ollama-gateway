@@ -556,3 +556,10 @@ tr.anom-bad td:first-child{box-shadow:inset 3px 0 0 var(--bad)}
   .attn-r .mono,.insight .mono{font-size:10.5px}
 }
 #geff td:first-child,#geff a.obj{white-space:nowrap}
+/* ---------- logs (wave 5) ---------- */
+.logtbl{max-height:70vh;overflow:auto;border:1px solid var(--line);border-radius:10px;background:var(--panel)}
+.logtbl pre{margin:0;padding:10px 12px;font-size:11.5px;line-height:1.5;white-space:pre-wrap}
+.lgt{font-size:11.5px}
+.lgt td{padding:3px 8px;border-bottom:1px solid var(--line);vertical-align:top}
+.lgt th{position:sticky;top:0;background:var(--panel)}
+.lgt tr.lg-error td:last-child{color:var(--bad)} .lgt tr.lg-warn td:last-child{color:var(--warn)} .lgt tr.lg-action td:last-child{color:var(--acc)}

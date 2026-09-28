@@ -142,7 +142,9 @@ function policyLine(p){
 function evRow(e){
   const sev=e.severity==='critical'||e.severity==='error'?'bad':e.severity==='warning'?'warn':'dim';
   const ent=e.entity_type==='model'?linkModel(e.entity_id):e.entity_type==='task'?linkTask(e.entity_id):e.entity_type==='request'?linkRequest(e.correlation_id||e.entity_id):'';
-  return `<div class="evrow"><span class="t">${esc(new Date(e.ts*1000).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',second:'2-digit'}))}</span><span class="badge st-${sev}"><i></i>${esc(e.severity)}</span><span class="m"><span class="ty mono">${esc(e.type)}</span>${esc(e.message)}${ent?' · '+ent:''}</span></div>`;}
+  const lq=e.correlation_id&&/^\d+$/.test(String(e.correlation_id))?'#'+e.correlation_id:e.entity_type==='model'?'model='+e.entity_id:e.entity_type==='task'?'task='+e.entity_id:e.entity_type==='gpu'&&e.entity_id!=null?'GPU '+e.entity_id:'';
+  const when=new Date(e.ts*1000);const tlab=(Date.now()-e.ts*1000>86400000?when.toLocaleDateString([],{month:'short',day:'numeric'})+' ':'')+when.toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',second:'2-digit'});
+  return `<div class="evrow" title="${esc(e.source||'')}"><span class="t">${esc(tlab)}</span><span class="badge st-${sev}"><i></i>${esc(e.severity)}</span><span class="m"><span class="ty mono">${esc(e.type)}</span>${esc(e.message)}${ent?' · '+ent:''}${lq?` <a class="obj faint" href="#/logs?q=${encodeURIComponent(lq)}" title="log lines">log</a>`:''}${e.meta&&Object.keys(e.meta).length?` <span class="faint mono" title="${esc(JSON.stringify(e.meta))}">meta</span>`:''}</span></div>`;}
 function relTable(u){
   const p=saveSel(u);const rows=(p.by_model||[]).filter(m=>(m.rel_req||0)>0);
   if(!rows.length)return `<tr><td colspan="7" class="idle">no generations counted yet (tracking starts with this gateway version)</td></tr>`;
@@ -243,7 +245,8 @@ let _atQ=null;
 function atQueueFetch(){clearTimeout(_atQ);_atQ=setTimeout(atFetch,250);}
 async function atFetch(more){
   if(_atBusy)return;_atBusy=true;
-  const p=atParams();if(!more)_atOffset=0;
+  const p=atParams();if(!p.model&&PQ.model){p.model=PQ.model;const fm=$('fmodel');if(fm&&![...fm.options].some(o=>o.value===PQ.model)){fm.innerHTML+=`<option selected>${esc(PQ.model)}</option>`;}}
+  if(!more)_atOffset=0;
   const q=`range=${rangeName()}&limit=200&offset=${_atOffset}&kind=${p.kind}`+(p.q?'&q='+encodeURIComponent(p.q):'')+(p.model?'&model='+encodeURIComponent(p.model):'')+(p.source?'&source='+encodeURIComponent(p.source):'')+(p.status?'&status='+encodeURIComponent(p.status):'')+(p.route?'&route='+encodeURIComponent(p.route):'')+(p.min&&p.min!=='0'?'&min_ms='+p.min:'');
   try{const r=await(await fetch(withTok('/_dash/requests?'+q),{cache:'no-store'})).json();_atRows=more?_atRows.concat(r.rows||[]):(r.rows||[]);_atOffset=_atRows.length;}
   catch(e){}
@@ -267,7 +270,7 @@ function atRender(){
   const el=$('athist');if(!el)return;
   const p=atParams();const st=ST||{};const p95=(st.latency_ms||{}).p95;
   // selects keep every value the range has seen
-  const fill=(id,vals,label)=>{const s=$(id);if(!s)return;const cur=s.value;const opts=[...new Set(vals.filter(Boolean))].sort();
+  const fill=(id,vals,label)=>{const s=$(id);if(!s)return;const cur=s.value||(id==='fmodel'?(PQ.model||''):'');const opts=[...new Set(vals.filter(Boolean))].sort();
     if(s.dataset.n!==String(opts.length)){s.innerHTML=`<option value="">${label}</option>`+opts.map(v=>`<option${v===cur?' selected':''}>${esc(v)}</option>`).join('');s.dataset.n=String(opts.length);s.value=cur;}};
   fill('fmodel',((st.by_model)||[]).map(m=>m.model),'any model');
   fill('fsource',((st.by_source)||[]).map(m=>m.source),'any source');
@@ -1771,8 +1774,12 @@ gpus:{title:'GPUs',
  }},
 models:{title:'Models',
  skel:()=>`<div class="sec"><h3>Serving Cline</h3><div id="mctl"></div></div>
-   <div class="sec"><h3>Loaded in VRAM <span class="cnt" id="mln"></span></h3><table id="mloaded"></table></div>
-   <div class="sec"><h3>Installed <span class="cnt" id="min"></span></h3><table id="minst"></table></div>
+   <div class="sec"><h3>Models <span class="cnt" id="mcnt"></span><span class="cnt" id="mrng"></span></h3>
+     <div class="row" style="margin-bottom:8px">
+       <input class="inp" id="mfilter" placeholder="filter by name, family, capability…" oninput="modelsRender()" style="max-width:300px" value="${esc(PQ.q||'')}">
+       <label class="dim" style="font-size:12px;display:flex;gap:6px;align-items:center"><input type="checkbox" id="mloadedonly" onchange="modelsRender()"> loaded only</label></div>
+     <div id="mtable"></div>
+     <div class="note">State is read from Ollama (loaded / loading / unloaded) and the switch routine (error). GPU placement comes from the Ollama journal at load; capabilities, context and quantization from <span class="mono">/api/show</span> — nothing is inferred. Workload, performance and usage columns follow the global range; click a model for its detail.</div></div>
    <div class="sec"><h3>Install model</h3>
      <div class="row" style="margin-bottom:8px">
        <input class="inp" id="libsearch" placeholder="🔎 filter catalog by name…" oninput="filterLib()" style="flex:1;max-width:340px" autocomplete="off"></div>
@@ -1807,7 +1814,7 @@ models:{title:'Models',
      $('mctl').innerHTML=`
        <div class="row" style="margin-bottom:12px">
          <span class="chip acc mono">${esc(ct.override||defT)}</span>
-         ${ct.override?'<span class="chip warn">override</span>':'<span class="chip ok">default</span>'}${st}
+         ${ct.override?'<span class="chip acc">override</span>':'<span class="chip ok">default</span>'}${st}
        </div>
        <div class="row">
          <select id="mselect" class="inp" style="flex:1;max-width:420px">${opts}</select>
@@ -1819,60 +1826,32 @@ models:{title:'Models',
        <div style="margin-top:10px" id="mroute"></div>`;
    }
    if($('mroute'))$('mroute').innerHTML=routeStrip(d.routing);
-   $('mln').textContent=loaded.length||'';
-   $('mloaded').innerHTML=`<tr><th>Model</th><th class="num">VRAM</th><th class="num">Ctx</th><th class="num">TTL</th><th></th></tr>`+
-     ((d.loaded||[]).map(m=>`<tr><td class="mono wrap">${esc(m.name)}</td><td class="num">${gb(m.vram||m.size)}</td>
-        <td class="num dim">${ktok(m.ctx)}</td><td class="num dim">${esc(m.until)}</td>
-        <td class="num"><button class="btn sm danger" onclick="unload('${esc(m.name)}')">Unload</button></td></tr>`).join('')
-      ||`<tr><td colspan="5" class="idle">nothing loaded</td></tr>`);
-   $('min').textContent=(d.installed||[]).length||'';
-   const rows=(d.installed||[]).map(m=>Object.assign({},m,{note:(d.notes||{})[m.name]||''}));
-   rows.sort((a,b)=>{
-     let va=a[_msort.k],vb=b[_msort.k];
-     if(_msort.k==='size'){va=+va||0;vb=+vb||0;}
-     else{va=String(va||'').toLowerCase();vb=String(vb||'').toLowerCase();}
-     return (va<vb?-1:va>vb?1:0)*_msort.d;
-   });
-   const sth=(k,l,num)=>`<th${num?' class="num"':''} style="cursor:pointer" onclick="msort('${k}')">${l}${_msort.k===k?(_msort.d>0?' ▲':' ▼'):''}</th>`;
-   $('minst').innerHTML=sth('name','Model')+sth('size','Size',1)+sth('modified','Installed')+sth('note','Notes')+`<th></th><th class="num">Actions</th>`+
-     rows.map(m=>{
-       const isActive=m.name===(ct.override||''), isLoaded=loaded.includes(m.name);
-       return `<tr${PQ.m===m.name?' class="hilite" id="mrow"':''}><td class="mono wrap">${esc(m.name)}</td><td class="num">${gb(m.size)}</td>
-         <td class="dim mono" style="white-space:nowrap">${esc((m.modified||'').replace('T',' '))}</td>
-         <td class="notecell wrap" onclick="editNote('${esc(m.name)}')" title="click to edit note">${m.note?esc(m.note):'<span class="faint">add note…</span>'}</td>
-         <td>${isActive?'<span class="chip acc">active</span>':''}${isLoaded?' <span class="chip ok">loaded</span>':''}</td>
-         <td class="num" style="white-space:nowrap">
-           <button class="btn sm" onclick="serveModel('${esc(m.name)}')">Serve</button>
-           ${isLoaded?`<button class="btn sm" onclick="unload('${esc(m.name)}')" title="free the VRAM — stays installed">Unload</button>`:''}
-           <button class="btn sm danger" onclick="delModel('${esc(m.name)}')">Delete</button></td></tr>`;
-     }).join('');
-   initLib();
-   const p=d.pull||{};
-   if(p.state==='pulling'){
-     const pct=p.total?Math.round(p.done/p.total*100):0;
-     $('mpull').innerHTML=`<div class="mono" style="font-size:12px">${esc(p.model)} — ${esc(p.status||'')}
-       ${p.total?` · ${(p.done/1073741824).toFixed(1)} / ${(p.total/1073741824).toFixed(1)} GB (${pct}%)`:''}</div>
-       <div class="bar acc" style="max-width:420px"><span style="width:${pct}%"></span></div>`;
-   } else if(p.state==='done') $('mpull').innerHTML=`<span class="chip ok">${esc(p.model)} installed</span>`;
-   else if((p.state||'').startsWith('error')) $('mpull').innerHTML=`<span class="chip bad">${esc(p.state)}</span>`;
-   else $('mpull').innerHTML='';
+   $('mrng').textContent=rangeLabel();
+   if(!_mdSig||_mdSig!==rangeName()+'|'+Math.floor(Date.now()/10000)||_mdInvalid){_mdSig=rangeName()+'|'+Math.floor(Date.now()/10000);_mdInvalid=false;modelsFetch();}
+   else modelsRender();
+   if(D&&D.pull)renderPull(D.pull);
  }},
 logs:{title:'Logs',
  skel:()=>`<div class="sec"><h3>Events <span class="cnt" id="evn"></span></h3>
      <div class="row" style="margin-bottom:10px">
        <select class="inp" id="evsev" onchange="fetchEvents()"><option value="">any severity</option><option value="critical">critical</option><option value="error">error</option><option value="warning">warning</option><option value="info">info</option></select>
-       <input class="inp" id="evtype" placeholder="type prefix… e.g. model. route. request." oninput="fetchEvents()" style="max-width:260px" value="${esc(PQ.type||'')}">
-       <input class="inp" id="evcorr" placeholder="correlation / request id" oninput="fetchEvents()" style="max-width:180px" value="${esc(PQ.correlation||'')}">
+       <select class="inp" id="evsrc" onchange="fetchEvents()"><option value="">any source</option><option>gateway</option><option>ollama</option><option>nvidia-smi</option><option>agent-ci</option><option>policy</option></select>
+       <input class="inp" id="evtype" placeholder="type prefix… model. route. request. gpu. agentci." oninput="fetchEvents()" style="max-width:280px" value="${esc(PQ.type||'')}">
+       <input class="inp" id="event" placeholder="entity (model, GPU, task)" oninput="fetchEvents()" style="max-width:200px" value="${esc(PQ.entity||'')}">
+       <input class="inp" id="evcorr" placeholder="correlation (request / run id)" oninput="fetchEvents()" style="max-width:220px" value="${esc(PQ.correlation||'')}">
        <span class="dim" style="font-size:11.5px">${rangeLabel()}</span></div>
      <div id="evlist"></div></div>
-   <div class="sec"><h3>Gateway log</h3>
-   <div class="row" style="margin-bottom:12px">
-     <input class="inp" id="lfilter" placeholder="filter… e.g. FAILED, [switch], model=" style="flex:1;max-width:340px" oninput="renderLogs()">
-     <label class="dim" style="font-size:12px;display:flex;gap:6px;align-items:center">
-       <input type="checkbox" id="lfollow" checked> follow</label>
-     <span class="dim" style="font-size:11.5px" id="lcount"></span></div>
-   <pre id="logbox"></pre></div>`,
- update(){ fetchLogs(); fetchEvents(); }},
+   <div class="sec"><h3>Gateway log <span class="cnt" id="lcount"></span></h3>
+     <div class="row" style="margin-bottom:10px">
+       <input class="inp" id="lfilter" placeholder="filter… text, #request id, model=name, task=id, [component]" style="flex:1;max-width:340px" oninput="renderLogs()" value="${esc(PQ.q||'')}">
+       <select class="inp" id="lsev" onchange="renderLogs()"><option value="">any severity</option><option value="error">errors</option><option value="warn">warnings</option><option value="action">actions</option></select>
+       <select class="inp" id="lcomp" onchange="renderLogs()"><option value="">any component</option></select>
+       <label class="dim" style="font-size:12px;display:flex;gap:6px;align-items:center"><input type="checkbox" id="lraw" onchange="renderLogs()"> raw</label>
+       <label class="dim" style="font-size:12px;display:flex;gap:6px;align-items:center"><input type="checkbox" id="lfollow" ${PQ.q?'':'checked'}> follow</label>
+       <button class="btn sm" id="lpause" onclick="logsPause()">pause</button></div>
+     <div id="logbox" class="logtbl"></div>
+     <div class="note">The gateway's own log, newest at the bottom. Every request line carries its <span class="mono">#id</span>, so a request opened on Activity links straight to its lines; events link the same way. Components are the bracketed tags ([switch], [caps], [watchdog], [journal], [policy], [dash], [usage]). Formatted view splits time, component and message; raw shows the line as written.</div></div>`,
+ update(){ if(!_logPaused)fetchLogs(); fetchEvents(); }},
 settings:{title:'Settings',
  skel:()=>`<div class="sec"><h3>Gateway configuration</h3><div class="cfglist" id="cfg"></div>
      <div class="note">Config is defined at the top of <span class="mono">gateway.py</span> — editing from the UI is a planned addition.</div></div>
@@ -1938,7 +1917,74 @@ function pullModel(){
   const m=($('pullname')||{}).value.trim(); if(!m)return;
   post('pull',{model:m}).then(async r=>{ if(!r.ok){const e=await r.json().catch(()=>({}));alert(e.error||'pull failed');} tick(); });
 }
-function msort(k){ _msort=(_msort.k===k)?{k,d:-_msort.d}:{k,d:1}; if(D)PAGES.models.update(D); }
+function msort(k){ _msort=(_msort.k===k)?{k,d:-_msort.d}:{k,d:1}; modelsRender(); }
+let _mdSig='',_mdData=null,_mdInvalid=false;
+async function modelsFetch(){
+  try{_mdData=await(await fetch(withTok('/_dash/models?range='+rangeName()),{cache:'no-store'})).json();}catch(e){return;}
+  modelsRender();
+}
+function capChips(caps){
+  if(!caps)return '<span class="faint">unknown</span>';
+  const show=caps.filter(c=>c!=='completion');
+  return show.length?show.map(c=>`<span class="chip" style="padding:0 6px;font-size:10px">${esc(c)}</span>`).join(' '):'<span class="faint">text only</span>';}
+function modelsRender(){
+  const el=$('mtable');if(!el||!_mdData)return;
+  const q=(($('mfilter')||{}).value||'').trim().toLowerCase();const lo=($('mloadedonly')||{}).checked;
+  let rows=(_mdData.models||[]).filter(m=>!lo||m.state==='loaded');
+  if(q)rows=rows.filter(m=>(m.name+' '+((m.meta||{}).family||'')+' '+(((m.meta||{}).caps)||[]).join(' ')).toLowerCase().includes(q));
+  const k=_msort.k,dir=_msort.d;
+  rows.sort((a,b)=>{let va,vb;
+    if(k==='req'){va=(a.range||{}).req||0;vb=(b.range||{}).req||0}else if(k==='size'){va=a.size||0;vb=b.size||0}
+    else if(k==='state'){va=a.state;vb=b.state}else if(k==='tok_s'){va=(a.range||{}).tok_s||0;vb=(b.range||{}).tok_s||0}
+    else{va=a.name||'';vb=b.name||''}
+    return (va<vb?-1:va>vb?1:0)*dir;});
+  $('mcnt').textContent=rows.length+' models · ';
+  const sth=(key,l,num)=>({h:`<span style="cursor:pointer" onclick="msort('${key}')">${l}${_msort.k===key?(_msort.d>0?' ▲':' ▼'):''}</span>`,num});
+  el.innerHTML=table([
+    Object.assign(sth('name','Model'),{f:m=>`<span class="mono">${esc(m.name)}</span>${m.override?' <span class="chip acc" style="padding:0 6px;font-size:10px">serving</span>':m.alias_default?' <span class="chip" style="padding:0 6px;font-size:10px">default</span>':''}`}),
+    Object.assign(sth('state','State'),{f:m=>badge(m.state)}),
+    {h:'GPU',f:m=>`<span style="white-space:nowrap">${m.gpus?Object.entries(m.gpus).map(([g,v])=>linkGpu(g,g+': '+gib(v.model_mib))).join(' · ')+' <span class="faint">GiB</span>':'<span class="faint">—</span>'}</span>`,title:'weights per GPU (GiB) from the journal at load'},
+    {h:'Capabilities',f:m=>`<span class="dim" style="white-space:nowrap">${(m.meta||{}).caps?esc(((m.meta.caps).filter(c=>c!=='completion').join(', '))||'text only'):'unknown'}</span>`},
+    {h:'ctx',num:1,dim:1,f:m=>(m.meta||{}).ctx?ktok(m.meta.ctx):'—',title:'context length the model file declares; the gateway pins its own window per request'},
+    Object.assign(sth('size','Size'),{num:1,dim:1,f:m=>`<span title="${esc((m.meta||{}).quant||'')}">${gb(m.size)}</span>`}),
+    {h:'Live',num:1,f:m=>m.live.active?`<span class="s-info">${m.live.active}</span>${m.live.queued?' +'+m.live.queued+' q':''}`:(m.live.queued?`<span class="s-warn">${m.live.queued} queued</span>`:'0')},
+    {h:'Share',num:1,dim:1,f:m=>(m.range||{}).share!=null?m.range.share+'%':'—'},
+    Object.assign(sth('req','Req'),{num:1,f:m=>nf((m.range||{}).req||0)}),
+    Object.assign(sth('tok_s','tok/s'),{num:1,f:m=>(m.range||{}).tok_s!=null?m.range.tok_s:'—'}),
+    {h:'p50 / p95',num:1,dim:1,f:m=>`<span style="white-space:nowrap">${msf((m.range||{}).p50_ms)} / ${msf((m.range||{}).p95_ms)}</span>`,title:'total latency percentiles over the range; TTFT and GPU-seconds per request are in the detail'},
+    {h:'',f:m=>m.state==='unavailable'?'':`<span style="white-space:nowrap"><button class="btn sm" onclick="event.stopPropagation();serveModel('${esc(m.name)}')">Serve</button> ${m.state==='loaded'?`<button class="btn sm" onclick="event.stopPropagation();unload('${esc(m.name)}')">Unload</button> `:''}<button class="btn sm" onclick="event.stopPropagation();editNote('${esc(m.name)}')" title="${esc(((D&&D.notes)||{})[m.name]||'add a note')}">Note</button> <button class="btn sm danger" onclick="event.stopPropagation();delModel('${esc(m.name)}')" title="delete from disk">✕</button></span>`}],
+    rows.map(m=>Object.assign({},m,{_onclick:`openModel('${esc(m.name)}')`,_cls:PQ.m===m.name?'hilite':''})),{empty:'no installed model matches'});
+}
+async function openModel(name){
+  const m=((_mdData&&_mdData.models)||[]).find(x=>x.name===name);if(!m)return;
+  const box=$('_drawer')||(()=>{const b=document.createElement('div');b.id='_drawer';b.className='drawer';document.body.appendChild(b);return b;})();
+  const meta=m.meta||{},r=m.range||{},a=m.all_time||{};
+  let ev=[];try{ev=(await(await fetch(withTok(`/_dash/events?range=7d&entity_type=model&entity_id=${encodeURIComponent(name)}&limit=12`),{cache:'no-store'})).json()).rows||[];}catch(e){}
+  const rel=a.rel_req?`${((a.rel_req-(a.empty||0)-(a.bad_json||0))/a.rel_req*100).toFixed(1)}% usable of ${nf(a.rel_req)} · ${nf(a.empty||0)} empty · ${nf(a.capped||0)} capped · ${nf(a.bad_json||0)} bad JSON`:'<span class="dim">no reliability counts yet</span>';
+  const rows=[['state',badge(m.state)+(m.loaded?` <span class="dim">${gb(m.loaded.vram)} VRAM · ctx ${ktok(m.loaded.ctx)} · expires in ${esc(m.loaded.until)}</span>`:'')],
+    ['GPU placement',m.gpus?Object.entries(m.gpus).map(([g,v])=>`${linkGpu(g)} weights ${gib(v.model_mib)} GiB${v.kv_mib?' · KV ${gib(v.kv_mib)} GiB':''}`).join('<br>')+(m.placed_at?` <span class="faint">(loaded ${new Date(m.placed_at*1000).toLocaleString()})</span>`:''):'<span class="dim">unknown — loaded before the journal follower, or never loaded</span>'],
+    ['capabilities',capChips(meta.caps)],['context length',meta.ctx?nf(meta.ctx)+' tokens':'<span class="dim">unknown</span>'],
+    ['file',`${gb(m.size)} · ${esc(meta.family||'?')} · ${esc(meta.params||'?')} · ${esc(meta.quant||'?')} · ${esc(meta.format||'')}`],
+    ['routing',(m.override?'serving the alias tags (override)':m.alias_default?'alias default target':'served only when requested explicitly')],
+    ['live workload',`${m.live.active} active · ${m.live.queued} queued`],
+    ['workload · '+rangeLabel(),`${nf(r.req||0)} req (${r.share!=null?r.share+'%':'—'} share) · ${nf(r.ok||0)} ok · <span class="${r.failed?'s-bad':''}">${nf(r.failed||0)} failed</span> · ${nf(r.fallback||0)} as fallback · ${nf(r.capped||0)} capped`],
+    ['performance',`TTFT p50 ${msf(r.ttft_p50_ms)} · p50 ${msf(r.p50_ms)} · p95 ${msf(r.p95_ms)} · queue p95 ${msf(r.queue_p95_ms)} · <b>${r.tok_s!=null?r.tok_s:'—'}</b> tok/s`],
+    ['efficiency',`${r.gen_s!=null?acDur(r.gen_s):'—'} of generation · ${r.gen_s_per_req!=null?r.gen_s_per_req+' s':'—'} per request · ${r.gen_s&&r.out?(r.out/r.gen_s).toFixed(1):'—'} tokens per GPU-second`],
+    ['tokens · range',`${ktok(r.in||0)} in → ${ktok(r.out||0)} out`],
+    ['all time',`${nf(a.req||0)} req · ${ktok(a.in||0)} in → ${ktok(a.out||0)} out · saved ${usd(a.saved||0)}`],
+    ['reliability · all time',rel]];
+  box.innerHTML=`<div class="drawer-h"><b class="mono">${esc(name)}</b>${badge(m.state)}<button class="btn sm" onclick="closeDrawer()">close</button></div>`+
+    `<div class="cfglist">`+rows.map(([k,v])=>`<div><b>${esc(k)}</b><span>${v}</span></div>`).join('')+`</div>`+
+    `<div class="row" style="margin-top:10px;gap:12px"><a class="obj" href="#/activity?model=${encodeURIComponent(name)}">requests on Activity</a><a class="obj" href="#/logs?q=${encodeURIComponent('model='+name)}">log lines</a><a class="obj" href="#/logs?entity=${encodeURIComponent(name)}">events</a></div>`+
+    `<div class="sec" style="margin-top:14px"><h3>Recent events</h3>${ev.length?ev.map(evRow).join(''):emptyState('no events for this model in 7 days')}</div>`;
+  box.style.display='block';
+}
+function renderPull(p){
+  const el=$('mpull');if(!el)return;
+  if(!p||!p.state){el.innerHTML='';return;}
+  const pct=p.total?Math.round(100*p.done/p.total):0;
+  el.innerHTML=`<div class="row"><span class="chip ${p.state==='done'?'ok':p.state==='error'?'bad':'warn'}">${esc(p.state)}</span><span class="mono">${esc(p.model||'')}</span><span class="dim">${esc(p.status||'')}${p.total?' · '+pct+'%':''}</span></div>${p.total?`<div class="bar" style="max-width:420px"><span style="width:${pct}%"></span></div>`:''}`;
+}
 function editNote(m){
   const cur=((D&&D.notes)||{})[m]||'';
   const t=prompt('Note for '+m+' (empty to remove):',cur);
@@ -1999,14 +2045,25 @@ function resetUsage(){
 }
 let _evSig='';
 async function fetchEvents(){
-  const sev=($('evsev')||{}).value||'',ty=(($('evtype')||{}).value||'').trim(),co=(($('evcorr')||{}).value||'').trim();
-  const q=`range=${rangeName()}&limit=300`+(sev?'&severity='+encodeURIComponent(sev):'')+(ty?'&type='+encodeURIComponent(ty.endsWith('*')?ty:ty+'*'):'')+(co?'&correlation='+encodeURIComponent(co):'');
+  const v=id=>(($(id)||{}).value||'').trim();
+  const sev=v('evsev'),ty=v('evtype'),co=v('evcorr'),src=v('evsrc'),ent=v('event');
+  const q=`range=${rangeName()}&limit=300`+(sev?'&severity='+encodeURIComponent(sev):'')+(ty?'&type='+encodeURIComponent(ty.endsWith('*')?ty:ty+'*'):'')+(co?'&correlation='+encodeURIComponent(co):'')+(ent?'&entity_id='+encodeURIComponent(ent):'');
   let rows=[];try{rows=(await(await fetch(withTok('/_dash/events?'+q),{cache:'no-store'})).json()).rows||[];}catch(e){}
-  const sig=JSON.stringify(rows.map(r=>r.id));if(sig===_evSig)return;_evSig=sig;
+  if(src)rows=rows.filter(r=>r.source===src);
+  const sig=JSON.stringify(rows.map(r=>r.id))+src;if(sig===_evSig)return;_evSig=sig;
   const el=$('evlist');if(!el)return;
   el.innerHTML=rows.length?rows.map(evRow).join(''):emptyState('no events in this range');
   const n=$('evn');if(n)n.textContent=rows.length?rows.length+' in range':'';
 }
+let _logPaused=false;
+function logsPause(){_logPaused=!_logPaused;const b=$('lpause');if(b)b.textContent=_logPaused?'resume':'pause';if(!_logPaused)fetchLogs();}
+const LOG_RE=/^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) (.*)$/;
+function parseLog(l){
+  const m=LOG_RE.exec(l);const msg=m?m[2]:l;const t=m?m[1].slice(11):'';
+  const cm=/^\s*(#\d+)?\s*\[([a-z-]+)(?::[a-z]+)?\]/i.exec(msg);const rid=/#(\d+)/.exec(msg);
+  const comp=cm?cm[2].toLowerCase():(/^#\d+ \//.test(msg.trim())||/^\s+#\d+ /.test(msg)?'request':'');
+  const sev=/failed|error|traceback|aborted|cancelled/i.test(msg)?'error':/fallback|BIG-CTX|\[caps\]|\[VETO\]|CAPPED|EMPTY|BAD-JSON|WARNING/i.test(msg)?'warn':/\[(dash|switch|pull|usage)\]/.test(msg)?'action':'info';
+  return {t,msg,comp,sev,rid:rid?rid[1]:''};}
 async function fetchLogs(){
   try{ const r=await(await fetch(withTok('/_dash/logs'),{cache:'no-store'})).json(); _loglines=r.lines||[]; }
   catch(e){ _loglines=['(log fetch failed)']; }
@@ -2014,17 +2071,24 @@ async function fetchLogs(){
 }
 function renderLogs(){
   const box=$('logbox'); if(!box)return;
-  const q=(($('lfilter')||{}).value||'').toLowerCase();
-  const lines=_loglines.filter(l=>!q||l.toLowerCase().includes(q));
-  box.innerHTML=lines.map(l=>{
-    const e=esc(l);
-    if(/failed|error/i.test(l))return `<span class="lg-err">${e}</span>`;
-    if(/\[(dash|switch|pull)\]/.test(l))return `<span class="lg-act">${e}</span>`;
-    if(/fallback|BIG-CTX|\[caps\]/.test(l))return `<span class="lg-fb">${e}</span>`;
-    return e;
-  }).join('');
+  const q=(($('lfilter')||{}).value||'').toLowerCase().trim();const sev=($('lsev')||{}).value||'';const comp=($('lcomp')||{}).value||'';const raw=($('lraw')||{}).checked;
+  const parsed=_loglines.map(l=>({l,p:parseLog(l)}));
+  const comps=[...new Set(parsed.map(x=>x.p.comp).filter(Boolean))].sort();
+  const cs=$('lcomp');if(cs&&cs.dataset.n!==String(comps.length)){const cur=cs.value;cs.innerHTML='<option value="">any component</option>'+comps.map(c=>`<option${c===cur?' selected':''}>${esc(c)}</option>`).join('');cs.dataset.n=String(comps.length);}
+  const lines=parsed.filter(x=>(!q||x.l.toLowerCase().includes(q))&&(!sev||x.p.sev===sev)&&(!comp||x.p.comp===comp));
+  if(raw){
+    box.innerHTML=`<pre>${lines.map(x=>{const e=esc(x.l);return x.p.sev==='error'?`<span class="lg-err">${e}</span>`:x.p.sev==='action'?`<span class="lg-act">${e}</span>`:x.p.sev==='warn'?`<span class="lg-fb">${e}</span>`:e;}).join('\n')}</pre>`;
+  } else {
+    box.innerHTML=`<table class="lgt"><tr><th>time</th><th>component</th><th>req</th><th>message</th></tr>`+lines.map(x=>{const p=x.p;
+      return `<tr class="lg-${p.sev}"><td class="mono dim">${esc(p.t)}</td><td class="mono dim">${esc(p.comp)}</td><td class="mono">${p.rid?linkRequestByRid(p.rid):''}</td><td class="mono wrap">${esc(p.msg.replace(/^\s*#\d+\s*/,''))}</td></tr>`;}).join('')+`</table>`;
+  }
   const c=$('lcount'); if(c)c.textContent=lines.length+' / '+_loglines.length+' lines';
   if(($('lfollow')||{}).checked)box.scrollTop=box.scrollHeight;
+}
+function linkRequestByRid(rid){return `<a class="obj" href="#" onclick="openRequestByRid(${Number(rid)});return false" title="the request record">#${esc(rid)}</a>`;}
+async function openRequestByRid(rid){
+  let d;try{d=await(await fetch(withTok('/_dash/requests?range=7d&q='+rid+'&limit=1'),{cache:'no-store'})).json();}catch(e){return;}
+  const r=(d.rows||[]).find(x=>String(x.id)===String(rid));if(r)openRequest(r._id);
 }
 
 /* ---------- routing + data loop ---------- */
@@ -2042,7 +2106,7 @@ function setPage(){
   if(D)PAGES[page].update(D);
   if(page==='agentci'&&PQ.task)setTimeout(()=>{if(_acTaskOpen!==PQ.task)acOpenTask(PQ.task);},400);
 }
-function onRangeChange(){_evSig='';_atSig='';_gpuSig='';fetchStats().then(()=>{if(D)PAGES[page].update(D);});}
+function onRangeChange(){_evSig='';_atSig='';_gpuSig='';_mdInvalid=true;fetchStats().then(()=>{if(D)PAGES[page].update(D);});}
 async function fetchStats(){
   try{ST=await(await fetch(withTok('/_dash/stats?range='+rangeName()),{cache:'no-store'})).json();}catch(e){}
 }

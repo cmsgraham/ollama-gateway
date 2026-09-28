@@ -123,7 +123,7 @@ async function openRequest(id){
     ['agent-ci',d.task_id?`${linkTask(d.task_id)} · ${escC(d.stage||'')} · run ${escC(d.run_id||'')} · ${escC(d.project||'')}`:'<span class="dim">not an agent-ci call</span>']];
   box.innerHTML=`<div class="drawer-h"><b>Request #${escC(d.id)}</b><span class="faint">${escC(d.path||'')}</span><button class="btn sm" onclick="closeDrawer()">close</button></div>`+
     `<div class="cfglist">`+rows.map(([k,v])=>`<div><b>${escC(k)}</b><span>${v}</span></div>`).join('')+`</div>`+
-    `<div class="row" style="margin-top:10px">${linkEvents('correlation='+encodeURIComponent(d.id),'events for this request')}</div>`;
+    `<div class="row" style="margin-top:10px;gap:12px">${linkEvents('correlation='+encodeURIComponent(d.id),'events for this request')}<a class="obj" href="#/logs?q=${encodeURIComponent('#'+d.id)}">log lines</a></div>`;
   box.style.display='block';}
 function closeDrawer(){const b=$c('_drawer');if(b)b.style.display='none';}
 

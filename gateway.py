@@ -24,6 +24,7 @@ Pure Python 3 stdlib — no pip, no venv.
 import os
 import re
 import json
+import signal
 import socket
 import sys
 import time
@@ -254,6 +255,41 @@ def chat_reply(model: str, snapshot: str, history: list, message: str,
     return text or "(the model returned nothing)"
 
 
+_ac_seen = set()
+
+
+def ingest_agentci_events(states):
+    """agent-ci's own event log (per run: prepared, built, validated, reviewed,
+    classified, escalated, passed, ...) becomes gateway events with source
+    'agent-ci' (GW-EVT-006), keyed so a poll never stores one twice."""
+    for st in states or []:
+        for ev in (st.get("events") or []):
+            key = (st.get("name"), ev.get("timestamp"), ev.get("run_id"), ev.get("event"))
+            if key in _ac_seen:
+                continue
+            try:
+                ts = datetime.fromisoformat(str(ev.get("timestamp")).replace("Z", "+00:00")).timestamp()
+            except Exception:
+                continue
+            etype = "agentci." + str(ev.get("event") or "event")
+            if tel().has_event(etype, ev.get("run_id"), ts):
+                _ac_seen.add(key)
+                continue
+            sev = ("error" if ev.get("event") in ("failed", "human_required", "strong_direct")
+                   else "warning" if ev.get("event") in ("escalated", "classified", "stalled")
+                   else "info")
+            meta = {k: v for k, v in ev.items() if k not in ("timestamp", "event")}
+            meta["project"] = st.get("name")
+            msg = f"{ev.get('task_id') or ''} {ev.get('event')}"
+            if ev.get("reason"):
+                msg += f": {str(ev['reason'])[:160]}"
+            tel().add_event(etype, msg.strip(), severity=sev, source="agent-ci", entity_type="task",
+                            entity_id=ev.get("task_id"), meta=meta, correlation_id=ev.get("run_id"), ts=ts)
+            _ac_seen.add(key)
+    if len(_ac_seen) > 5000:
+        _ac_seen.clear()
+
+
 def agentci_project_states(ttl=5.0):
     """Registry plus liveness and the active task of each project, probed in
     parallel with a short timeout and cached for `ttl` seconds: the selector
@@ -274,7 +310,8 @@ def agentci_project_states(ttl=5.0):
             st.update(online=True, task=run.get("task_id") or "",
                       status=run.get("status") or "",
                       human_required=bool(d.get("human_required")),
-                      root=d.get("project_root") or "")
+                      root=d.get("project_root") or "",
+                      events=(d.get("events") or [])[-50:])
         except Exception:
             pass
         states[i] = st
@@ -288,6 +325,10 @@ def agentci_project_states(ttl=5.0):
     out = [st or {"name": p["name"], "url": p["url"], "online": False}
            for st, p in zip(states, projects)]
     _project_state_cache.update(at=now, list=out)
+    try:
+        ingest_agentci_events(out)
+    except Exception as e:
+        print(f"[agentci-events] {e!r}", file=sys.stderr)
     return out
 COMPAT_PORTS = [11500]       # also answer on the old port(s) so any client still pointed at
                              # :11500 (e.g. Cline's Plan-mode config) keeps working with no change
@@ -1703,13 +1744,93 @@ def get_gpu():
     return gpus
 
 
+_watch = {"loaded": None, "gpu": {}, "gpus_seen": None, "backend": None}
+
+
+def watch_models(loaded_names):
+    """Emit model.loaded / model.unloaded when Ollama's resident set changes
+    (GW-EVT-002): TTL expiries and loads by other clients included. The first
+    observation only seeds the set."""
+    cur = set(loaded_names)
+    prev = _watch["loaded"]
+    _watch["loaded"] = cur
+    if prev is None:
+        return
+    for m in sorted(cur - prev):
+        emit_event("model.loaded", f"{m} is resident in VRAM", entity_type="model", entity_id=m,
+                   source="ollama")
+    for m in sorted(prev - cur):
+        emit_event("model.unloaded", f"{m} left VRAM", entity_type="model", entity_id=m,
+                   source="ollama")
+
+
+def watch_gpus(gpus):
+    """GPU events from sample transitions (GW-EVT-003): offline/recovered, a throttle
+    fault starting, temperature crossing the warn and critical lines (cleared at 75 °C)."""
+    seen = _watch["gpus_seen"]
+    have = bool(gpus)
+    if seen is not None and seen and not have:
+        emit_event("gpu.unavailable", "nvidia-smi returned no GPU", severity="critical",
+                   entity_type="gpu", source="nvidia-smi")
+    elif seen is not None and not seen and have:
+        emit_event("gpu.recovered", f"nvidia-smi reports {len(gpus)} GPU(s) again", entity_type="gpu",
+                   source="nvidia-smi")
+    _watch["gpus_seen"] = have
+    for g in gpus or []:
+        i = g["index"]
+        st = _watch["gpu"].setdefault(i, {"thermal": "ok", "throttle": False})
+        faults = [r for r in (g.get("throttle_reasons") or []) if r in health.THROTTLE_FAULTS]
+        if faults and not st["throttle"]:
+            emit_event("gpu.throttle", f"GPU {i} started throttling: {', '.join(faults)}", severity="warning",
+                       entity_type="gpu", entity_id=i, meta={"reasons": faults, "temp": g.get("temp"),
+                                                             "power": g.get("power")}, source="nvidia-smi")
+        elif not faults and st["throttle"]:
+            emit_event("gpu.throttle_cleared", f"GPU {i} stopped throttling", entity_type="gpu", entity_id=i,
+                       source="nvidia-smi")
+        st["throttle"] = bool(faults)
+        t = g.get("temp")
+        if t is None:
+            continue
+        level = "critical" if t >= health.GPU_TEMP_CRIT else "warning" if t >= health.GPU_TEMP_WARN else "ok"
+        if level != st["thermal"]:
+            if level == "ok" and t > health.GPU_TEMP_WARN - 5:
+                continue                         # hysteresis: clear only below warn-5
+            if level != "ok":
+                emit_event("gpu.thermal", f"GPU {i} at {t}°C", severity=level, entity_type="gpu", entity_id=i,
+                           meta={"temp": t}, source="nvidia-smi")
+            elif st["thermal"] != "ok":
+                emit_event("gpu.thermal_cleared", f"GPU {i} back to {t}°C", entity_type="gpu", entity_id=i,
+                           meta={"temp": t}, source="nvidia-smi")
+            st["thermal"] = level
+
+
 def gpu_sampler():
     """Background thread: sample the GPUs every GPU_SAMPLE_EVERY seconds into the
     history ring buffer, and feed the dashboard's short-lived gpu cache too so no
-    extra nvidia-smi runs are needed."""
+    extra nvidia-smi runs are needed. Also the place where model residency and
+    backend reachability are watched for transitions."""
     while True:
         try:
+            try:
+                loaded = cached("loaded", 2, get_loaded)
+                watch_models(m["name"] for m in loaded)
+                ok = True
+            except Exception:
+                ok = False
+            ok = backend_ok()
+            if _watch["backend"] is not None and _watch["backend"] != ok:
+                if ok:
+                    emit_event("backend.recovered", "Ollama is answering again", entity_type="backend",
+                               source="gateway")
+                else:
+                    emit_event("backend.unavailable", "Ollama stopped answering on the upstream port",
+                               severity="critical", entity_type="backend", source="gateway")
+            _watch["backend"] = ok
+        except Exception as e:
+            print(f"[watch] {e!r}", file=sys.stderr)
+        try:
             gpus = get_gpu()
+            watch_gpus(gpus)
             if gpus:
                 now = int(time.time())
                 with _gpu_hist_lock:
@@ -1751,15 +1872,28 @@ def model_name_for_digest(digest):
     return next((n for n in names if n in loaded), names[0])
 
 
-def _placement_event(model, gpu, mib):
-    emit_event("model.placed", f"{model}: {mib:.0f} MiB of weights on GPU {gpu}",
-               entity_type="model", entity_id=model, meta={"gpu": gpu, "model_mib": mib},
-               source="ollama")
+def _placement_event(model, gpu, mib, ts=None):
+    # stamped with the LOAD time, so a backfill files history where it happened
+    try:
+        tel().add_event("model.placed", f"{model}: {mib:.0f} MiB of weights on GPU {gpu}",
+                        entity_type="model", entity_id=model, meta={"gpu": gpu, "model_mib": mib},
+                        source="ollama", ts=ts)
+    except Exception as e:
+        print(f"[telemetry] placement event not stored: {e!r}", file=sys.stderr)
 
 
 JOURNAL_CMD = os.environ.get("OLLAMA_JOURNAL_CMD", "journalctl")   # a stub in tests
 JOURNAL_BACKFILL_DAYS = 7          # first run; later runs start at the last stored load
-JOURNAL_GREP = "buffer size =|using llama-server for model"
+JOURNAL_GREP = "buffer size =|using llama-server for model|out of memory|cudaMalloc failed|CUDA error|failed to allocate"
+
+
+def _oom_event(line, model, ts):
+    # only new lines: a backfill must not re-raise old alarms
+    if ts is not None and time.time() - ts > 120:
+        return
+    emit_event("gpu.oom", f"Ollama reported a CUDA allocation failure" + (f" loading {model}" if model else "")
+               + f": {line[:160]}", severity="critical", entity_type="model", entity_id=model,
+               meta={"line": line}, source="ollama")
 
 
 def journal_follower():
@@ -1767,7 +1901,8 @@ def journal_follower():
     of which GPU holds which model. Backfills from the last stored load (a week on
     the first run — the journal is slow to scan, so the filter runs server-side),
     then tails."""
-    parser = telemetry.JournalParser(tel(), model_name_for_digest, on_event=_placement_event)
+    parser = telemetry.JournalParser(tel(), model_name_for_digest, on_event=_placement_event,
+                                     on_oom=_oom_event)
     try:
         latest = max((p["ts"] for p in tel().placements().values()), default=0.0)
     except Exception:
@@ -1829,6 +1964,102 @@ def get_loaded():
             "until": _fmt_until(m.get("expires_at")),
         })
     return out
+
+
+_meta_cache = {}
+
+
+def model_meta(name):
+    """Static facts of an installed model from POST /api/show: capabilities,
+    context length, family, parameter size, quantization. Cached until the
+    model is deleted or re-pulled. Nothing is inferred: a missing field is None."""
+    hit = _meta_cache.get(name)
+    if hit and hit[0] > time.time():
+        return hit[1]
+    meta = {"caps": None, "ctx": None, "family": None, "params": None, "quant": None, "format": None}
+    ttl = CAPS_FAIL_TTL
+    try:
+        req = urllib.request.Request(
+            UPSTREAM + "/api/show", data=json.dumps({"model": name}).encode(),
+            headers={"Content-Type": "application/json"}, method="POST")
+        data = json.loads(urllib.request.urlopen(req, timeout=8).read())
+        caps = data.get("capabilities")
+        meta["caps"] = sorted(caps) if isinstance(caps, list) else None
+        det = data.get("details") or {}
+        meta["family"] = det.get("family")
+        meta["params"] = det.get("parameter_size")
+        meta["quant"] = det.get("quantization_level")
+        meta["format"] = det.get("format")
+        info = data.get("model_info") or {}
+        ctx = next((v for k, v in info.items() if k.endswith(".context_length")), None)
+        meta["ctx"] = int(ctx) if isinstance(ctx, (int, float)) else None
+        ttl = 6 * 3600
+    except Exception as e:
+        log(f"[meta] lookup failed for {name}: {e!r}")
+    _meta_cache[name] = (time.time() + ttl, meta)
+    return meta
+
+
+def models_console(range_name):
+    """The Models page: every installed model as an operational object — state,
+    GPU placement, capabilities, live workload, performance and usage over the
+    range, efficiency — from measured records only."""
+    installed = cached("installed", 15, get_installed)
+    loaded = {m["name"]: m for m in cached("loaded", 2, get_loaded)}
+    placements = cached("placements", 5, lambda: tel().placements())
+    by_place = {p["model"]: p for p in placements.values() if p.get("model")}
+    st = range_stats(range_name) if range_name in telemetry.RANGES else range_stats("1h")
+    by_model = {m["model"]: m for m in st.get("by_model", [])}
+    inflight = inflight_snapshot()
+    sw = dict(_switch_state)
+    usage = compute_savings()
+    all_time = {m["model"]: m for m in usage.get("by_model", [])}
+    total_req = max(1, sum(m["req"] for m in by_model.values()))
+    out = []
+    for m in installed:
+        name = m["name"]
+        if sw.get("model") == name and sw.get("state") in ("loading", "unloading", "waiting"):
+            state = "loading"
+        elif sw.get("model") == name and str(sw.get("state", "")).startswith("error"):
+            state = "error"
+        elif name in loaded:
+            state = "loaded"
+        else:
+            state = "unloaded"
+        pl = by_place.get(name)
+        gpus = ({int(g): {"model_mib": v.get("model_mib"), "kv_mib": v.get("kv_mib")}
+                 for g, v in pl["gpus"].items() if (v.get("model_mib") or 0) > 0} if pl else None)
+        act = sum(1 for r in inflight if r["model"] == name and r["phase"] != "queued")
+        q = sum(1 for r in inflight if r["model"] == name and r["phase"] == "queued")
+        bm = by_model.get(name) or {}
+        at = all_time.get(name) or {}
+        out.append({
+            "name": name, "state": state, "size": m.get("size", 0), "modified": m.get("modified"),
+            "loaded": loaded.get(name), "gpus": gpus, "placed_at": pl["ts"] if pl else None,
+            "meta": model_meta(name), "override": get_override() == name,
+            "alias_default": name in set(MODEL_ALIASES.values()),
+            "live": {"active": act, "queued": q},
+            "range": {"req": bm.get("req", 0), "ok": bm.get("ok", 0), "failed": bm.get("failed", 0),
+                      "in": bm.get("in", 0), "out": bm.get("out", 0), "share": bm.get("share"),
+                      "tok_s": bm.get("tok_s"), "ttft_p50_ms": bm.get("ttft_p50_ms"),
+                      "p50_ms": bm.get("p50_ms"), "p95_ms": bm.get("p95_ms"),
+                      "queue_p95_ms": bm.get("queue_p95_ms"), "gen_s": bm.get("gen_s"),
+                      "gen_s_per_req": bm.get("gen_s_per_req"), "fallback": bm.get("fallback", 0),
+                      "capped": bm.get("capped", 0)},
+            "all_time": {"req": at.get("req", 0), "in": at.get("in", 0), "out": at.get("out", 0),
+                         "saved": at.get("saved", 0), "rel_req": at.get("rel_req", 0),
+                         "empty": at.get("empty", 0), "capped": at.get("capped", 0),
+                         "bad_json": at.get("bad_json", 0)},
+        })
+    # models the store saw that are no longer installed (deleted): still objects
+    known = {m["name"] for m in out}
+    for name, bm in by_model.items():
+        if name not in known and name != "?":
+            out.append({"name": name, "state": "unavailable", "size": 0, "meta": {}, "gpus": None,
+                        "live": {"active": 0, "queued": 0}, "range": bm, "all_time": all_time.get(name) or {}})
+    out.sort(key=lambda x: (-x["range"].get("req", 0), x["name"]))
+    return {"range": range_name, "models": out, "switch": sw, "override": get_override(),
+            "aliases": MODEL_ALIASES}
 
 
 def get_installed():
@@ -2211,6 +2442,8 @@ def telemetry_api(path, query):
         return gpu_console((q.get("range") or ["1h"])[0], since, until, step)
     if path == "/_dash/placements":
         return tel().placements()
+    if path == "/_dash/models":
+        return models_console((q.get("range") or ["1h"])[0])
     if path == "/_dash/runs":
         return {"rows": tel().runs(project=one("project"), limit=min(int(one("limit", 50)), 500))}
     if path == "/_dash/trace":
@@ -2266,7 +2499,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.split("?", 1)[0] in ("/_dash/stats", "/_dash/requests", "/_dash/request",
                                           "/_dash/events", "/_dash/gpu", "/_dash/placements",
                                           "/_dash/telemetry", "/_dash/health", "/_dash/runs",
-                                          "/_dash/trace"):
+                                          "/_dash/trace", "/_dash/models"):
             u = urlparse(self.path)
             try:
                 body = telemetry_api(u.path, u.query)
@@ -2760,7 +2993,6 @@ class Handler(BaseHTTPRequestHandler):
             tnote += f" cap:{out_cap}"
         if ptok > BIG_CTX_WARN:
             tnote += " [BIG-CTX]"
-        log(f"{self.path} model={model}{note} ~{ptok}tok -> num_ctx={ctx} stream={streaming}{tnote}")
 
         # fallbacks must also be able to serve the request — skip incapable ones
         chain = [m for m in build_chain(model) if m == model or supports(m, needs)]
@@ -2772,6 +3004,8 @@ class Handler(BaseHTTPRequestHandler):
         _src = classify_source(_ua, _client, self.path, bool(body.get("tools")), requested)
         rid = inflight_start(self.path, model, ptok, streaming, eff_cap,
                              source=_src, ua=_ua[:160], client=_client, ctx=ctx)
+        log(f"#{rid} {self.path} model={model}{note} ~{ptok}tok -> num_ctx={ctx} stream={streaming}{tnote}"
+            + (f" task={corr['task_id']}/{corr['stage']}" if corr.get("task_id") else ""))
         _wall0 = time.time()
         base_row = {"id": rid, "ts": _wall0, "path": self.path, "requested": requested,
                     "tokens": ptok, "stream": streaming, "why": why,
@@ -2827,7 +3061,7 @@ class Handler(BaseHTTPRequestHandler):
                             # an operator cancel or a watchdog abort during prefill is
                             # not an upstream failure: no fallback, one honest record
                             status = "cancelled" if _cancelled else "aborted"
-                            log(f"  {status} before first byte ({m}): {_ab}")
+                            log(f"  #{rid} {status} before first byte ({m}): {_ab}")
                             record({**base_row, "t": _now(), "ts_end": time.time(),
                                     "model": m, "in": 0, "out": 0, "ctx": ctx,
                                     "fallback": m != model,
@@ -2848,7 +3082,7 @@ class Handler(BaseHTTPRequestHandler):
                             except Exception:
                                 pass
                         last = (i == len(chain) - 1)
-                        log(f"  attempt {m} failed: {e!r}"
+                        log(f"  #{rid} attempt {m} failed: {e!r}"
                             + (f" — {detail}" if detail else "")
                             + ("" if last else " -> falling back"))
                         emit_event("route.attempt_failed" if not last else "request.failed",
@@ -2875,7 +3109,7 @@ class Handler(BaseHTTPRequestHandler):
                     fell_back = (m != model)
                     if fell_back:
                         _stats["fallbacks"] += 1
-                        log(f"  served by fallback {m}")
+                        log(f"  #{rid} served by fallback {m}")
                         emit_event("route.fallback", f"#{rid} served by fallback {m} (wanted {model})",
                                    severity="warning", entity_type="model", entity_id=m,
                                    meta={"wanted": model, "requested": requested},
@@ -2934,7 +3168,7 @@ class Handler(BaseHTTPRequestHandler):
                             self.wfile.flush()
                         status = final_status(rid)
                         if status != "ok":
-                            log(f"  {status} mid-stream ({m}): stream closed")
+                            log(f"  #{rid} {status} mid-stream ({m}): stream closed")
                     except Exception as e:
                         # distinguish a watchdog abort from an ordinary client/upstream drop
                         with _inflight_lock:
@@ -2942,7 +3176,7 @@ class Handler(BaseHTTPRequestHandler):
                             ab, cancelled = _row.get("aborted"), _row.get("cancelled")
                         if ab:
                             status = "cancelled" if cancelled else "aborted"
-                            log(f"  {status} mid-stream ({m}): {ab}")
+                            log(f"  #{rid} {status} mid-stream ({m}): {ab}")
                         else:
                             status = "drop"
                             log(f"  mid-stream drop ({m}): {e!r}")
@@ -2951,10 +3185,10 @@ class Handler(BaseHTTPRequestHandler):
                     flags = reply_flags(shape, done_reason, bool(payload.get("format")))
                     add_usage(m, tin, tout, flags)
                     if "empty" in flags:
-                        log(f"  [EMPTY{':reasoning' if 'empty_reasoning' in flags else ''}] {m} produced no answer: "
+                        log(f"  #{rid} [EMPTY{':reasoning' if 'empty_reasoning' in flags else ''}] {m} produced no answer: "
                             f"content=0 thinking={shape[1]} chars out={tout} done={done_reason or '?'}")
                     if "bad_json" in flags:
-                        log(f"  [BAD-JSON] {m} structured output requested but the reply does not parse ({shape[0]} chars)")
+                        log(f"  #{rid} [BAD-JSON] {m} structured output requested but the reply does not parse ({shape[0]} chars)")
                     capped = (done_reason == "length")
                     # Distinguish WHY it stopped at 'length': the output cap (num_predict) vs
                     # the context window filling up (prompt left no room to reply). These are
@@ -2967,7 +3201,7 @@ class Handler(BaseHTTPRequestHandler):
                             cap_kind = "context"         # prompt filled the window
                         else:
                             cap_kind = "length"
-                        log(f"  [CAPPED:{cap_kind}] {m} stopped at out={tout} in={tin} "
+                        log(f"  #{rid} [CAPPED:{cap_kind}] {m} stopped at out={tout} in={tin} "
                             f"ctx={ctx} cap={eff_cap}")
                     self.close_connection = True
                     if cap_kind == "context":
@@ -3125,6 +3359,11 @@ def main():
     log(f"ctx buckets={CTX_BUCKETS} cap={CTX_CAP} fallback={FALLBACK_CHAIN} aliases={MODEL_ALIASES}")
     if get_override():
         log(f"model override active: {get_override()}")
+    def _stop(signum, _frame):
+        emit_event("gateway.stopping", f"gateway stopping (signal {signum})", severity="warning",
+                   meta={"inflight": len(inflight_snapshot())})
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, _stop)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

@@ -514,6 +514,14 @@ class Store:
             self._db.commit()
             return cur.lastrowid
 
+    def has_event(self, type, correlation_id, ts, tolerance=1.0):
+        with self._lock:
+            row = self._db.execute(
+                "SELECT 1 FROM events WHERE type=? AND correlation_id IS ? AND ts BETWEEN ? AND ? LIMIT 1",
+                (type, str(correlation_id) if correlation_id is not None else None,
+                 ts - tolerance, ts + tolerance)).fetchone()
+        return row is not None
+
     def events(self, since=None, until=None, type=None, severity=None, entity_type=None,
                entity_id=None, correlation_id=None, limit=200):
         where, args = [], []
@@ -607,6 +615,7 @@ class Store:
 # ------------------------------------------------------------ journal parser
 _RE_LOAD = re.compile(r'msg="using llama-server for model" model=(\S*sha256-([0-9a-f]{64}))')
 _RE_BUF = re.compile(r'CUDA(\d+) (model|KV|compute) buffer size\s*=\s*([0-9.]+) MiB')
+_RE_OOM = re.compile(r'out of memory|cudaMalloc failed|CUDA error|failed to allocate', re.I)
 
 
 class JournalParser:
@@ -614,16 +623,20 @@ class JournalParser:
     the GGUF blob, and the llama.cpp buffer lines that follow say how many MiB of
     it (and of its KV cache) landed on each CUDA device."""
 
-    def __init__(self, store, name_for_digest, on_event=None):
+    def __init__(self, store, name_for_digest, on_event=None, on_oom=None):
         self.store = store
         self.name_for_digest = name_for_digest
         self.on_event = on_event
+        self.on_oom = on_oom
         self.digest = None
         self.model = None
         self.seen = {}
         self.load_ts = None
 
     def feed(self, line, ts=None):
+        if self.on_oom and _RE_OOM.search(line):
+            self.on_oom(line.strip()[:300], self.model or self.digest, ts)
+            return "oom"
         m = _RE_LOAD.search(line)
         if m:
             load_ts = ts or time.time()
@@ -646,7 +659,7 @@ class JournalParser:
         first = gpu not in self.seen
         self.seen[gpu] = True
         if first and kind == "model" and self.on_event:
-            self.on_event(self.model or self.digest[:12], gpu, mib)
+            self.on_event(self.model or self.digest[:12], gpu, mib, self.load_ts)
         return kind
 
 
