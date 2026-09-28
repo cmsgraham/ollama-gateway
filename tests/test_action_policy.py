@@ -19,6 +19,7 @@ WS = "/home/u/proj/.agent-worktrees/TASK-1"
 def gw(tmp_path_factory):
     tmp = tmp_path_factory.mktemp("gw")
     shutil.copy(GATEWAY, tmp / "gateway.py")
+    shutil.copy(os.path.join(os.path.dirname(GATEWAY), "telemetry.py"), tmp / "telemetry.py")
     spec = importlib.util.spec_from_file_location("gw_policy_test", tmp / "gateway.py")
     mod = importlib.util.module_from_spec(spec)
     saved, sys.argv = sys.argv, ["gateway.py"]

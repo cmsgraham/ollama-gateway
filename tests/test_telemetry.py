@@ -1,0 +1,319 @@
+"""Persisted telemetry (GW-TEL-001..003): the store, the stats it derives, the
+GPU parser, the journal parser, and the smart path end to end against a mock
+Ollama so request records carry measured queue / TTFT / generation timings.
+
+    python3 -m pytest tests/test_telemetry.py -q
+"""
+import importlib.util
+import json
+import os
+import shutil
+import sys
+import threading
+import time
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+sys.path.insert(0, ROOT)
+import telemetry  # noqa: E402
+
+
+# --------------------------------------------------------------------- store
+@pytest.fixture
+def store(tmp_path):
+    st = telemetry.Store(str(tmp_path / "t.db"))
+    yield st
+    st.close()
+
+
+def test_percentile_interpolates():
+    assert telemetry.percentile([], 50) is None
+    assert telemetry.percentile([7], 95) == 7
+    assert telemetry.percentile([1, 2, 3, 4], 50) == 2.5
+    assert telemetry.percentile([10, 20, 30, 40, 50], 95) == 48
+
+
+def test_request_rows_and_stats(store):
+    t0 = time.time() - 600.0
+    rows = [
+        {"id": 1, "ts": t0 + 1, "model": "a", "requested": "a", "status": "ok", "ms": 100,
+         "queue_ms": 0, "ttft_ms": 30, "gen_ms": 60, "in": 10, "out": 5, "route": "explicit",
+         "source": "cline", "flags": []},
+        {"id": 2, "ts": t0 + 2, "model": "a", "requested": "x-64k", "status": "ok", "ms": 300,
+         "queue_ms": 200, "ttft_ms": 50, "gen_ms": 200, "in": 20, "out": 10, "route": "override",
+         "source": "cline", "flags": ["empty"]},
+        {"id": 3, "ts": t0 + 3, "model": "b", "requested": "a", "status": "FAILED", "ms": 900,
+         "fallback": True, "route": "fallback", "source": "python client", "cap_kind": ""},
+        {"id": 4, "ts": t0 + 4, "model": "a", "status": "ok", "ms": 500, "cap_kind": "output",
+         "in": 1, "out": 1, "route": "alias", "source": "cline", "gen_ms": 400},
+    ]
+    for r in rows:
+        store.add_request(r)
+    store.add_request({"t": "x", "path": "/api/tags", "status": "ok", "ms": 1, "ts": t0 + 5},
+                      kind="passthrough")
+    assert [r["id"] for r in store.recent(2)] == [4, 3]
+    assert store.counts()["requests"] == 5
+
+    s = store.stats(t0, t0 + 60, step=30)
+    assert s["requests"] == {"total": 4, "ok": 3, "failed": 1, "aborted": 0, "drop": 0,
+                             "fallback": 1, "capped": 1, "empty": 1, "passthrough": 1}
+    assert s["latency_ms"]["p50"] == 300 and s["latency_ms"]["max"] == 500
+    assert s["ttft_ms"]["n"] == 2 and s["ttft_ms"]["p50"] == 40
+    assert s["queue_ms"]["max"] == 200
+    assert s["tokens"] == {"in": 31, "out": 16, "out_per_s": round(16 / 0.66, 1)}
+    assert s["routing"] == {"explicit": 1, "override": 1, "fallback": 1, "alias": 1}
+    assert len(s["series"]) == 3 and s["series"][0]["req"] == 4 and s["series"][0]["passthrough"] == 1
+    assert s["series"][0]["p95_ms"] == 480
+    m = {x["model"]: x for x in s["by_model"]}
+    assert m["a"]["req"] == 3 and m["a"]["share"] == 75.0 and m["a"]["p95_ms"] == 480
+    assert m["b"]["failed"] == 1 and m["b"]["p50_ms"] is None
+    assert s["by_source"][0]["source"] == "cline"
+
+    # filters and search
+    assert [r["id"] for r in store.requests(model="a")] == [4, 2, 1]
+    assert [r["id"] for r in store.requests(status="FAILED")] == [3]
+    assert [r["id"] for r in store.requests(q="x-64k")] == [2]
+    assert [r["id"] for r in store.requests(q="3")] == [3]
+    assert store.request(1)["model"] == "a"
+    assert store.request(999) is None
+
+
+def test_correlation_columns_are_queryable(store):
+    now = time.time()
+    store.add_request({"id": 1, "ts": now - 2, "model": "a", "status": "ok", "ms": 1,
+                       "run_id": "run-1", "task_id": "TASK-2.3", "stage": "builder",
+                       "project": "snoopy"})
+    store.add_request({"id": 2, "ts": now - 1, "model": "a", "status": "ok", "ms": 1})
+    assert [r["id"] for r in store.requests(run_id="run-1")] == [1]
+    assert [r["id"] for r in store.requests(task_id="TASK-2.3")] == [1]
+    assert store.requests(q="TASK-2")[0]["stage"] == "builder"
+
+
+def test_gpu_samples_series_and_summary(store):
+    t0 = int(time.time()) // 60 * 60 - 600
+    for i in range(24):                       # 2 minutes of 5 s samples, 2 GPUs
+        store.add_gpu_sample(t0 + i * 5, [
+            {"index": 0, "used": 18000, "total": 24576, "util": 40 if i < 12 else 0, "temp": 60 + i % 3,
+             "power": 200.0, "plimit": 250.0, "sm": 1500, "mem": 9501, "fan": 40,
+             "throttle": 4, "pcie_gen": 4, "pcie_w": 16, "rx": 100, "tx": 10},
+            {"index": 1, "used": 100, "total": 24576, "util": 0, "temp": 40, "power": 20.0,
+             "plimit": 250.0, "sm": 200, "mem": 400, "fan": 0, "throttle": 1, "pcie_gen": 4,
+             "pcie_w": 2, "rx": 0, "tx": 0}])
+    ser = store.gpu_series(t0, t0 + 120, step=60)
+    assert [x["gpu"] for x in ser] == [0, 1]
+    g0 = ser[0]["points"]
+    assert len(g0) == 2 and g0[0]["util"] == 40 and g0[1]["util"] == 0
+    assert g0[0]["temp"] == 62 and g0[0]["n"] == 12 and g0[0]["throttle"] == 4
+    summ = {x["gpu"]: x for x in store.gpu_summary(t0, t0 + 120)}
+    assert summ[0]["active_ratio"] == 0.5 and summ[0]["idle_alloc_ratio"] == 0.5
+    assert summ[1]["active_ratio"] == 0.0 and summ[1]["idle_alloc_ratio"] == 0.0
+    assert summ[0]["samples"] == 24 and summ[0]["energy_wh"] == round(200.0 * 24 * 5 / 3600, 1)
+    assert telemetry.throttle_reasons(0x44) == ["power_cap", "hw_thermal"]
+    assert telemetry.throttle_reasons(None) is None
+
+
+def test_events_filters(store):
+    t0 = time.time() - 100
+    store.add_event("model.loaded", "a loaded", entity_type="model", entity_id="a", ts=t0 + 10)
+    store.add_event("route.fallback", "fell back", severity="warning", correlation_id=7, ts=t0 + 11,
+                    meta={"wanted": "a"})
+    store.add_event("gateway.started", "up", ts=t0 + 12)
+    assert [e["type"] for e in store.events()] == ["gateway.started", "route.fallback", "model.loaded"]
+    assert [e["type"] for e in store.events(severity="warning")] == ["route.fallback"]
+    assert store.events(type="model.*")[0]["entity_id"] == "a"
+    assert store.events(correlation_id=7)[0]["meta"] == {"wanted": "a"}
+    assert [e["type"] for e in store.events(since=t0 + 11)] == ["gateway.started", "route.fallback"]
+
+
+# ------------------------------------------------------------ journal parser
+JOURNAL = """\
+time=... msg="using llama-server for model" model=/x/blobs/sha256-{d1}
+load_tensors: offloaded 65/65 layers to GPU
+load_tensors:        CUDA0 model buffer size = 10240.00 MiB
+load_tensors:        CUDA1 model buffer size =  8000.50 MiB
+llama_kv_cache:      CUDA0 KV buffer size =  1024.00 MiB
+llama_kv_cache:      CUDA1 KV buffer size =   512.00 MiB
+sched_reserve:      CUDA0 compute buffer size =   224.10 MiB
+time=... msg="using llama-server for model" model=/x/blobs/sha256-{d2}
+load_tensors:        CUDA0 model buffer size =   603.87 MiB
+llama_kv_cache:      CUDA0 KV buffer size =  1904.00 MiB
+"""
+
+
+def test_journal_parser_places_models(store, tmp_path):
+    d1, d2 = "a" * 64, "b" * 64
+    names = {d1: "qwen3.8:27b", d2: "qwen3:8b"}
+    events = []
+    p = telemetry.JournalParser(store, names.get, on_event=lambda m, g, mib: events.append((m, g, mib)))
+    now = time.time()
+    for line in JOURNAL.format(d1=d1, d2=d2).splitlines():
+        p.feed(line, ts=now - 100)
+    pl = store.placements()
+    assert pl[d1]["model"] == "qwen3.8:27b"
+    assert pl[d1]["gpus"] == {0: {"model_mib": 10240.0, "kv_mib": 1024.0, "compute_mib": 224.1},
+                              1: {"model_mib": 8000.5, "kv_mib": 512.0, "compute_mib": 0.0}}
+    assert pl[d2]["gpus"] == {0: {"model_mib": 603.87, "kv_mib": 1904.0, "compute_mib": 0.0}}
+    assert events == [("qwen3.8:27b", 0, 10240.0), ("qwen3.8:27b", 1, 8000.5), ("qwen3:8b", 0, 603.87)]
+    # a later load of the same digest replaces the earlier placement
+    p.feed(JOURNAL.format(d1=d1, d2=d2).splitlines()[7], ts=now)
+    p.feed("load_tensors:        CUDA1 model buffer size =   603.87 MiB", ts=now)
+    assert store.placements()[d2]["gpus"] == {1: {"model_mib": 603.87, "kv_mib": 0.0, "compute_mib": 0.0}}
+    # buffer lines before any load line are ignored
+    q = telemetry.JournalParser(store, names.get)
+    assert q.feed("load_tensors:        CUDA0 model buffer size = 1.00 MiB") is None
+
+
+def test_manifest_digests(tmp_path):
+    man = tmp_path / "manifests" / "registry.ollama.ai" / "library" / "qwen3" / "8b"
+    man.parent.mkdir(parents=True)
+    man.write_text(json.dumps({"layers": [
+        {"mediaType": "application/vnd.ollama.image.model", "digest": "sha256:" + "c" * 64},
+        {"mediaType": "application/vnd.ollama.image.template", "digest": "sha256:" + "d" * 64}]}))
+    assert telemetry.manifest_digests(str(tmp_path)) == {"c" * 64: "qwen3:8b"}
+    assert telemetry.manifest_digests(str(tmp_path / "missing")) == {}
+
+
+# ------------------------------------------------------------- the gateway
+@pytest.fixture
+def gw(tmp_path):
+    shutil.copy(os.path.join(ROOT, "gateway.py"), tmp_path / "gateway.py")
+    shutil.copy(os.path.join(ROOT, "telemetry.py"), tmp_path / "telemetry.py")
+    (tmp_path / "usage.json").write_text(json.dumps({"requests": 0, "input_tokens": 0, "output_tokens": 0,
+                                                     "by_model": {}, "since": "2026-09-22", "months": {}}))
+    spec = importlib.util.spec_from_file_location("gw_tel_test", tmp_path / "gateway.py")
+    mod = importlib.util.module_from_spec(spec)
+    saved_argv, sys.argv = sys.argv, ["gateway.py"]
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        sys.argv = saved_argv
+    mod.log = lambda *a: None
+    mod.load_usage()
+    yield mod
+    mod.tel().close()
+
+
+GPU_CSV = ("0, NVIDIA GeForce RTX 3090, 24576, 18235, 6088, 41, 63, 205.15, 250.00, 1590, 9501, 34, "
+           "0x0000000000000044, 4, 16\n"
+           "1, NVIDIA GeForce RTX 3090, 24576, 10239, 14084, 59, 68, [N/A], 250.00, 1575, 9501, [N/A], "
+           "0x0000000000000004, 4, 2\n")
+
+
+def test_gpu_parsers(gw):
+    g = gw.parse_gpu_csv(GPU_CSV)
+    assert g[0]["plimit"] == 250.0 and g[0]["sm"] == 1590 and g[0]["fan"] == 34
+    assert g[0]["throttle"] == 0x44 and g[0]["throttle_reasons"] == ["power_cap", "hw_thermal"]
+    assert g[0]["pcie_gen"] == 4 and g[0]["pcie_w"] == 16
+    assert g[1]["power"] is None and g[1]["fan"] is None          # N/A stays unknown
+    assert gw.parse_dmon("# gpu  rxpci  txpci \n# Idx   MB/s   MB/s \n    0    113      8 \n    1    123     23 \n") \
+        == {0: (113, 8), 1: (123, 23)}
+
+
+def test_events_and_api(gw):
+    gw.emit_event("model.loaded", "x", entity_type="model", entity_id="x")
+    rows = gw.telemetry_api("/_dash/events", "range=1h&type=model.*")["rows"]
+    assert rows[0]["message"] == "x"
+    assert gw.telemetry_api("/_dash/stats", "range=15m")["requests"]["total"] == 0
+    assert gw.telemetry_api("/_dash/telemetry", "")["counts"]["events"] == 1
+    assert gw.telemetry_api("/_dash/nope", "") is None
+
+
+class _MockOllama(BaseHTTPRequestHandler):
+    """Streams two NDJSON frames with a pause between them so TTFT and
+    generation time are distinguishable."""
+    delay = 0.15
+
+    def log_message(self, *a):
+        pass
+
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", 0) or 0)
+        body = json.loads(self.rfile.read(n) or b"{}")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/x-ndjson")
+        self.end_headers()
+        time.sleep(self.delay)                 # time to first token
+        self.wfile.write(json.dumps({"model": body["model"], "message": {"role": "assistant",
+                                     "content": "hi"}, "done": False}).encode() + b"\n")
+        self.wfile.flush()
+        time.sleep(self.delay)                 # generation
+        self.wfile.write(json.dumps({"model": body["model"], "message": {"role": "assistant",
+                                     "content": ""}, "done": True, "done_reason": "stop",
+                                     "prompt_eval_count": 12, "eval_count": 3}).encode() + b"\n")
+        self.wfile.flush()
+
+
+def _serve(handler):
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv
+
+
+def test_smart_path_records_measured_timings(gw):
+    up = _serve(_MockOllama)
+    gw.UPSTREAM = f"http://127.0.0.1:{up.server_port}"
+    gw._caps_cache["m"] = (None, frozenset({"completion"}))
+    front = _serve(gw.Handler)
+    try:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{front.server_port}/api/chat",
+            data=json.dumps({"model": "m", "messages": [{"role": "user", "content": "hi"}]}).encode(),
+            headers={"Content-Type": "application/json", "X-AgentCI-Run": "run-9",
+                     "X-AgentCI-Task": "TASK-1", "X-AgentCI-Stage": "builder",
+                     "X-AgentCI-Project": "demo"})
+        body = urllib.request.urlopen(req, timeout=10).read()
+        assert b'"done": true' in body
+        rows = gw.tel().requests()
+        assert len(rows) == 1
+        r = rows[0]
+        assert r["model"] == "m" and r["status"] == "ok" and r["route"] == "explicit"
+        assert r["in"] == 12 and r["out"] == 3 and r["ms"] >= 300
+        assert 100 <= r["ttft_ms"] < 300 and r["gen_ms"] >= 100 and r["queue_ms"] < 100
+        assert r["run_id"] == "run-9" and r["task_id"] == "TASK-1" and r["stage"] == "builder"
+        assert r["project"] == "demo" and r["ts_end"] > r["ts"]
+        st = gw.telemetry_api("/_dash/stats", "range=15m")
+        assert st["requests"]["ok"] == 1 and st["ttft_ms"]["n"] == 1
+        assert gw.telemetry_api("/_dash/requests", "run=run-9")["rows"][0]["task_id"] == "TASK-1"
+    finally:
+        front.shutdown()
+        up.shutdown()
+
+
+class _DeadOllama(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def do_POST(self):
+        self.send_response(500)
+        self.send_header("Content-Type", "application/json")
+        body = b'{"error":"boom"}'
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+def test_failed_request_is_recorded_with_events(gw):
+    up = _serve(_DeadOllama)
+    gw.UPSTREAM = f"http://127.0.0.1:{up.server_port}"
+    gw.FALLBACK_CHAIN[:] = []
+    gw._caps_cache["m"] = (None, frozenset({"completion"}))
+    front = _serve(gw.Handler)
+    try:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{front.server_port}/api/chat",
+            data=json.dumps({"model": "m", "messages": []}).encode(),
+            headers={"Content-Type": "application/json"})
+        with pytest.raises(urllib.error.HTTPError) as ei:
+            urllib.request.urlopen(req, timeout=10)
+        assert ei.value.code == 504
+        r = gw.tel().requests()[0]
+        assert r["status"] == "FAILED" and "boom" in r["error"]
+        types = [e["type"] for e in gw.tel().events()]
+        assert "request.failed" in types
+    finally:
+        front.shutdown()
+        up.shutdown()

@@ -1,0 +1,526 @@
+"""Persisted telemetry for the gateway: request records, GPU samples, events and
+model placements, in one SQLite file beside gateway.py.
+
+Everything the dashboard shows over a time range is computed from here, so a
+restart no longer empties the picture. Rows are measured, never estimated: a
+field the gateway could not observe is stored as NULL and rendered as unknown.
+
+    python3 -m pytest tests/test_telemetry.py -q
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import sqlite3
+import threading
+import time
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS requests(
+  id INTEGER PRIMARY KEY,
+  ts REAL NOT NULL, ts_end REAL, kind TEXT NOT NULL, rid INTEGER, path TEXT,
+  source TEXT, client TEXT, requested TEXT, model TEXT, route TEXT,
+  fallback INTEGER, status TEXT,
+  queue_ms INTEGER, ttft_ms INTEGER, gen_ms INTEGER, ms INTEGER,
+  tin INTEGER, tout INTEGER, ctx INTEGER, cap INTEGER,
+  done_reason TEXT, cap_kind TEXT, flags TEXT,
+  run_id TEXT, task_id TEXT, stage TEXT, project TEXT,
+  doc TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS requests_ts ON requests(ts);
+CREATE INDEX IF NOT EXISTS requests_model ON requests(model, ts);
+CREATE INDEX IF NOT EXISTS requests_run ON requests(run_id, task_id);
+
+CREATE TABLE IF NOT EXISTS gpu_samples(
+  t INTEGER NOT NULL, gpu INTEGER NOT NULL,
+  used INTEGER, total INTEGER, util INTEGER, temp INTEGER, power REAL, plimit REAL,
+  sm INTEGER, mem INTEGER, fan INTEGER, throttle INTEGER, pcie_gen INTEGER, pcie_w INTEGER,
+  rx INTEGER, tx INTEGER,
+  PRIMARY KEY(t, gpu));
+
+CREATE TABLE IF NOT EXISTS events(
+  id INTEGER PRIMARY KEY,
+  ts REAL NOT NULL, type TEXT NOT NULL, severity TEXT NOT NULL, source TEXT,
+  entity_type TEXT, entity_id TEXT, message TEXT NOT NULL, meta TEXT,
+  correlation_id TEXT);
+CREATE INDEX IF NOT EXISTS events_ts ON events(ts);
+CREATE INDEX IF NOT EXISTS events_type ON events(type, ts);
+
+CREATE TABLE IF NOT EXISTS placements(
+  id INTEGER PRIMARY KEY,
+  ts REAL NOT NULL, model TEXT, digest TEXT NOT NULL, gpu INTEGER NOT NULL,
+  model_mib REAL, kv_mib REAL, compute_mib REAL);
+CREATE INDEX IF NOT EXISTS placements_model ON placements(model, ts);
+"""
+
+RANGES = {"15m": 900, "1h": 3600, "6h": 21600, "24h": 86400, "7d": 604800}
+#: bucket width (seconds) per range for series
+STEPS = {"15m": 30, "1h": 60, "6h": 300, "24h": 900, "7d": 3600}
+GPU_KEEP_SECONDS = 8 * 86400
+REQUEST_KEEP_SECONDS = 90 * 86400
+EVENT_KEEP_SECONDS = 90 * 86400
+
+#: nvidia-smi clocks_event_reasons bitmask
+THROTTLE_BITS = {
+    0x1: "idle", 0x2: "app_clocks", 0x4: "power_cap", 0x8: "hw_slowdown",
+    0x10: "sync_boost", 0x20: "sw_thermal", 0x40: "hw_thermal", 0x80: "power_brake",
+    0x100: "display_clocks",
+}
+
+
+def throttle_reasons(mask):
+    if mask is None:
+        return None
+    return [name for bit, name in THROTTLE_BITS.items() if mask & bit]
+
+
+def percentile(values, p):
+    """Linear-interpolated percentile of a list; None for an empty list."""
+    vals = sorted(v for v in values if v is not None)
+    if not vals:
+        return None
+    if len(vals) == 1:
+        return vals[0]
+    k = (len(vals) - 1) * p / 100.0
+    lo, hi = int(k), min(int(k) + 1, len(vals) - 1)
+    return vals[lo] + (vals[hi] - vals[lo]) * (k - lo)
+
+
+def range_seconds(name, default=3600):
+    return RANGES.get(name or "", default)
+
+
+def range_step(name):
+    return STEPS.get(name or "", 60)
+
+
+class Store:
+    def __init__(self, path):
+        self.path = path
+        self._lock = threading.Lock()
+        self._db = sqlite3.connect(path, check_same_thread=False, timeout=10)
+        self._db.row_factory = sqlite3.Row
+        with self._lock:
+            self._db.execute("PRAGMA journal_mode=WAL")
+            self._db.execute("PRAGMA synchronous=NORMAL")
+            self._db.executescript(SCHEMA)
+        self._last_prune = 0.0
+
+    # ------------------------------------------------------------- requests
+    def add_request(self, doc, kind="smart"):
+        """doc is the dashboard row (kept verbatim in `doc`); indexed columns are
+        pulled out of it. Returns the row id."""
+        cols = {
+            "ts": doc.get("ts") or time.time(), "ts_end": doc.get("ts_end"),
+            "kind": kind, "rid": doc.get("id"), "path": doc.get("path"),
+            "source": doc.get("source"), "client": doc.get("client"),
+            "requested": doc.get("requested"), "model": doc.get("model"),
+            "route": doc.get("route"), "fallback": 1 if doc.get("fallback") else 0,
+            "status": doc.get("status"),
+            "queue_ms": doc.get("queue_ms"), "ttft_ms": doc.get("ttft_ms"),
+            "gen_ms": doc.get("gen_ms"), "ms": doc.get("ms"),
+            "tin": doc.get("in"), "tout": doc.get("out"), "ctx": doc.get("ctx"),
+            "cap": doc.get("cap"), "done_reason": doc.get("done_reason"),
+            "cap_kind": doc.get("cap_kind"),
+            "flags": ",".join(doc.get("flags") or []) or None,
+            "run_id": doc.get("run_id"), "task_id": doc.get("task_id"),
+            "stage": doc.get("stage"), "project": doc.get("project"),
+            "doc": json.dumps(doc, default=str),
+        }
+        keys = list(cols)
+        with self._lock:
+            cur = self._db.execute(
+                "INSERT INTO requests(%s) VALUES(%s)" % (",".join(keys), ",".join("?" * len(keys))),
+                [cols[k] for k in keys])
+            self._db.commit()
+            rowid = cur.lastrowid
+        self._maybe_prune()
+        return rowid
+
+    def recent(self, n=60, kind="smart"):
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT doc FROM requests WHERE kind=? ORDER BY ts DESC LIMIT ?", (kind, n)).fetchall()
+        return [json.loads(r["doc"]) for r in rows]
+
+    def requests(self, since=None, until=None, kind=None, model=None, source=None,
+                 status=None, route=None, run_id=None, task_id=None, q=None,
+                 limit=200, offset=0):
+        """Filtered request rows (newest first) for the Activity history."""
+        where, args = [], []
+        if since is not None:
+            where.append("ts >= ?"); args.append(since)
+        if until is not None:
+            where.append("ts < ?"); args.append(until)
+        for col, val in (("kind", kind), ("model", model), ("source", source),
+                         ("status", status), ("route", route),
+                         ("run_id", run_id), ("task_id", task_id)):
+            if val:
+                where.append(f"{col} = ?"); args.append(val)
+        if q:
+            like = f"%{q}%"
+            where.append("(requested LIKE ? OR model LIKE ? OR source LIKE ? OR client LIKE ? "
+                         "OR CAST(rid AS TEXT) = ? OR task_id LIKE ? OR run_id LIKE ?)")
+            args += [like, like, like, like, q, like, like]
+        sql = "SELECT id, doc FROM requests"
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        sql += " ORDER BY ts DESC LIMIT ? OFFSET ?"
+        args += [int(limit), int(offset)]
+        with self._lock:
+            rows = self._db.execute(sql, args).fetchall()
+        out = []
+        for r in rows:
+            d = json.loads(r["doc"])
+            d["_id"] = r["id"]
+            out.append(d)
+        return out
+
+    def request(self, row_id):
+        with self._lock:
+            r = self._db.execute("SELECT id, doc FROM requests WHERE id=?", (row_id,)).fetchone()
+        if not r:
+            return None
+        d = json.loads(r["doc"])
+        d["_id"] = r["id"]
+        return d
+
+    def stats(self, since, until=None, step=60):
+        """Everything a time-ranged Overview/Activity header needs, computed from
+        the rows in [since, until)."""
+        until = until or time.time()
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT ts, kind, model, source, route, fallback, status, queue_ms, ttft_ms, "
+                "gen_ms, ms, tin, tout, cap_kind, flags FROM requests WHERE ts >= ? AND ts < ?",
+                (since, until)).fetchall()
+        smart = [r for r in rows if r["kind"] == "smart"]
+        passthrough = [r for r in rows if r["kind"] == "passthrough"]
+        ok = [r for r in smart if r["status"] == "ok"]
+
+        def dist(vals):
+            vals = [v for v in vals if v is not None]
+            if not vals:
+                return {"p50": None, "p95": None, "p99": None, "avg": None, "max": None, "n": 0}
+            return {"p50": round(percentile(vals, 50)), "p95": round(percentile(vals, 95)),
+                    "p99": round(percentile(vals, 99)), "avg": round(sum(vals) / len(vals)),
+                    "max": max(vals), "n": len(vals)}
+
+        counts = {"total": len(smart), "ok": len(ok),
+                  "failed": sum(1 for r in smart if r["status"] == "FAILED"),
+                  "aborted": sum(1 for r in smart if r["status"] == "aborted"),
+                  "drop": sum(1 for r in smart if r["status"] == "drop"),
+                  "fallback": sum(1 for r in smart if r["fallback"]),
+                  "capped": sum(1 for r in smart if r["cap_kind"]),
+                  "empty": sum(1 for r in smart if r["flags"] and "empty" in r["flags"].split(",")),
+                  "passthrough": len(passthrough)}
+        routing = {}
+        for r in smart:
+            routing[r["route"] or "unknown"] = routing.get(r["route"] or "unknown", 0) + 1
+        tin = sum(r["tin"] or 0 for r in smart)
+        tout = sum(r["tout"] or 0 for r in smart)
+        span_min = max((until - since) / 60.0, 1e-9)
+
+        # series: one bucket per `step` seconds, oldest first
+        n_buckets = max(1, int((until - since) // step) + 1)
+        buckets = [{"t": int(since + i * step), "req": 0, "in": 0, "out": 0, "failed": 0,
+                    "fallback": 0, "passthrough": 0, "_ms": []} for i in range(n_buckets)]
+        for r in rows:
+            i = int((r["ts"] - since) // step)
+            if 0 <= i < n_buckets:
+                b = buckets[i]
+                if r["kind"] == "passthrough":
+                    b["passthrough"] += 1
+                    continue
+                b["req"] += 1
+                b["in"] += r["tin"] or 0
+                b["out"] += r["tout"] or 0
+                if r["status"] in ("FAILED", "aborted", "drop"):
+                    b["failed"] += 1
+                if r["fallback"]:
+                    b["fallback"] += 1
+                if r["ms"] is not None and r["status"] == "ok":
+                    b["_ms"].append(r["ms"])
+        for b in buckets:
+            ms = b.pop("_ms")
+            b["p95_ms"] = round(percentile(ms, 95)) if ms else None
+
+        by_model = {}
+        for r in smart:
+            m = by_model.setdefault(r["model"] or "?", {"model": r["model"] or "?", "req": 0, "ok": 0,
+                                                       "in": 0, "out": 0, "fallback": 0, "capped": 0,
+                                                       "failed": 0, "_ms": [], "_ttft": [], "_gen": [],
+                                                       "_queue": []})
+            m["req"] += 1
+            m["in"] += r["tin"] or 0
+            m["out"] += r["tout"] or 0
+            m["fallback"] += 1 if r["fallback"] else 0
+            m["capped"] += 1 if r["cap_kind"] else 0
+            if r["status"] == "ok":
+                m["ok"] += 1
+                m["_ms"].append(r["ms"])
+                m["_ttft"].append(r["ttft_ms"])
+                m["_gen"].append(r["gen_ms"])
+            else:
+                m["failed"] += 1
+            m["_queue"].append(r["queue_ms"])
+        models = []
+        for m in by_model.values():
+            ms, tt, gen, qu = m.pop("_ms"), m.pop("_ttft"), m.pop("_gen"), m.pop("_queue")
+            m["p50_ms"] = round(percentile(ms, 50)) if any(v is not None for v in ms) else None
+            m["p95_ms"] = round(percentile(ms, 95)) if any(v is not None for v in ms) else None
+            m["ttft_p50_ms"] = round(percentile(tt, 50)) if any(v is not None for v in tt) else None
+            m["queue_p95_ms"] = round(percentile(qu, 95)) if any(v is not None for v in qu) else None
+            gen_s = sum(g for g in gen if g) / 1000.0
+            m["tok_s"] = round(m["out"] / gen_s, 1) if gen_s > 0 else None
+            m["share"] = round(100.0 * m["req"] / len(smart), 1) if smart else 0
+            models.append(m)
+        models.sort(key=lambda m: m["req"], reverse=True)
+
+        by_source = {}
+        for r in smart:
+            s = by_source.setdefault(r["source"] or "?", {"source": r["source"] or "?", "req": 0,
+                                                         "in": 0, "out": 0})
+            s["req"] += 1
+            s["in"] += r["tin"] or 0
+            s["out"] += r["tout"] or 0
+
+        gen_total_s = sum((r["gen_ms"] or 0) for r in ok) / 1000.0
+        return {
+            "since": since, "until": until, "step": step,
+            "requests": counts,
+            "latency_ms": dist([r["ms"] for r in ok]),
+            "ttft_ms": dist([r["ttft_ms"] for r in ok]),
+            "queue_ms": dist([r["queue_ms"] for r in smart]),
+            "gen_ms": dist([r["gen_ms"] for r in ok]),
+            "tokens": {"in": tin, "out": tout,
+                       "out_per_s": round(tout / gen_total_s, 1) if gen_total_s > 0 else None},
+            "rate": {"req_per_min": round(len(smart) / span_min, 2),
+                     "in_per_min": round(tin / span_min), "out_per_min": round(tout / span_min)},
+            "routing": routing,
+            "series": buckets,
+            "by_model": models,
+            "by_source": sorted(by_source.values(), key=lambda s: s["req"], reverse=True),
+        }
+
+    # ------------------------------------------------------------------ gpu
+    def add_gpu_sample(self, t, gpus):
+        """gpus: list of dicts from gateway.get_gpu (index, used, total, util, temp,
+        power, plimit, sm, mem, fan, throttle, pcie_gen, pcie_w, rx, tx)."""
+        rows = [(int(t), g["index"], g.get("used"), g.get("total"), g.get("util"), g.get("temp"),
+                 g.get("power"), g.get("plimit"), g.get("sm"), g.get("mem"), g.get("fan"),
+                 g.get("throttle"), g.get("pcie_gen"), g.get("pcie_w"), g.get("rx"), g.get("tx"))
+                for g in gpus]
+        with self._lock:
+            self._db.executemany(
+                "INSERT OR REPLACE INTO gpu_samples(t,gpu,used,total,util,temp,power,plimit,sm,mem,"
+                "fan,throttle,pcie_gen,pcie_w,rx,tx) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+            self._db.commit()
+        self._maybe_prune()
+
+    def gpu_series(self, since, until=None, step=60):
+        """Per GPU: averaged buckets of `step` seconds (max for memory, so a
+        short spike is not smoothed away), oldest first."""
+        until = until or time.time()
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT (t / ?) * ? AS b, gpu, MAX(used) used, MAX(total) total, AVG(util) util, "
+                "MAX(temp) temp, AVG(power) power, MAX(plimit) plimit, AVG(sm) sm, AVG(fan) fan, "
+                "MAX(throttle) throttle, AVG(rx) rx, AVG(tx) tx, COUNT(*) n "
+                "FROM gpu_samples WHERE t >= ? AND t < ? GROUP BY b, gpu ORDER BY b",
+                (step, step, int(since), int(until))).fetchall()
+        out = {}
+        for r in rows:
+            out.setdefault(r["gpu"], []).append({
+                "t": r["b"], "used": r["used"], "total": r["total"],
+                "util": round(r["util"]) if r["util"] is not None else None,
+                "temp": r["temp"], "power": round(r["power"], 1) if r["power"] is not None else None,
+                "plimit": r["plimit"], "sm": round(r["sm"]) if r["sm"] is not None else None,
+                "fan": round(r["fan"]) if r["fan"] is not None else None,
+                "throttle": r["throttle"],
+                "rx": round(r["rx"]) if r["rx"] is not None else None,
+                "tx": round(r["tx"]) if r["tx"] is not None else None, "n": r["n"]})
+        return [{"gpu": g, "points": pts} for g, pts in sorted(out.items())]
+
+    def gpu_summary(self, since, until=None):
+        """Active-time ratio and VRAM-hours per GPU over the range (GW-GPU-023/024)."""
+        until = until or time.time()
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT gpu, COUNT(*) n, SUM(CASE WHEN util >= 5 THEN 1 ELSE 0 END) active, "
+                "AVG(used) used, AVG(util) util, AVG(power) power, MAX(temp) temp_max, "
+                "SUM(CASE WHEN util < 5 AND used > total * 0.3 THEN 1 ELSE 0 END) idle_alloc "
+                "FROM gpu_samples WHERE t >= ? AND t < ? GROUP BY gpu", (int(since), int(until))).fetchall()
+        out = []
+        for r in rows:
+            n = r["n"] or 0
+            hours = n * 5 / 3600.0            # samples are 5 s apart
+            out.append({"gpu": r["gpu"], "samples": n,
+                        "active_ratio": round(r["active"] / n, 3) if n else None,
+                        "idle_alloc_ratio": round(r["idle_alloc"] / n, 3) if n else None,
+                        "vram_hours_gib": round((r["used"] or 0) / 1024.0 * hours, 2),
+                        "avg_util": round(r["util"]) if r["util"] is not None else None,
+                        "avg_power": round(r["power"], 1) if r["power"] is not None else None,
+                        "temp_max": r["temp_max"],
+                        "energy_wh": round((r["power"] or 0) * hours, 1)})
+        return out
+
+    # --------------------------------------------------------------- events
+    def add_event(self, type, message, severity="info", source="gateway", entity_type=None,
+                  entity_id=None, meta=None, correlation_id=None, ts=None):
+        with self._lock:
+            cur = self._db.execute(
+                "INSERT INTO events(ts,type,severity,source,entity_type,entity_id,message,meta,"
+                "correlation_id) VALUES(?,?,?,?,?,?,?,?,?)",
+                (ts or time.time(), type, severity, source, entity_type,
+                 str(entity_id) if entity_id is not None else None, message,
+                 json.dumps(meta, default=str) if meta is not None else None,
+                 str(correlation_id) if correlation_id is not None else None))
+            self._db.commit()
+            return cur.lastrowid
+
+    def events(self, since=None, until=None, type=None, severity=None, entity_type=None,
+               entity_id=None, correlation_id=None, limit=200):
+        where, args = [], []
+        if since is not None:
+            where.append("ts >= ?"); args.append(since)
+        if until is not None:
+            where.append("ts < ?"); args.append(until)
+        for col, val in (("type", type), ("severity", severity), ("entity_type", entity_type),
+                         ("entity_id", entity_id), ("correlation_id", correlation_id)):
+            if val:
+                if col == "type" and val.endswith("*"):
+                    where.append("type LIKE ?"); args.append(val[:-1] + "%")
+                else:
+                    where.append(f"{col} = ?"); args.append(str(val))
+        sql = "SELECT * FROM events"
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        sql += " ORDER BY ts DESC LIMIT ?"
+        args.append(int(limit))
+        with self._lock:
+            rows = self._db.execute(sql, args).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["meta"] = json.loads(d["meta"]) if d["meta"] else None
+            out.append(d)
+        return out
+
+    # ----------------------------------------------------------- placements
+    def add_placement(self, digest, gpu, model=None, model_mib=None, kv_mib=None,
+                      compute_mib=None, ts=None):
+        with self._lock:
+            self._db.execute(
+                "INSERT INTO placements(ts,model,digest,gpu,model_mib,kv_mib,compute_mib) "
+                "VALUES(?,?,?,?,?,?,?)",
+                (ts or time.time(), model, digest, gpu, model_mib, kv_mib, compute_mib))
+            self._db.commit()
+
+    def placements(self):
+        """The latest load of every digest: {digest: {model, ts, gpus: {gpu: {...}}}}."""
+        # a load is the run of rows from one "using llama-server" line; the parser
+        # stamps every row of a load with the SAME ts, so the latest load is the
+        # rows at MAX(ts) per digest.
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT p.* FROM placements p JOIN (SELECT digest, MAX(ts) mts FROM placements "
+                "GROUP BY digest) m ON p.digest = m.digest AND p.ts = m.mts "
+                "ORDER BY p.id").fetchall()
+        out = {}
+        for r in rows:
+            d = out.setdefault(r["digest"], {"digest": r["digest"], "model": r["model"],
+                                             "ts": r["ts"], "gpus": {}})
+            if r["model"]:
+                d["model"] = r["model"]
+            g = d["gpus"].setdefault(r["gpu"], {"model_mib": 0.0, "kv_mib": 0.0, "compute_mib": 0.0})
+            for k in ("model_mib", "kv_mib", "compute_mib"):
+                if r[k] is not None:
+                    g[k] = max(g[k], r[k])
+        return out
+
+    # ------------------------------------------------------------- upkeep
+    def _maybe_prune(self):
+        now = time.time()
+        if now - self._last_prune < 3600:
+            return
+        self._last_prune = now
+        with self._lock:
+            self._db.execute("DELETE FROM gpu_samples WHERE t < ?", (int(now - GPU_KEEP_SECONDS),))
+            self._db.execute("DELETE FROM requests WHERE ts < ?", (now - REQUEST_KEEP_SECONDS,))
+            self._db.execute("DELETE FROM events WHERE ts < ?", (now - EVENT_KEEP_SECONDS,))
+            self._db.commit()
+
+    def counts(self):
+        with self._lock:
+            return {t: self._db.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+                    for t in ("requests", "gpu_samples", "events", "placements")}
+
+    def close(self):
+        with self._lock:
+            self._db.close()
+
+
+# ------------------------------------------------------------ journal parser
+_RE_LOAD = re.compile(r'msg="using llama-server for model" model=(\S*sha256-([0-9a-f]{64}))')
+_RE_BUF = re.compile(r'CUDA(\d+) (model|KV|compute) buffer size\s*=\s*([0-9.]+) MiB')
+
+
+class JournalParser:
+    """Turns the Ollama service journal into placement rows: the load line names
+    the GGUF blob, and the llama.cpp buffer lines that follow say how many MiB of
+    it (and of its KV cache) landed on each CUDA device."""
+
+    def __init__(self, store, name_for_digest, on_event=None):
+        self.store = store
+        self.name_for_digest = name_for_digest
+        self.on_event = on_event
+        self.digest = None
+        self.model = None
+        self.seen = {}
+        self.load_ts = None
+
+    def feed(self, line, ts=None):
+        m = _RE_LOAD.search(line)
+        if m:
+            self.digest = m.group(2)
+            self.model = self.name_for_digest(self.digest)
+            self.seen = {}
+            self.load_ts = ts or time.time()
+            return "load"
+        if not self.digest:
+            return None
+        m = _RE_BUF.search(line)
+        if not m:
+            return None
+        gpu, kind, mib = int(m.group(1)), m.group(2), float(m.group(3))
+        col = {"model": "model_mib", "KV": "kv_mib", "compute": "compute_mib"}[kind]
+        self.store.add_placement(self.digest, gpu, model=self.model, ts=self.load_ts, **{col: mib})
+        first = gpu not in self.seen
+        self.seen[gpu] = True
+        if first and kind == "model" and self.on_event:
+            self.on_event(self.model or self.digest[:12], gpu, mib)
+        return kind
+
+
+def manifest_digests(models_dir):
+    """{gguf blob digest: 'name:tag'} from the manifests Ollama keeps on disk."""
+    out = {}
+    root = os.path.join(models_dir, "manifests")
+    for dirpath, _dirs, files in os.walk(root):
+        for fn in files:
+            path = os.path.join(dirpath, fn)
+            try:
+                with open(path, encoding="utf-8") as fh:
+                    man = json.load(fh)
+            except Exception:
+                continue
+            rel = os.path.relpath(dirpath, root).split(os.sep)
+            # registry.ollama.ai/library/<name>/<tag>  ->  name:tag
+            name = "/".join(rel[2:]) if len(rel) >= 3 and rel[1] == "library" else "/".join(rel)
+            for layer in man.get("layers") or []:
+                if layer.get("mediaType", "").endswith(".model"):
+                    dg = (layer.get("digest") or "").split(":")[-1]
+                    if dg:
+                        out[dg] = f"{name}:{fn}"
+    return out

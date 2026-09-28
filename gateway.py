@@ -34,6 +34,8 @@ import urllib.request
 import urllib.error
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import telemetry  # noqa: E402  (sibling module: the persisted request/GPU/event store)
 from datetime import date, datetime, timedelta, timezone
 
 # ------------------------------ CONFIG ---------------------------------------
@@ -288,7 +290,7 @@ def agentci_project_states(ttl=5.0):
     return out
 COMPAT_PORTS = [11500]       # also answer on the old port(s) so any client still pointed at
                              # :11500 (e.g. Cline's Plan-mode config) keeps working with no change
-UPSTREAM = "http://127.0.0.1:11435"          # real Ollama (moved off :11434 to sit behind us)
+UPSTREAM = os.environ.get("GATEWAY_UPSTREAM", "http://127.0.0.1:11435")   # real Ollama (moved off :11434 to sit behind us)
 
 CTX_BUCKETS = [4096, 8192, 16384, 32768, 65536]
 CTX_CAP = 65536          # agentic clients (Cline) pack huge prompts; don't truncate them
@@ -378,6 +380,12 @@ LOG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "gateway.log
 USAGE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "usage.json")
 CONTROL_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "control.json")
 NOTES_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "notes.json")
+TELEMETRY_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "telemetry.db")
+OLLAMA_MODELS_DIR = os.environ.get("OLLAMA_MODELS", os.path.expanduser("~/.ollama/models"))
+OLLAMA_UNIT = os.environ.get("OLLAMA_UNIT", "ollama.service")   # journal to follow for loads
+#: correlation headers agent-ci stamps on every call (GW-TEL-004)
+CORRELATION_HEADERS = {"X-AgentCI-Run": "run_id", "X-AgentCI-Task": "task_id",
+                       "X-AgentCI-Stage": "stage", "X-AgentCI-Project": "project"}
 LIBRARY_TTL = 3600      # ollama.com catalog cache (manual refresh forces re-fetch)
 
 # GPU history: one sample every GPU_SAMPLE_EVERY seconds, kept in memory for the
@@ -430,9 +438,37 @@ def log(*a):
             pass
 
 
+_tel = {"store": None}
+_tel_lock = threading.Lock()
+
+
+def tel():
+    """The persisted telemetry store (GW-TEL-001..003), opened on first use so a
+    test can point TELEMETRY_FILE elsewhere before touching it."""
+    with _tel_lock:
+        if _tel["store"] is None:
+            _tel["store"] = telemetry.Store(TELEMETRY_FILE)
+        return _tel["store"]
+
+
+def emit_event(type, message, severity="info", entity_type=None, entity_id=None,
+               meta=None, correlation_id=None, source="gateway"):
+    """One persisted event (GW-EVT-001) plus the usual log line. Never raises."""
+    try:
+        tel().add_event(type, message, severity=severity, source=source,
+                        entity_type=entity_type, entity_id=entity_id, meta=meta,
+                        correlation_id=correlation_id)
+    except Exception as e:
+        print(f"[telemetry] event not stored: {e!r}", file=sys.stderr)
+
+
 def record(entry):
     with _recent_lock:
         _recent.appendleft(entry)
+    try:
+        tel().add_request(entry, kind="smart")
+    except Exception as e:
+        print(f"[telemetry] request not stored: {e!r}", file=sys.stderr)
 
 
 def record_proxy(entry):
@@ -443,6 +479,10 @@ def record_proxy(entry):
     with _proxy_lock:
         _proxy.appendleft(entry)
     _stats["proxied"] += 1
+    try:
+        tel().add_request(entry, kind="passthrough")
+    except Exception as e:
+        print(f"[telemetry] passthrough not stored: {e!r}", file=sys.stderr)
 
 
 def load_usage():
@@ -679,10 +719,27 @@ def inflight_start(path, model, ptok, streaming, cap=0, source="", ua="", client
                                              if STALL_EXTRA_PER_TOK else 0)
         _inflight[rid] = {"id": rid, "path": path, "model": model, "tokens": ptok,
                           "stream": streaming, "phase": "queued", "start": now,
+                          "queued_at": now, "run_at": None, "wall": time.time(),
                           "last": now, "first_byte": None, "out": 0, "cap": cap,
                           "stall_limit": stall_limit,
                           "source": source, "ua": ua, "client": client}
     return rid
+
+
+def inflight_timings(rid):
+    """queue / TTFT / generation milliseconds for a request, from the tracker
+    (None where the phase never happened)."""
+    now = time.monotonic()
+    with _inflight_lock:
+        r = _inflight.get(rid)
+        if not r:
+            return {"queue_ms": None, "ttft_ms": None, "gen_ms": None}
+        queue = (r["run_at"] - r["queued_at"]) if r.get("run_at") else None
+        ttft = (r["first_byte"] - r["start"]) if r.get("first_byte") else None
+        gen = (now - r["first_byte"]) if r.get("first_byte") else None
+    return {"queue_ms": int(queue * 1000) if queue is not None else None,
+            "ttft_ms": int(ttft * 1000) if ttft is not None else None,
+            "gen_ms": int(gen * 1000) if gen is not None else None}
 
 
 def inflight_update(rid, **kw):
@@ -721,9 +778,11 @@ def inflight_snapshot():
             ttfb = (r["first_byte"] - r["start"]) if r["first_byte"] else None
             gen_s = (now - r["first_byte"]) if r["first_byte"] else 0
             tps = round(r["out"] / gen_s, 1) if gen_s > 0.5 and r["out"] else 0
+            queued = ((r["run_at"] if r.get("run_at") else now) - r["queued_at"])
             out.append({"id": r["id"], "path": r["path"], "model": r["model"],
                         "tokens": r["tokens"], "stream": r["stream"], "phase": r["phase"],
                         "elapsed_ms": int(elapsed * 1000), "stall_ms": int(stall * 1000),
+                        "queue_ms": int(queued * 1000), "started": r.get("wall"),
                         "ttfb_ms": int(ttfb * 1000) if ttfb is not None else None,
                         "out": r["out"], "tps": tps, "cap": r.get("cap", 0),
                         "aborted": r.get("aborted"),
@@ -780,6 +839,10 @@ def watchdog():
                     pass
                 _stats["errors"] += 1
                 log(f"[watchdog] aborted #{rid} {model} — {reason} (elapsed {elapsed}s)")
+                emit_event("request.aborted", f"watchdog aborted #{rid} {model}: {reason}",
+                           severity="warning", entity_type="request", entity_id=rid,
+                           meta={"model": model, "reason": reason, "elapsed_s": elapsed},
+                           correlation_id=rid)
         except Exception:
             pass
 
@@ -1295,6 +1358,10 @@ def policy_review_response(nat, payload, policy, fetch, model=""):
         events.append(ev)
         _policy_events.append(ev)
         log(f"  [VETO] {model} round {round_no + 1}: " + " | ".join(f"{n}: {r}" for n, _, r in refused))
+        emit_event("policy.veto", f"{task}: {model} round {round_no + 1} refused "
+                   + ", ".join(n for n, _, _ in refused),
+                   severity="warning", entity_type="task", entity_id=task,
+                   meta={"model": model, "refused": ev["refused"]}, source="policy")
         if round_no >= max_vetoes:
             break
         # answer the model ourselves: the refused actions "returned" a validator error
@@ -1516,30 +1583,69 @@ def upstream_json(path, timeout=5):
         return {"error": str(e)}
 
 
-def get_gpu():
-    out = sh(["nvidia-smi",
-              "--query-gpu=index,name,memory.total,memory.used,memory.free,"
-              "utilization.gpu,temperature.gpu,power.draw",
-              "--format=csv,noheader,nounits"], timeout=6)
+GPU_QUERY = ("index,name,memory.total,memory.used,memory.free,utilization.gpu,temperature.gpu,"
+             "power.draw,power.limit,clocks.sm,clocks.mem,fan.speed,clocks_event_reasons.active,"
+             "pcie.link.gen.current,pcie.link.width.current")
+
+
+def _num(v, cast=int):
+    try:
+        return cast(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def parse_gpu_csv(out):
+    """Rows of `nvidia-smi --query-gpu=GPU_QUERY --format=csv,noheader,nounits`.
+    Every field nvidia-smi could not report (N/A) is None, never a guess."""
     gpus = []
     for line in out.strip().splitlines():
         parts = [p.strip() for p in line.split(",")]
-        if len(parts) >= 6:
-            try:
-                g = {"index": int(parts[0]), "name": parts[1],
-                     "total": int(parts[2]), "used": int(parts[3]),
-                     "free": int(parts[4]), "util": int(parts[5])}
-            except ValueError:
-                continue
-            try:
-                g["temp"] = int(parts[6]) if len(parts) > 6 else None
-            except ValueError:
-                g["temp"] = None
-            try:
-                g["power"] = float(parts[7]) if len(parts) > 7 else None
-            except ValueError:
-                g["power"] = None
-            gpus.append(g)
+        if len(parts) < 6:
+            continue
+        idx = _num(parts[0])
+        if idx is None:
+            continue
+        g = {"index": idx, "name": parts[1], "total": _num(parts[2]), "used": _num(parts[3]),
+             "free": _num(parts[4]), "util": _num(parts[5])}
+        g["temp"] = _num(parts[6]) if len(parts) > 6 else None
+        g["power"] = _num(parts[7], float) if len(parts) > 7 else None
+        g["plimit"] = _num(parts[8], float) if len(parts) > 8 else None
+        g["sm"] = _num(parts[9]) if len(parts) > 9 else None
+        g["mem"] = _num(parts[10]) if len(parts) > 10 else None
+        g["fan"] = _num(parts[11]) if len(parts) > 11 else None
+        try:
+            g["throttle"] = int(parts[12], 16) if len(parts) > 12 and parts[12].startswith("0x") else None
+        except ValueError:
+            g["throttle"] = None
+        g["throttle_reasons"] = telemetry.throttle_reasons(g["throttle"])
+        g["pcie_gen"] = _num(parts[13]) if len(parts) > 13 else None
+        g["pcie_w"] = _num(parts[14]) if len(parts) > 14 else None
+        gpus.append(g)
+    return gpus
+
+
+def parse_dmon(out):
+    """{gpu index: (rx MB/s, tx MB/s)} from one `nvidia-smi dmon -s t -c 1` sample."""
+    res = {}
+    for line in out.splitlines():
+        if line.startswith("#"):
+            continue
+        parts = line.split()
+        if len(parts) >= 3:
+            idx = _num(parts[0])
+            if idx is not None:
+                res[idx] = (_num(parts[1]), _num(parts[2]))
+    return res
+
+
+def get_gpu():
+    gpus = parse_gpu_csv(sh(["nvidia-smi", "--query-gpu=" + GPU_QUERY,
+                             "--format=csv,noheader,nounits"], timeout=6))
+    if gpus:
+        pcie = parse_dmon(sh(["nvidia-smi", "dmon", "-s", "t", "-c", "1"], timeout=6))
+        for g in gpus:
+            g["rx"], g["tx"] = pcie.get(g["index"], (None, None))
     return gpus
 
 
@@ -1551,16 +1657,79 @@ def gpu_sampler():
         try:
             gpus = get_gpu()
             if gpus:
+                now = int(time.time())
                 with _gpu_hist_lock:
-                    _gpu_hist.append({"t": int(time.time()),
+                    _gpu_hist.append({"t": now,
                                       "g": [{"i": x["index"], "u": x["used"], "tot": x["total"],
                                              "util": x["util"], "temp": x.get("temp"),
                                              "p": x.get("power")} for x in gpus]})
                 with _cache_lock:
                     _cache["gpu"] = (time.time() + GPU_SAMPLE_EVERY + 1, gpus)
+                try:
+                    tel().add_gpu_sample(now, gpus)
+                except Exception as e:
+                    print(f"[telemetry] gpu sample not stored: {e!r}", file=sys.stderr)
         except Exception:
             pass
         time.sleep(GPU_SAMPLE_EVERY)
+
+
+_digest_names = {"at": 0.0, "map": {}}
+
+
+def model_name_for_digest(digest):
+    """name:tag for a GGUF blob digest, from the manifests on disk (re-read on a miss)."""
+    now = time.time()
+    if digest not in _digest_names["map"] and now - _digest_names["at"] > 5:
+        try:
+            _digest_names["map"] = telemetry.manifest_digests(OLLAMA_MODELS_DIR)
+        except Exception:
+            pass
+        _digest_names["at"] = now
+    return _digest_names["map"].get(digest)
+
+
+def _placement_event(model, gpu, mib):
+    emit_event("model.placed", f"{model}: {mib:.0f} MiB of weights on GPU {gpu}",
+               entity_type="model", entity_id=model, meta={"gpu": gpu, "model_mib": mib},
+               source="ollama")
+
+
+def journal_follower():
+    """Follow the Ollama service journal (GW-TEL-003): the only source on this host
+    of which GPU holds which model. Backfills the last 36 h once, then tails."""
+    parser = telemetry.JournalParser(tel(), model_name_for_digest, on_event=_placement_event)
+    try:
+        latest = max((p["ts"] for p in tel().placements().values()), default=0.0)
+    except Exception:
+        latest = 0.0
+    for args, follow in ((["--since", "-36h"], False), (["-f", "-n", "0"], True)):
+        try:
+            proc = subprocess.Popen(["journalctl", "-u", OLLAMA_UNIT, "-o", "short-unix", *args],
+                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        except Exception as e:
+            log(f"[journal] cannot follow {OLLAMA_UNIT}: {e!r}")
+            return
+        for line in proc.stdout:
+            try:
+                ts_s, _, msg = line.partition(" ")
+                ts = float(ts_s)
+            except ValueError:
+                ts, msg = None, line
+            if not follow and ts is not None and ts <= latest:
+                # already stored by an earlier run; still track the current load
+                if telemetry._RE_LOAD.search(msg):
+                    parser.digest = telemetry._RE_LOAD.search(msg).group(2)
+                    parser.model = model_name_for_digest(parser.digest)
+                    parser.seen = {}
+                    parser.load_ts = ts
+                continue
+            try:
+                parser.feed(msg, ts=ts)
+            except Exception as e:
+                print(f"[journal] {e!r}", file=sys.stderr)
+        if not follow:
+            proc.wait()
 
 
 def gpu_history_snapshot():
@@ -1684,6 +1853,8 @@ def do_switch(model):
                 timeout=600).read()
             _switch_state["state"] = "ready"
             caps = get_caps(model)
+            emit_event("model.switched", f"{model} loaded and serving the alias tags",
+                       entity_type="model", entity_id=model)
             log(f"[switch] {model} ready"
                 + (f" (caps: {', '.join(sorted(caps))})" if caps else ""))
             if caps is not None and "vision" not in caps:
@@ -1692,6 +1863,8 @@ def do_switch(model):
         except Exception as e:
             _switch_state["state"] = f"error: {e}"
             log(f"[switch] FAILED loading {model}: {e!r}")
+            emit_event("model.load_failed", f"{model}: {e!r}", severity="error",
+                       entity_type="model", entity_id=model)
         finally:
             with _cache_lock:
                 _cache.pop("loaded", None); _cache.pop("gpu", None)
@@ -1852,7 +2025,46 @@ def dash_data():
         "inflight": inflight_snapshot(),
         "recent": list(_recent),
         "proxy": list(_proxy),
+        "placements": cached("placements", 5, lambda: tel().placements()),
+        "events": cached("events", 3, lambda: tel().events(limit=25)),
     }
+
+
+def _range_bounds(q):
+    """(since, until, step) for a ?range= query (15m/1h/6h/24h/7d, default 1h)."""
+    name = (q.get("range") or ["1h"])[0]
+    until = time.time()
+    return until - telemetry.range_seconds(name), until, telemetry.range_step(name)
+
+
+def telemetry_api(path, query):
+    """GET /_dash/{stats,requests,request,events,gpu,placements,gpu_summary}."""
+    q = parse_qs(query)
+    one = lambda k, d=None: (q.get(k) or [d])[0]   # noqa: E731
+    since, until, step = _range_bounds(q)
+    if path == "/_dash/stats":
+        return tel().stats(since, until, step)
+    if path == "/_dash/requests":
+        return {"rows": tel().requests(
+            since=since, until=until, kind=one("kind"), model=one("model"), source=one("source"),
+            status=one("status"), route=one("route"), run_id=one("run"), task_id=one("task"),
+            q=one("q"), limit=min(int(one("limit", 200)), 2000), offset=int(one("offset", 0)))}
+    if path == "/_dash/request":
+        return tel().request(int(one("id", 0))) or {"error": "no such request"}
+    if path == "/_dash/events":
+        return {"rows": tel().events(
+            since=since, until=until, type=one("type"), severity=one("severity"),
+            entity_type=one("entity_type"), entity_id=one("entity_id"),
+            correlation_id=one("correlation"), limit=min(int(one("limit", 200)), 2000))}
+    if path == "/_dash/gpu":
+        return {"since": since, "until": until, "step": step,
+                "series": tel().gpu_series(since, until, step),
+                "summary": tel().gpu_summary(since, until)}
+    if path == "/_dash/placements":
+        return tel().placements()
+    if path == "/_dash/telemetry":
+        return {"file": TELEMETRY_FILE, "counts": tel().counts()}
+    return None
 
 
 # ------------------------------ HTTP handler ---------------------------------
@@ -1883,11 +2095,28 @@ class Handler(BaseHTTPRequestHandler):
             self._send_bytes(200, "text/html; charset=utf-8",
                              dashboard_page(), hdrs)
             return
+        if self.path.startswith("/ui/"):
+            got = ui_file(self.path.split("?", 1)[0][4:])
+            if got:
+                self._send_bytes(200, got[1], got[0], [("Cache-Control", "no-cache")])
+            else:
+                self._send_bytes(404, "text/plain", b"not found")
+            return
         if self.path.startswith("/_dash/") and not self._authorised():
             self._deny()
             return
         if self.path.split("?", 1)[0] == "/_dash/data":
             self._send_bytes(200, "application/json", json.dumps(dash_data()).encode())
+            return
+        if self.path.split("?", 1)[0] in ("/_dash/stats", "/_dash/requests", "/_dash/request",
+                                          "/_dash/events", "/_dash/gpu", "/_dash/placements",
+                                          "/_dash/telemetry"):
+            u = urlparse(self.path)
+            try:
+                body = telemetry_api(u.path, u.query)
+            except Exception as e:
+                body = {"error": str(e)}
+            self._send_bytes(200, "application/json", json.dumps(body, default=str).encode())
             return
         if self.path.startswith("/_dash/agentci"):
             # agent-ci runs its own read-only API next door; the gateway is the
@@ -2110,17 +2339,22 @@ class Handler(BaseHTTPRequestHandler):
         if action == "unload" and model in installed:
             sh(["ollama", "stop", model], timeout=15)
             log(f"[dash] unloaded {model}")
+            emit_event("model.unloaded", f"{model} unloaded from the dashboard",
+                       entity_type="model", entity_id=model)
             with _cache_lock:
                 _cache.pop("loaded", None); _cache.pop("gpu", None)
             self._send_bytes(200, "application/json", b'{"ok":true}')
         elif action == "switch" and model in installed:
             set_override(model)
             log(f"[dash] switch requested -> {model} (Cline tags now served by it)")
+            emit_event("routing.override", f"alias tags now served by {model}",
+                       entity_type="model", entity_id=model)
             threading.Thread(target=do_switch, args=(model,), daemon=True).start()
             self._send_bytes(200, "application/json", b'{"ok":true}')
         elif action == "use_default":
             set_override(None)
             log("[dash] model override cleared — back to alias defaults")
+            emit_event("routing.override_cleared", "alias tags back to their defaults")
             self._send_bytes(200, "application/json", b'{"ok":true}')
         elif action == "set_note" and model:
             note = str(body.get("note") or "").strip()[:500]
@@ -2137,6 +2371,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_bytes(409, "application/json", b'{"error":"a pull is already running"}')
             else:
                 log(f"[dash] pull requested: {model}")
+                emit_event("model.pull", f"pull requested: {model}", entity_type="model",
+                           entity_id=model)
                 threading.Thread(target=do_pull, args=(model,), daemon=True).start()
                 self._send_bytes(200, "application/json", b'{"ok":true}')
         elif action == "delete" and model in installed:
@@ -2160,6 +2396,8 @@ class Handler(BaseHTTPRequestHandler):
             with _cache_lock:
                 _cache.pop("installed", None); _cache.pop("loaded", None); _cache.pop("gpu", None)
             log(f"[dash] deleted model {model}")
+            emit_event("model.deleted", f"{model} deleted from disk", severity="warning",
+                       entity_type="model", entity_id=model)
             self._send_bytes(200, "application/json", b'{"ok":true}')
         elif action == "reset_usage":
             with _usage_lock:
@@ -2168,6 +2406,7 @@ class Handler(BaseHTTPRequestHandler):
                                "since": datetime.now().strftime("%Y-%m-%d")})
                 save_usage()
             log("[dash] usage/savings counters reset")
+            emit_event("usage.reset", "usage counters reset from the dashboard", severity="warning")
             self._send_bytes(200, "application/json", b'{"ok":true}')
         elif action == "clear_inflight":
             # Remove ONE tracker row (e.g. a leaked/orphaned "connecting…" entry).
@@ -2266,16 +2505,23 @@ class Handler(BaseHTTPRequestHandler):
 
         requested = body.get("model", "")
         model = normalize_model(requested)
+        # why THIS model: explicit tag, alias default, dashboard override, complexity
+        # rule, capability reroute or fallback (GW-ACT-013). One word, on every row.
+        route = "alias" if requested.strip() in MODEL_ALIASES else "explicit"
         # Dashboard model override: Cline keeps sending its alias tag unchanged;
         # if an override is active, serve those requests with the chosen model.
         ov = get_override()
         if ov and requested.strip() in MODEL_ALIASES:
             model = ov
+            route = "override"
         ptok = estimate_tokens(body)
         ctx = choose_ctx(ptok)
         streaming = body.get("stream", True) is not False
         if ENABLE_COMPLEXITY_ROUTING and ptok < COMPLEXITY_TOKEN_THRESHOLD and not body.get("tools"):
             model = COMPLEXITY_SMALL_MODEL
+            route = "complexity"
+        corr = {field: (self.headers.get(h) or "").strip()[:120] or None
+                for h, field in CORRELATION_HEADERS.items()}
 
         # --- capability-aware routing (transparent model switching) -------------------
         # If the chosen model can't serve THIS request (e.g. the task history carries
@@ -2290,6 +2536,10 @@ class Handler(BaseHTTPRequestHandler):
                 log(f"[caps] {model} lacks [{missing}] needed by this request -> serving {alt}")
                 _stats["rerouted"] += 1
                 why = missing
+                route = "capability"
+                emit_event("route.capability", f"{model} lacks [{missing}] -> serving {alt}",
+                           severity="info", entity_type="model", entity_id=model,
+                           meta={"missing": missing, "alt": alt})
                 model = alt
             else:
                 log(f"[caps] WARNING: no model in the chain supports [{missing}] — "
@@ -2352,6 +2602,10 @@ class Handler(BaseHTTPRequestHandler):
         _src = classify_source(_ua, _client, self.path, bool(body.get("tools")), requested)
         rid = inflight_start(self.path, model, ptok, streaming, eff_cap,
                              source=_src, ua=_ua[:160], client=_client)
+        _wall0 = time.time()
+        base_row = {"id": rid, "ts": _wall0, "path": self.path, "requested": requested,
+                    "tokens": ptok, "stream": streaming, "why": why,
+                    "source": _src, "ua": _ua[:160], "client": _client, **corr}
 
         # inflight_end() is guaranteed by the finally below. Without it, any exit path
         # that skips the explicit cleanup — a client disconnect while we send response
@@ -2359,7 +2613,7 @@ class Handler(BaseHTTPRequestHandler):
         # then sits on the dashboard stuck at "connecting…" until the 30-min stale sweep.
         try:
             with _gen_lock:
-                inflight_update(rid, phase="running")
+                inflight_update(rid, phase="running", run_at=time.monotonic())
                 for i, m in enumerate(chain):
                     payload = dict(body)
                     payload["model"] = m
@@ -2407,13 +2661,20 @@ class Handler(BaseHTTPRequestHandler):
                         log(f"  attempt {m} failed: {e!r}"
                             + (f" — {detail}" if detail else "")
                             + ("" if last else " -> falling back"))
+                        emit_event("route.attempt_failed" if not last else "request.failed",
+                                   f"#{rid} {m}: {e!r}" + (f" — {detail}" if detail else ""),
+                                   severity="warning" if not last else "error",
+                                   entity_type="model", entity_id=m,
+                                   meta={"detail": detail, "last": last, "requested": requested},
+                                   correlation_id=rid)
                         if last:
                             _stats["errors"] += 1
-                            record({"t": _now(), "path": self.path, "requested": requested,
-                                    "model": m, "tokens": ptok, "in": 0, "out": 0, "ctx": ctx,
-                                    "stream": streaming, "why": why,
-                                    "fallback": m != model, "status": "FAILED",
-                                    "source": _src, "ua": _ua[:160], "client": _client,
+                            record({**base_row, "t": _now(), "ts_end": time.time(),
+                                    "model": m, "in": 0, "out": 0, "ctx": ctx,
+                                    "fallback": m != model,
+                                    "route": "fallback" if m != model else route,
+                                    "status": "FAILED", "error": (detail or repr(e))[:300],
+                                    **inflight_timings(rid),
                                     "ms": int((time.monotonic() - t0) * 1000)})
                             msg = f"gateway: all models failed, last {m}: {e}"
                             err = ({"error": {"message": msg, "type": "upstream_error"}}
@@ -2425,6 +2686,10 @@ class Handler(BaseHTTPRequestHandler):
                     if fell_back:
                         _stats["fallbacks"] += 1
                         log(f"  served by fallback {m}")
+                        emit_event("route.fallback", f"#{rid} served by fallback {m} (wanted {model})",
+                                   severity="warning", entity_type="model", entity_id=m,
+                                   meta={"wanted": model, "requested": requested},
+                                   correlation_id=rid)
                     self.send_response(200)
                     if oai:
                         self.send_header("Content-Type",
@@ -2512,10 +2777,17 @@ class Handler(BaseHTTPRequestHandler):
                         log(f"  [CAPPED:{cap_kind}] {m} stopped at out={tout} in={tin} "
                             f"ctx={ctx} cap={eff_cap}")
                     self.close_connection = True
-                    record({"t": _now(), "path": self.path, "requested": requested,
-                            "model": m, "tokens": ptok, "in": tin, "out": tout, "ctx": ctx,
-                            "cap_kind": cap_kind, "why": why,
-                            "stream": streaming, "fallback": fell_back, "status": status,
+                    if cap_kind == "context":
+                        emit_event("request.capped_context",
+                                   f"#{rid} {m}: prompt filled the {ctx} window (in={tin} out={tout})",
+                                   severity="warning", entity_type="model", entity_id=m,
+                                   meta={"ctx": ctx, "in": tin, "out": tout}, correlation_id=rid)
+                    record({**base_row, "t": _now(), "ts_end": time.time(),
+                            "model": m, "in": tin, "out": tout, "ctx": ctx,
+                            "cap_kind": cap_kind,
+                            "route": "fallback" if fell_back else route,
+                            **inflight_timings(rid),
+                            "fallback": fell_back, "status": status,
                             "cap": eff_cap, "done_reason": done_reason, "capped": capped,
                             "shape": {"content": shape[0], "thinking": shape[1], "tool_calls": shape[2]},
                             "flags": sorted(flags),
@@ -2598,2288 +2870,53 @@ def _now():
 
 
 # ------------------------------ dashboard page -------------------------------
-#: Optional on-disk copy of the page, for editing the dashboard without
-#: restarting the service. The UI is a 1800-line string constant compiled into
-#: this module, so every CSS tweak used to cost a systemctl restart -- which
-#: also kills any generation in flight, because this process is the model proxy
-#: as well as the dashboard. That made small UI work disproportionately
-#: expensive and, worse, unsafe to do while the pipeline was building.
-#:
-#: If dashboard.html exists beside this file it is read PER REQUEST and served
-#: instead. Edit it, refresh the browser, done. Delete it to fall back to the
-#: constant. It is deliberately not created automatically: the constant stays
-#: the source of truth, and `--dump-ui` writes the file when you want to start.
-UI_OVERRIDE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dashboard.html")
+#: The UI is static files in ui/ beside this module (GW-TEL-005 / GR-008): read per
+#: request, so an edit shows on refresh and never costs a restart of the model
+#: proxy. Nothing is compiled into this file any more.
+UI_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ui")
+UI_TYPES = {".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8",
+            ".js": "application/javascript; charset=utf-8", ".svg": "image/svg+xml",
+            ".png": "image/png", ".json": "application/json", ".map": "application/json",
+            ".woff2": "font/woff2", ".ico": "image/x-icon"}
+
+
+def ui_file(name):
+    """(bytes, content-type) for a file under ui/, or None. Rejects any path that
+    leaves the directory."""
+    safe = os.path.normpath("/" + name).lstrip("/")
+    path = os.path.join(UI_DIR, safe)
+    if not path.startswith(UI_DIR + os.sep) or not os.path.isfile(path):
+        return None
+    ext = os.path.splitext(path)[1].lower()
+    try:
+        with open(path, "rb") as fh:
+            return fh.read(), UI_TYPES.get(ext, "application/octet-stream")
+    except OSError as e:
+        log(f"[ui] cannot read {safe}: {e}")
+        return None
 
 
 def dashboard_page() -> bytes:
-    """The page, from disk when an override exists, else the compiled-in copy.
-
-    Never raises: a half-written override during an edit must not take the
-    dashboard down, so a read failure falls back to the constant.
-    """
-    try:
-        if os.path.isfile(UI_OVERRIDE):
-            with open(UI_OVERRIDE, "rb") as fh:
-                body = fh.read()
-            if body.strip():
-                return body
-    except OSError as e:
-        log(f"[ui] override unreadable, serving the built-in page: {e}")
-    return DASHBOARD_HTML.encode()
+    got = ui_file("index.html")
+    if got:
+        return got[0]
+    return (b"<!doctype html><meta charset=utf-8><title>Gateway</title>"
+            b"<p style='font:14px sans-serif;padding:24px'>The dashboard files are missing: "
+            b"expected <code>ui/index.html</code> beside gateway.py.</p>")
 
 
-DASHBOARD_HTML = r"""<!doctype html>
-<html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Gateway</title>
-<style>
-  :root{
-    --bg:#0b0c0f; --side:#08090c; --panel:#12141a; --panel2:#181b22;
-    --line:#20242c; --line2:#2c313b;
-    --fg:#e8eaee; --dim:#939ca8; --faint:#5f6771;
-    --acc:#ffa94d; --acc-dim:#c77f33;
-    --ok:#51cf66; --warn:#fcc419; --bad:#ff6b6b; --blue:#4dabf7; --purple:#b197fc;
-  }
-  *{box-sizing:border-box;scrollbar-width:thin;scrollbar-color:#2c313b transparent}
-  ::-webkit-scrollbar{width:9px;height:9px}
-  ::-webkit-scrollbar-thumb{background:#2c313b;border-radius:8px}
-  html,body{height:100%}
-  body{margin:0;background:var(--bg);color:var(--fg);
-       font:13.5px/1.5 "Segoe UI Variable Text","Segoe UI",system-ui,sans-serif}
-  .mono{font-family:"Cascadia Mono",Consolas,ui-monospace,monospace}
-  .dim{color:var(--dim)} .faint{color:var(--faint)}
-  .num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
-  .wrap{overflow-wrap:anywhere}
-  .s-ok{color:var(--ok)} .s-warn{color:var(--warn)} .s-bad{color:var(--bad)} .s-acc{color:var(--acc)}
-
-  .app{display:flex;min-height:100vh}
-  aside{width:198px;flex:none;background:var(--side);border-right:1px solid var(--line);
-        display:flex;flex-direction:column;position:sticky;top:0;height:100vh}
-  .brand{display:flex;align-items:center;gap:10px;padding:18px 18px 16px;
-         font-weight:700;letter-spacing:.4px;font-size:14.5px}
-  .brand .mark{width:26px;height:26px;border-radius:8px;flex:none;
-         background:linear-gradient(135deg,var(--acc),#ff7849);
-         display:flex;align-items:center;justify-content:center;color:#1a1206;font-size:13px;font-weight:800}
-  .brand small{display:block;font-weight:400;font-size:10px;color:var(--faint);letter-spacing:1px}
-  nav{padding:6px 10px;display:flex;flex-direction:column;gap:2px}
-  nav a{display:flex;align-items:center;gap:11px;padding:8px 12px;border-radius:8px;
-        color:var(--dim);text-decoration:none;font-size:13px;font-weight:500;cursor:pointer;
-        border-left:2px solid transparent}
-  nav a svg{width:16px;height:16px;flex:none;opacity:.75}
-  nav a:hover{color:var(--fg);background:rgba(255,255,255,.03)}
-  nav a.on{color:var(--fg);background:rgba(255,169,77,.09);border-left-color:var(--acc)}
-  nav a.on svg{opacity:1;color:var(--acc)}
-  .navsec{margin:14px 22px 4px;font-size:10px;letter-spacing:1.2px;color:var(--faint);text-transform:uppercase}
-  .sfoot{margin-top:auto;padding:14px 18px;border-top:1px solid var(--line);font-size:11.5px;color:var(--dim)}
-  .sfoot .dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--bad);
-              margin-right:7px;vertical-align:middle}
-  .sfoot .dot.up{background:var(--ok);box-shadow:0 0 8px rgba(81,207,102,.5)}
-
-  main{flex:1;min-width:0;display:flex;flex-direction:column}
-  .topbar{display:flex;align-items:center;gap:14px;padding:0 26px;height:54px;flex:none;
-          border-bottom:1px solid var(--line);position:sticky;top:0;background:rgba(11,12,15,.9);
-          backdrop-filter:blur(8px);z-index:5}
-  .topbar h1{font-size:15.5px;margin:0;font-weight:650}
-  .tright{margin-left:auto;display:flex;align-items:center;gap:10px;font-size:12px;color:var(--dim)}
-  .content{padding:22px 26px 40px;max-width:1240px;width:100%}
-
-  .chip{display:inline-flex;align-items:center;gap:6px;padding:2px 10px;border-radius:999px;
-        font-size:11.5px;background:var(--panel2);border:1px solid var(--line);color:var(--dim);
-        max-width:100%}
-  .chip.acc{color:var(--acc);border-color:rgba(255,169,77,.35);background:rgba(255,169,77,.08)}
-  .chip.ok{color:var(--ok);border-color:rgba(81,207,102,.3);background:rgba(81,207,102,.07)}
-  .chip.bad{color:var(--bad);border-color:rgba(255,107,107,.35);background:rgba(255,107,107,.08)}
-  .chip.warn{color:var(--warn);border-color:rgba(252,196,25,.3);background:rgba(252,196,25,.07)}
-
-  .sec{margin:0 0 30px}
-  /* ---- agent-ci pipeline control ---- */
-  .acbtns{display:flex;gap:8px;flex-wrap:wrap;margin:0 0 10px}
-  .actok{font-size:12px;margin:0 0 10px;font-variant-numeric:tabular-nums}
-  .acactbox{border:1px solid var(--line);border-left:3px solid var(--blue);
-            border-radius:8px;background:var(--panel);padding:8px 12px;
-            margin:0 0 12px;font-size:12px}
-  .acactlog{color:var(--dim);margin-top:6px;max-height:110px;overflow:auto;
-            font-size:11px;line-height:1.55}
-  .btn.warn{border-color:#7a4a2a;color:var(--acc)}
-  .btn.warn:hover{background:#2a1c10}
-  .acmsg{min-height:18px;font-size:12px;margin:0 0 18px;color:var(--dim)}
-  .acrolesbar{display:flex;align-items:center;gap:12px;flex-wrap:wrap;font-size:12px;
-              border:1px solid var(--line);border-radius:8px;padding:7px 12px;
-              background:var(--panel);margin:0 0 10px}
-  .acrole{display:flex;align-items:center;gap:6px;color:var(--dim)}
-  .acpbar{display:flex;height:7px;border-radius:4px;overflow:hidden;gap:1px;
-          margin:0 0 4px;background:var(--line)}
-  .acpseg.p{background:var(--ok)} .acpseg.r{background:var(--acc);animation:p 1.2s infinite}
-  .acpseg.e{background:var(--blue);opacity:.45} .acpseg.b{background:var(--line2)}
-  @keyframes p{50%{opacity:.4}}
-  .acplbl{font-size:12px;color:var(--dim);margin:0 0 10px}
-  .acplbl b{color:var(--fg)}
-  .acchain{display:flex;align-items:center;gap:4px;flex-wrap:wrap;
-           font-size:11.5px;margin:0 0 12px;font-variant-numeric:tabular-nums}
-  .acch{padding:1px 7px;border-radius:999px;border:1px solid var(--line);white-space:nowrap}
-  /* who opened the connection: a guess from the User-Agent, so it is styled as
-     a quiet label rather than a fact. The tooltip carries the raw agent. */
-  .srcchip,.ifsrc{font-size:10.5px;padding:1px 6px;border-radius:999px;
-                  border:1px solid var(--line2);color:var(--dim);white-space:nowrap}
-  .ifsrc{margin-left:6px}
-  .acch.p{color:var(--ok);border-color:#264}
-  .acch.r{color:var(--bg);background:var(--acc);border-color:var(--acc);
-          font-weight:700;animation:p 1.2s infinite}
-  .acch.e{color:var(--blue);border-color:#2b4a6b}
-  .acch.b{color:var(--faint)}
-  /* ---- the stage matrix ------------------------------------------------ */
-  .mxsec{margin:0 0 14px}
-  .mxtitle{display:flex;align-items:center;gap:8px;font-weight:600;margin:0 0 9px}
-  .mxtitle .dim{font-weight:400;font-size:12px}
-  .mxref{margin-left:auto;font-size:11px;padding:3px 9px}
-  .mx{width:100%;border-collapse:collapse;font-size:11.5px;
-      font-variant-numeric:tabular-nums}
-  /* The header sticks to the TABLE'S OWN scroll box, not the page. Sticking to
-     the viewport only works while the page is the scroller, and this table is
-     long enough that it needs to scroll inside a fixed height -- otherwise the
-     header is gone by the third screen of tasks, which is exactly when the
-     column you are reading stops being identifiable. */
-  .mxwrap{max-height:62vh;overflow:auto;border:1px solid var(--line);border-radius:8px}
-  .mx th{position:sticky;top:0;background:var(--panel);text-align:left;
-         padding:5px 7px;border-bottom:1px solid var(--line);font-weight:600;
-         white-space:nowrap;z-index:3;
-         /* a sticky cell has no border of its own once it detaches */
-         box-shadow:inset 0 -1px 0 var(--line)}
-  /* the totals stay in view at the bottom for the same reason */
-  .mx tfoot td{position:sticky;bottom:0;background:var(--panel);z-index:3;
-               border-top:1px solid var(--line);font-weight:600;padding:5px 7px;
-               box-shadow:inset 0 1px 0 var(--line)}
-  .mxsum td{color:var(--fg)}
-  /* filters */
-  .mxf{display:flex;align-items:center;gap:7px;flex-wrap:wrap;margin:0 0 8px}
-  .mxfi{flex:1;min-width:150px;max-width:280px}
-  .mxfi,.mxfs{background:var(--bg);color:var(--fg);border:1px solid var(--line);
-              border-radius:6px;padding:4px 8px;font-size:11.5px}
-  .mxcount{font-size:11px;margin-left:auto}
-  .mxfx{font-size:11px;padding:3px 9px}
-  /* multi-select filters: a <details> whose panel lists checkboxes */
-  .mxms{position:relative}
-  .mxms>summary{list-style:none;cursor:pointer;user-select:none;white-space:nowrap}
-  .mxms>summary::-webkit-details-marker{display:none}
-  .mxms>summary.on{border-color:var(--acc,#58a6ff);color:var(--fg)}
-  .mxmsp{position:absolute;z-index:20;top:calc(100% + 4px);left:0;min-width:190px;max-height:320px;
-         overflow:auto;background:var(--panel);border:1px solid var(--line);border-radius:8px;
-         padding:6px;box-shadow:0 8px 24px rgba(0,0,0,.35)}
-  .mxmsp label{display:flex;align-items:center;gap:7px;padding:4px 6px;border-radius:5px;
-               font-size:11.5px;cursor:pointer;white-space:nowrap}
-  .mxmsp label:hover{background:rgba(255,255,255,.05)}
-  .mx th.num{text-align:right}
-  .mxh{cursor:pointer} .mxh:hover{color:var(--fg)}
-  .mxavg{font-weight:400;font-size:10px;color:var(--faint)}
-  .mxu{font-weight:400;color:var(--faint)}
-  .mx td{padding:4px 7px;border-bottom:1px solid var(--line2)}
-  .mxrow{cursor:pointer}
-  .mxid{color:var(--fg)} .mxrow:hover .mxid{text-decoration:underline}
-  .acrow{cursor:pointer} .acrow:hover td{background:rgba(255,255,255,.04)}
-  .acrow:hover .acid{text-decoration:underline}
-  .mxtot{font-weight:600}
-  .mxcost{color:var(--purple,#a371f7)}
-  /* Heat is per COLUMN. A gate is ~14 min and a review ~1 min, so a single
-     scale across the table would paint every gate red and say nothing. */
-  .mxc.mx-mild{background:rgba(88,166,255,.07)}
-  .mxc.mx-warm{background:rgba(210,153,34,.14)}
-  .mxc.mx-hot{background:rgba(248,81,73,.16)}
-  /* the running stage: moving stripes, so "it is working" reads at a glance
-     and a stalled cell is obvious because the number stops climbing */
-  .mxc.mxlive{color:var(--bg);font-weight:700;position:relative;
-    background:repeating-linear-gradient(45deg,var(--acc),var(--acc) 6px,
-      color-mix(in srgb,var(--acc) 78%,#000) 6px,
-      color-mix(in srgb,var(--acc) 78%,#000) 12px);
-    background-size:200% 100%;animation:mxflow 1.1s linear infinite}
-  @keyframes mxflow{from{background-position:0 0}to{background-position:34px 0}}
-  .mxspin{display:inline-block;width:6px;height:6px;border-radius:50%;
-          background:var(--bg);margin-right:6px;vertical-align:middle;
-          animation:p 1s infinite}
-  .mxs{font-size:10px;padding:1px 6px;border-radius:999px;border:1px solid var(--line2);
-       color:var(--dim);white-space:nowrap}
-  .mxs.passed{color:var(--ok);border-color:#264}
-  .mxs.running{color:var(--bg);background:var(--acc);border-color:var(--acc);font-weight:700}
-  .mxs.stalled,.mxs.unmerged{color:var(--bad);border-color:#622}
-  .mxs.pending{color:var(--blue);border-color:#2b4a6b}
-  .mxr{font-size:10px;padding:1px 6px;border-radius:999px;border:1px solid var(--line2);
-       white-space:nowrap}
-  .mxr.ok{color:var(--ok);border-color:#264}
-  .mxr.esc{color:var(--purple,#a371f7);border-color:#4a3a6b}
-  .mxr.warn{color:var(--warn,#d29922);border-color:#5a4a1a}
-  .mxrow:hover td{background:rgba(255,255,255,.03)}
-  .acbrief{border:1px solid var(--line);border-radius:8px;background:var(--panel);
-           margin:0 0 14px;overflow:hidden}
-  .acbriefbar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:9px 12px}
-  .acbriefbar b{color:var(--fg)} .acbriefbar .dim{flex:1;min-width:220px;font-size:12px}
-  #acbriefbody{margin:0;padding:12px 14px;border-top:1px solid var(--line);
-               background:var(--side);max-height:460px;overflow:auto;white-space:pre-wrap;
-               font-family:"Cascadia Mono",Consolas,ui-monospace,monospace;font-size:11.5px}
-  .acnext{border:1px dashed var(--line2);border-left:3px solid var(--ok);border-radius:8px;
-          padding:10px 13px;margin:0 0 12px;background:var(--panel)}
-  .acnext.run{border-left-color:var(--blue)} .acnext.warn{border-left-color:var(--warn)}
-  .acnext.bad{border-left-color:var(--bad)}
-  .acnext b{color:var(--fg);margin-right:8px}
-  .acblk{margin:9px 0 0;padding:7px 10px;background:var(--side);
-         border:1px solid var(--line);border-radius:7px;font-size:12px}
-  .acerr{color:var(--bad);margin:3px 0 2px}
-  .acstep{display:flex;gap:6px;flex-wrap:wrap;margin:0 0 12px}
-  .acs{font-size:10.5px;letter-spacing:.6px;padding:3px 10px;border-radius:999px;
-       border:1px solid var(--line);color:var(--faint)}
-  .acs.done{color:var(--ok);border-color:#265} .acs.now{color:var(--bg);background:var(--acc);
-       border-color:var(--acc);font-weight:700}
-  /* ---- agent-ci transcript ---- */
-  .acask{border:1px solid var(--line);border-radius:8px;margin:0 0 10px;background:var(--panel)}
-.acaskhead{display:flex;gap:8px;align-items:center;padding:8px 12px}
-.acaskhead b{font-size:13px}.acaskhead .faint{flex:1;font-size:12px}
-.acasklog{max-height:320px;overflow-y:auto;padding:4px 12px 8px;display:flex;flex-direction:column;gap:8px}
-.acaskmsg{font-size:13.5px;line-height:1.5}
-.acaskmsg.user{opacity:.85}
-.acaskwho{display:block;font-size:11px;letter-spacing:.06em;text-transform:uppercase;opacity:.55;margin-bottom:2px}
-.acaskrow{display:flex;gap:8px;padding:0 12px 8px}
-.acaskrow input{flex:1;padding:9px 10px;border-radius:6px;border:1px solid var(--line);
-  background:var(--bg);color:var(--fg);font:inherit;font-size:14px}
-.acaskchips{display:flex;gap:6px;flex-wrap:wrap;padding:0 12px 10px}
-.acaskchips .btn{font-size:12px;padding:5px 9px}
-.acproj{margin:0 0 8px;display:flex;gap:8px;align-items:center}
-.acsteps{margin:6px 0 4px 18px;padding:0}
-.acch{cursor:pointer}
-.actaskp{border:1px solid var(--line,#333);border-radius:8px;padding:10px 12px;margin:8px 0}
-.actaskh{font-size:15px;margin-bottom:6px}
-.acreq{margin:4px 0 0 18px;padding:0}
-.acreq li{margin:2px 0}
-.acsteps li{margin:2px 0}
-.acproj select{padding:4px 8px}
-.acbar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:14px}
-  .acnote{border:1px dashed var(--line2);border-radius:8px;padding:9px 12px;
-          color:var(--dim);font-size:12px;margin-bottom:18px;background:var(--panel)}
-  .acdiv{display:flex;align-items:center;gap:10px;margin:22px 0 14px;
-         color:var(--acc);font-size:11px;letter-spacing:.8px;text-transform:uppercase}
-  .acdiv:before,.acdiv:after{content:'';flex:1;height:1px;background:var(--acc-dim);opacity:.5}
-  .acrow{display:flex;margin:0 0 12px;gap:10px}
-  .acrow.right{flex-direction:row-reverse}
-  .acrow.mid{justify-content:center}
-  .acav{width:26px;height:26px;flex:none;border-radius:50%;display:grid;place-items:center;
-        font-size:11px;font-weight:700;background:var(--panel2);border:1px solid var(--line2)}
-  .acav.b{color:var(--blue);border-color:#2b4a6b} .acav.r{color:var(--purple);border-color:#4a3f6b}
-  .acav.s{color:var(--faint)}
-  .acbub{max-width:min(660px,78%);background:var(--panel);border:1px solid var(--line);
-         border-radius:12px;padding:9px 13px}
-  .acrow.right .acbub{background:var(--panel2)}
-  .acwho{font-size:10.5px;letter-spacing:.7px;text-transform:uppercase;color:var(--faint);
-         margin-bottom:3px;display:flex;gap:8px;align-items:center}
-  .acsum{white-space:pre-wrap;overflow-wrap:anywhere}
-  /* the validator is deterministic, not a model: no avatar, no bubble */
-  .acval{display:inline-flex;align-items:center;gap:8px;flex-wrap:wrap;justify-content:center;
-         border:1px solid var(--line2);border-radius:999px;padding:5px 14px;background:var(--side)}
-  .acout{border:1px solid var(--line2);border-radius:999px;padding:5px 16px;background:var(--panel2);
-         font-weight:600}
-  .acchk{font-family:"Cascadia Mono",Consolas,ui-monospace,monospace;font-size:11.5px}
-  .acmore{cursor:pointer;color:var(--blue);font-size:11.5px;background:none;border:none;padding:0}
-  .acmore:hover{text-decoration:underline}
-  .acbody{margin:8px 0 0;padding:9px 11px;background:var(--side);border:1px solid var(--line);
-          border-radius:8px;max-height:340px;overflow:auto;white-space:pre;font-size:11.5px;
-          font-family:"Cascadia Mono",Consolas,ui-monospace,monospace}
-  .acissue{margin:6px 0 0;padding-left:11px;border-left:2px solid var(--bad)}
-  .acissue.minor{border-left-color:var(--warn)}
-  .sec>h3{display:flex;align-items:center;gap:10px;margin:0 0 12px;font-size:11px;
-          letter-spacing:1.1px;text-transform:uppercase;color:var(--dim);font-weight:600}
-  .sec>h3:after{content:'';flex:1;height:1px;background:var(--line)}
-  .sec>h3 .cnt{color:var(--faint);font-weight:500;letter-spacing:0}
-
-  .tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(158px,1fr));gap:12px;margin-bottom:30px}
-  .tile{background:var(--panel);border:1px solid var(--line);border-radius:11px;padding:13px 15px;min-width:0}
-  .tile .l{font-size:10px;letter-spacing:1px;text-transform:uppercase;color:var(--faint);margin-bottom:5px}
-  .tile .v{font-size:21px;font-weight:650;font-variant-numeric:tabular-nums;line-height:1.15;
-           overflow-wrap:anywhere}
-  .tile .s{font-size:11.5px;color:var(--dim);margin-top:3px}
-  .tile.hl{border-color:rgba(255,169,77,.4);background:linear-gradient(180deg,rgba(255,169,77,.07),var(--panel))}
-  .tile.hl .v{color:var(--acc)}
-  /* --- usage card: cost and tokens of ONE period, always together ------------- */
-  .ucard{grid-column:span 2;user-select:none}
-  @media(min-width:1000px){.ucard{grid-column:span 3}}
-  .ucard .l{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
-  .ucard .l .chip{padding:1px 7px;font-size:10px;letter-spacing:0;text-transform:none}
-  .savenav{margin-left:auto;letter-spacing:0;text-transform:none;color:var(--dim);white-space:nowrap}
-  .savenav a{cursor:pointer;color:var(--acc);padding:0 6px;font-size:16px;line-height:1}
-  .savenav a:hover{color:var(--fg)}
-  .uhero{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-top:2px}
-  .uhero .v{font-variant-numeric:normal;font-size:24px}
-  .uhero .s b{color:var(--fg);font-weight:600}
-  .udelta{font-size:11.5px;color:var(--dim);margin-top:7px;line-height:1.5}
-  .udelta .up{color:var(--ok)} .udelta .dn{color:var(--dim)}
-  .udelta b{color:var(--fg);font-weight:600;font-variant-numeric:tabular-nums}
-  .uchart{position:relative;margin-top:10px;height:64px;display:flex;align-items:flex-end;gap:2px;
-          border-bottom:1px solid var(--line2);padding-bottom:1px}
-  .uchart .ub{flex:1 1 0;min-width:2px;height:0;background:var(--blue);border-radius:3px 3px 0 0;
-              position:relative;cursor:crosshair;transition:opacity .12s}
-  .uchart .ub.cur{background:var(--acc)}
-  .uchart .ub.none{background:transparent;cursor:default}
-  .uchart .ub:hover,.uchart .ub.hov{opacity:.72}
-  .uchart .ub:after{content:'';position:absolute;left:-1px;right:-1px;top:-12px;bottom:-4px}
-  .uaxis{display:flex;justify-content:space-between;font-size:10.5px;color:var(--faint);margin-top:4px;
-         font-variant-numeric:tabular-nums}
-  .uchart.months{gap:0}.uchart.months .ub{flex:0 0 24px;margin:0 22px}
-  .uaxis.months{justify-content:flex-start}.uaxis.months span{flex:0 0 68px;text-align:center}
-  .umetrics{display:flex;flex-wrap:wrap;gap:5px 16px;margin-top:9px;font-size:11.5px;color:var(--dim)}
-  .umetrics b{color:var(--fg);font-weight:600;font-variant-numeric:tabular-nums}
-  .ubar{display:inline-block;height:7px;border-radius:0 3px 3px 0;background:var(--blue);vertical-align:middle;
-        margin-right:7px;opacity:.75}
-  tr.ucur td{background:rgba(255,169,77,.05)}
-  @media(max-width:430px){.ucard{grid-column:1/-1}.uhero .v{font-size:21px}}
-  .savesub{text-transform:none;letter-spacing:0;color:var(--dim);font-weight:400}
-
-  table{width:100%;border-collapse:collapse;font-size:12.5px}
-  th{font-size:10.5px;letter-spacing:.7px;text-transform:uppercase;color:var(--faint);
-     font-weight:600;text-align:left;padding:6px 10px;border-bottom:1px solid var(--line2)}
-  td{padding:7px 10px;border-bottom:1px solid var(--line);vertical-align:top}
-  tr:hover td{background:rgba(255,255,255,.022)}
-  tr:last-child td{border-bottom:0}
-  th.num{text-align:right}
-  td .sub{font-size:11px;color:var(--faint);margin-top:1px}
-
-  .btn{cursor:pointer;background:var(--panel2);border:1px solid var(--line2);color:var(--fg);
-       border-radius:8px;padding:6px 15px;font-size:12.5px;font-weight:500;font-family:inherit}
-  .btn:hover{border-color:var(--acc);color:var(--acc)}
-  .btn.pri{background:rgba(255,169,77,.14);border-color:rgba(255,169,77,.5);color:var(--acc)}
-  .btn.pri:hover{background:rgba(255,169,77,.22)}
-  .btn.danger:hover{border-color:var(--bad);color:var(--bad)}
-  .btn.sm{padding:3px 11px;font-size:11.5px;border-radius:7px}
-  .inp,select.inp{background:var(--panel);border:1px solid var(--line2);color:var(--fg);
-       border-radius:8px;padding:7px 11px;font-size:12.5px;font-family:"Cascadia Mono",Consolas,monospace;
-       outline:none;min-width:0}
-  .inp:focus{border-color:var(--acc-dim)}
-  .row{display:flex;gap:9px;align-items:center;flex-wrap:wrap}
-
-  .bar{height:6px;border-radius:5px;background:var(--panel2);overflow:hidden;margin-top:7px}
-  .bar>span{display:block;height:100%;border-radius:5px;background:var(--blue);transition:width .4s}
-  .bar.warn>span{background:var(--warn)} .bar.hot>span{background:var(--bad)}
-  .bar.acc>span{background:var(--acc)}
-
-  .ifwrap{display:flex;flex-direction:column;gap:8px}
-  .ifrow{display:flex;flex-direction:column;gap:8px;padding:10px 14px;border-radius:10px;
-         background:var(--panel);border:1px solid var(--line)}
-  .ifmain{display:flex;align-items:center;gap:13px}
-  .tokbar-l{display:flex;justify-content:space-between;font-size:11px;color:var(--dim);margin-bottom:4px}
-  .tokbar .bar{margin-top:0}
-  .ifrow.warn{border-color:rgba(252,196,25,.4)} .ifrow.bad{border-color:rgba(255,107,107,.45)}
-  .iftime{font-size:18px;font-weight:700;font-variant-numeric:tabular-nums;min-width:56px;flex:none}
-  .ifrow.warn .iftime{color:var(--warn)} .ifrow.bad .iftime{color:var(--bad)}
-  .ifmodel{flex:1;min-width:0;overflow-wrap:anywhere}
-  .ifmeta{color:var(--dim);font-size:12px;white-space:nowrap;flex:none}
-  .stall{font-size:11px;padding:1px 9px;border-radius:999px;flex:none;
-         background:rgba(255,107,107,.15);color:var(--bad);font-weight:600}
-  .ifx{cursor:pointer;flex:none;background:transparent;border:1px solid var(--line2);
-       color:var(--dim);border-radius:7px;padding:1px 8px;font-size:12px}
-  .ifx:hover{border-color:var(--bad);color:var(--bad)}
-  .idle{color:var(--faint);font-size:12.5px;padding:12px 2px}
-
-  .gblk{margin-bottom:22px}
-  .gblk canvas{width:100%;height:150px;display:block;background:var(--panel);
-               border:1px solid var(--line);border-radius:11px}
-  .ghead{display:flex;justify-content:space-between;align-items:baseline;gap:12px;
-         flex-wrap:wrap;margin-bottom:8px;font-size:12.5px}
-  .legend{font-size:11.5px;color:var(--dim)}
-  .legend i{display:inline-block;width:9px;height:9px;border-radius:2px;margin:0 5px 0 12px;vertical-align:baseline}
-  .gputip{position:fixed;z-index:60;pointer-events:none;display:none;background:var(--side);
-          border:1px solid var(--line2);border-radius:9px;padding:9px 12px;font-size:11.5px;
-          line-height:1.65;box-shadow:0 8px 26px rgba(0,0,0,.55);min-width:158px}
-  .gputip .tt-t{font-weight:650;margin-bottom:5px;font-size:11px}
-  .gputip i{display:inline-block;width:8px;height:8px;border-radius:2px;margin-right:7px;vertical-align:baseline}
-  .gputip b{font-variant-numeric:tabular-nums}
-
-  .cfglist{display:flex;flex-direction:column;gap:0;max-width:760px}
-  .cfglist>div{display:flex;gap:14px;align-items:baseline;flex-wrap:wrap;padding:9px 2px;
-               border-bottom:1px solid var(--line)}
-  .cfglist>div:last-child{border-bottom:0}
-  .cfglist b{color:var(--dim);font-weight:600;white-space:nowrap;min-width:120px;
-             font-size:10.5px;text-transform:uppercase;letter-spacing:.7px}
-  .cfglist>div>span{min-width:0;overflow-wrap:anywhere;flex:1;font-size:12.5px}
-
-  #logbox{background:var(--panel);border:1px solid var(--line);border-radius:11px;
-          padding:13px 15px;font-family:"Cascadia Mono",Consolas,monospace;font-size:11.8px;
-          line-height:1.65;max-height:calc(100vh - 240px);overflow:auto;white-space:pre-wrap;
-          overflow-wrap:anywhere;margin:0}
-  .lg-err{color:var(--bad)} .lg-act{color:var(--acc)} .lg-fb{color:var(--warn)}
-  .cols2{display:grid;grid-template-columns:repeat(auto-fit,minmax(340px,1fr));gap:0 34px}
-  .notecell{cursor:pointer;color:var(--dim);max-width:260px}
-  .notecell:hover{color:var(--acc)}
-  th[onclick]:hover{color:var(--fg)}
-  .note{font-size:11.5px;color:var(--faint);margin-top:9px;max-width:620px}
-  /* --- phone: one hand, one column, everything reachable --------------- */
-  @media(max-width:760px){
-    aside{width:56px}.brand span,.navsec,nav a em{display:none}
-    .content{padding:14px 12px 88px}
-    h1,.ptitle{font-size:19px}
-    .tiles{grid-template-columns:repeat(auto-fit,minmax(132px,1fr));gap:8px;margin-bottom:18px}
-    .cols2{grid-template-columns:1fr}
-    .acbub{max-width:100%}
-    .acbtns{position:fixed;left:56px;right:0;bottom:0;z-index:40;display:flex;gap:6px;
-      padding:8px 10px;background:var(--side);border-top:1px solid var(--line);overflow-x:auto}
-    .acbtns .btn{flex:none;padding:9px 12px;font-size:13px}
-    table{font-size:12.5px}
-    .sec{padding:10px 12px}
-    /* ~50 tasks in one nowrap row meant turning the handset sideways to see
-       the journey at all. Wrap it into a grid: dependency order still reads
-       left-to-right then down, and the whole run fits in portrait. The arrows
-       go -- they only carry meaning on a single line, and between wrapped rows
-       they point at the wrong neighbour. */
-    /* a stage matrix is wide by nature. Let IT scroll, so the page body
-       never does -- a horizontally scrolling page loses the row you were
-       reading. The task column stays pinned so a scrolled row is still named. */
-    .mxsec{overflow:visible}
-    .mxwrap{max-height:70vh}
-    .mx{min-width:720px}
-    /* The filters are the only way to find a task on a phone, where the table
-       itself has to scroll. They were laid out for a wide row: the search box
-       took the space and the two selects fell off the edge with the count
-       pushed away by margin-left:auto. Two rows, full width, nothing hidden. */
-    .mxf{display:grid;grid-template-columns:1fr 1fr;gap:6px;align-items:center}
-    .mxfi{grid-column:1 / -1;max-width:none;min-width:0;width:100%}
-    .mxfs{width:100%;min-width:0}
-    .mxcount{grid-column:1;margin-left:0;font-size:11px}
-    .mxfx{grid-column:2;justify-self:end}
-    /* a touch target is 44px, not 22 */
-    .mxfi,.mxfs,.mxfx{min-height:36px}
-    .mx td.mxid,.mx th:first-child{position:sticky;left:0;background:var(--panel);z-index:1}
-    .acchain{display:grid;grid-template-columns:repeat(auto-fill,minmax(54px,1fr));
-             gap:5px;overflow:visible;padding-bottom:0}
-    .acchain>.faint{display:none}
-    /* the chip is the tap target now, so give it something to tap */
-    .acch{padding:7px 3px;text-align:center;font-size:11px}
-    .actaskp{padding:10px}
-    .acproj{flex-wrap:wrap}
-    .acproj select{max-width:100%}
-    .acactlog{max-height:180px}
-    /* a touch target is 44px, not 22 */
-    .btn,button,select,nav a{min-height:38px}
-  }
-  @media(max-width:430px){
-    /* The sidebar becomes a horizontal bar across the top. It used to be
-       width:0 with its children neither hidden nor clipped, so the icon rail
-       overflowed onto the content and nothing was left to navigate with. */
-    .app{flex-direction:column}
-    aside{width:100%;height:auto;position:sticky;top:0;z-index:30;
-      flex-direction:row;align-items:center;gap:6px;padding:5px 8px;
-      border-right:0;border-bottom:1px solid var(--line)}
-    .brand,.navsec{display:none}
-    nav{flex-direction:row;flex:1;min-width:0;gap:4px;padding:0;
-      overflow-x:auto;scrollbar-width:none}
-    nav::-webkit-scrollbar{display:none}
-    nav a{flex:none;padding:7px 11px;min-height:40px;border-left:0;
-      border-bottom:2px solid transparent;border-radius:7px}
-    /* the 760px rule hides these; a bar has room for words */
-    nav a em{display:inline;font-style:normal;font-size:12.5px}
-    nav a.on{border-left-color:transparent;border-bottom-color:var(--acc)}
-    .sfoot{flex:none;margin:0;padding:0 4px;border-top:0;font-size:11px;
-      white-space:nowrap}
-    .content{padding:12px 10px 88px}
-    .acbtns{left:0}
-    .tiles{grid-template-columns:1fr 1fr}
-    .acnext{font-size:13.5px}
-    /* wide tables scroll inside their own box instead of stretching the page */
-    .sec>table{display:block;width:100%;overflow-x:auto}
-  }
-</style></head><body>
-<div class="app">
-<aside>
-  <div class="brand"><div class="mark">G</div><span>Gateway<small>OLLAMA CONTROL</small></span></div>
-  <nav id="nav">
-    <a data-page="overview"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="1.5" y="1.5" width="5.4" height="5.4" rx="1.2"/><rect x="9.1" y="1.5" width="5.4" height="5.4" rx="1.2"/><rect x="1.5" y="9.1" width="5.4" height="5.4" rx="1.2"/><rect x="9.1" y="9.1" width="5.4" height="5.4" rx="1.2"/></svg><em>Overview</em></a>
-    <a data-page="activity"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"><polyline points="1 8.5 4.5 8.5 6.5 3 9.5 13 11.5 8.5 15 8.5"/></svg><em>Activity</em></a>
-    <a data-page="gpus"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="2.5" y="4" width="11" height="7.5" rx="1.5"/><path d="M5 11.5v2M8 11.5v2M11 11.5v2M2.5 6.5h-1.5M2.5 9h-1.5"/><circle cx="8" cy="7.75" r="1.9"/></svg><em>GPUs</em></a>
-    <a data-page="agentci"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"><path d="M2 3.5h12v7H8.5L5.5 13v-2.5H2z"/><path d="M5 6h6M5 8h4"/></svg><em>agent-ci</em></a>
-    <a id="chatlink" href="#" target="_blank" rel="noopener" title="Chat with the local models (Open WebUI, through this gateway)"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"><path d="M2.5 3h11v7.5H7l-3 2.5v-2.5H2.5z"/><path d="M5.5 6h5M5.5 8h3"/></svg><em>Chat</em></a>
-    <div class="navsec">Admin</div>
-    <a data-page="models"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><path d="M8 1.5 14.5 4.5 8 7.5 1.5 4.5z"/><path d="M1.5 8 8 11l6.5-3M1.5 11.5 8 14.5l6.5-3"/></svg><em>Models</em></a>
-    <a data-page="logs"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M3 2.5h10M3 5.5h10M3 8.5h7M3 11.5h9"/></svg><em>Logs</em></a>
-    <a data-page="settings"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M2 4.5h8M13 4.5h1M2 11.5h1M6 11.5h8"/><circle cx="11" cy="4.5" r="1.8"/><circle cx="4" cy="11.5" r="1.8"/></svg><em>Settings</em></a>
-  </nav>
-  <div class="sfoot"><span class="dot" id="sdot"></span><span id="sfoot">connecting…</span></div>
-</aside>
-<main>
-  <div class="topbar"><h1 id="ptitle"></h1>
-    <div class="tright"><span class="chip" id="tmodel" title="model serving Cline">—</span>
-      <span class="mono" id="tstats"></span></div></div>
-  <div class="content" id="page"></div>
-</main>
-</div>
-<script>
-const $=id=>document.getElementById(id);
-const esc=s=>String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
-const gb=n=>n?(n/1073741824).toFixed(1)+' GB':'—';
-const fmt=n=>Number(n||0).toLocaleString();
-const usd=n=>'$'+Number(n||0).toLocaleString(undefined,{minimumFractionDigits:2,maximumFractionDigits:2});
-// --- Usage card: the cost and the tokens of ONE period, side by side; arrows walk the
-// months and end on all time. The period chosen here also scopes the by-model tables below.
-let savePg=0,_saveU=null;
-function savePages(u){
-  const ms=(u&&u.months)||[];const pages=ms.map(m=>Object.assign({kind:'month'},m));
-  pages.push({kind:'all',label:'All time',saved:(u&&u.saved_usd)||0,req:(u&&u.requests)||0,in:(u&&u.input_tokens)||0,
-    out:(u&&u.output_tokens)||0,note:'since '+((u&&u.since)||''),by_model:(u&&u.by_model)||[]});
-  return pages;}
-function saveSel(u){const p=savePages(u);if(savePg>=p.length)savePg=0;return p[savePg];}
-function saveFlip(dir,ev){if(ev)ev.stopPropagation();const n=savePages(_saveU).length;savePg=(savePg+dir+n)%n;renderSave();}
-const usd0=n=>Math.abs(Number(n||0))<10?usd(n):'$'+Math.round(Number(n||0)).toLocaleString();
-const pct=(a,b)=>(b>0&&a!=null)?((a-b)/b*100):null;
-const signed=(v,f)=>v==null?'—':(v>=0?'+':'−')+f(Math.abs(v));
-const pctTxt=v=>v==null?'':(v>=0?'+':'−')+Math.abs(v).toFixed(0)+'%';
-const dcls=v=>v==null?'':v>=0?'up':'dn';
-const dayN=(a,b)=>Math.round((Date.parse(b)-Date.parse(a))/864e5);
-const mday=d=>String(Number(d.slice(8,10)));
-const MON=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
-const mon=ym=>MON[Number(ym.slice(5,7))-1]||ym;
-const ymShort=ym=>mon(ym)+' '+ym.slice(0,4);
-// derived tokenomics for any {saved,in,out,req,days?}
-function ueco(p){const tok=(p.in||0)+(p.out||0);return{
-  tok, rate:tok?p.saved/(tok/1e6):null, outsh:tok?100*(p.out||0)/tok:null,
-  perReq:p.req?p.saved/p.req:null, tokReq:p.req?tok/p.req:null,
-  perDay:p.days?p.saved/p.days:null, tokDay:p.days?tok/p.days:null};}
-// previous period of a month page: the next older month in the list
-function uprev(u,p){if(p.kind!=='month')return null;const ms=u.months||[];const i=ms.findIndex(m=>m.ym===p.ym);return i>=0?ms[i+1]||null:null;}
-function ucardChart(u,p){
-  // one column per day of the month (or per month on the all-time page); hover carries cost AND tokens
-  let cols=[],axisL='',axisR='',note='';
-  if(p.kind==='month'){
-    if(!p.start||!p.end)return '';
-    const byd={};(u.days||[]).forEach(d=>byd[d.d]=d);
-    const n=dayN(p.start,p.end)+1;const t0=Date.parse(p.start);
-    let seen=0,pre=0;
-    for(let i=0;i<n;i++){const d=new Date(t0+i*864e5).toISOString().slice(0,10);const v=byd[d];
-      const known=u.daily_since&&d>=u.daily_since;
-      if(v)seen+=v.saved;
-      cols.push({k:d,lab:mday(d),saved:v?v.saved:0,in:v?v.in:0,out:v?v.out:0,req:v?v.req:0,none:!known&&!v,cur:d===u.today});}
-    pre=Math.max(0,p.saved-seen);
-    axisL=mon(p.ym)+' '+mday(p.start);axisR=(p.current?'today · ':'')+mon(p.end.slice(0,7))+' '+mday(p.end);
-    if(!u.daily_since)note='daily detail starts after the next gateway restart';
-    else if(u.daily_since>p.start&&pre>0.005)note=`daily detail since ${mon(u.daily_since.slice(0,7))} ${mday(u.daily_since)} · ${usd(pre)} of this month came before it`;
-  }else{
-    const ms=(u.months||[]).slice().reverse();if(ms.length<2)return '';
-    ms.forEach(m=>cols.push({k:m.ym,lab:ymShort(m.ym),saved:m.saved,in:m.in,out:m.out,req:m.req,days:m.days,cur:m.current}));
-  }
-  if(!cols.some(c=>c.saved>0)&&!note)return '';
-  const max=Math.max(...cols.map(c=>c.saved),1e-9);
-  const imax=cols.reduce((b,c,i)=>c.saved>cols[b].saved?i:b,0);
-  _ucols=cols;
-  const bars=cols.map((c,i)=>`<div class="ub${c.cur?' cur':''}${c.none?' none':''}" style="height:${c.saved>0?Math.max(2,Math.round(62*c.saved/max)):0}px" data-i="${i}" onpointerenter="utipShow(event)" onpointermove="utipMove(event)" onpointerleave="utipHide()"></div>`).join('');
-  const peak=(p.kind==='month'&&cols[imax].saved>0)?`<span>peak ${usd0(cols[imax].saved)} · day ${esc(cols[imax].lab)}</span>`:'';
-  const axis=p.kind==='month'?`<div class="uaxis"><span>${esc(axisL)}</span>${peak}<span>${esc(axisR)}</span></div>`
-    :`<div class="uaxis months">${cols.map(c=>`<span>${esc(c.lab)}</span>`).join('')}</div>`;
-  return `<div class="uchart${p.kind==='all'?' months':''}" title="">${bars}</div>${axis}${note?`<div class="s dim" style="margin-top:4px">${esc(note)}</div>`:''}`;}
-let _ucols=[];
-function utipShow(ev){const c=_ucols[+ev.currentTarget.dataset.i];if(!c||c.none)return;
-  let t=$('_utip');if(!t){t=document.createElement('div');t.id='_utip';t.className='gputip';document.body.appendChild(t);}
-  t.textContent='';const e=ueco(c);
-  const add=(v,l,cls)=>{const r=document.createElement('div');const b=document.createElement('b');b.textContent=v;r.appendChild(b);r.appendChild(document.createTextNode(' '+l));if(cls)r.className=cls;t.appendChild(r);};
-  const h=document.createElement('div');h.className='tt-t';h.textContent=c.days?c.lab+' · '+c.days+' days':c.k;t.appendChild(h);
-  add(usd(c.saved),'saved vs cloud');add(ktok(e.tok),'tokens · '+ktok(c.in)+' in · '+ktok(c.out)+' out');
-  add(fmt(c.req),'requests');if(e.rate!=null)add('$'+e.rate.toFixed(2),'per 1M tokens');
-  if(c.days&&e.perDay!=null)add(usd(e.perDay),'per day');
-  t.style.display='block';utipMove(ev);}
-function utipMove(ev){const t=$('_utip');if(!t||t.style.display==='none')return;
-  const w=t.offsetWidth,h=t.offsetHeight;let x=ev.clientX+14,y=ev.clientY+14;
-  if(x+w>innerWidth-8)x=ev.clientX-w-14;if(y+h>innerHeight-8)y=ev.clientY-h-14;t.style.left=x+'px';t.style.top=y+'px';}
-function utipHide(){const t=$('_utip');if(t)t.style.display='none';}
-function saveTile(u){
-  _saveU=u;const pages=savePages(u),p=saveSel(u),e=ueco(p),prev=uprev(u,p),pe=prev?ueco(prev):null;
-  const nav=pages.length>1?`<span class="savenav"><a onclick="saveFlip(-1,event)" title="earlier">&#8249;</a>${savePg+1}/${pages.length}<a onclick="saveFlip(1,event)" title="later / all time">&#8250;</a></span>`:'';
-  const tag=p.kind==='all'?`<span class="chip">${esc(p.note)}</span>`
-           :p.current?`<span class="chip acc">month to date · ${p.days||'?'} of ${p.days_in_month||'?'} days</span>`
-           :p.days?`<span class="chip">${p.days} days${p.note?' · '+esc(p.note):''}</span>`:'';
-  // comparison with the previous month: per-day rate first (spans differ), then the totals
-  let delta='';
-  if(prev&&pe){
-    const rd=pct(e.perDay,pe.perDay),td=pct(p.saved,prev.saved),kd=pct(e.tok,pe.tok);
-    delta=`<div class="udelta">vs ${esc(prev.label.split(' ')[0])}${prev.days?' ('+prev.days+' days)':''}: `+
-      (rd!=null?`<span class="${dcls(rd)}">${pctTxt(rd)}</span> per day · `:'')+
-      `<span class="${dcls(td)}">${signed(p.saved-prev.saved,usd0)} (${pctTxt(td)})</span> total · `+
-      `tokens <span class="${dcls(kd)}">${signed(e.tok-pe.tok,ktok)} (${pctTxt(kd)})</span></div>`;
-  }else if(p.kind==='all'&&(u.months||[]).length>1){
-    const best=(u.months||[]).reduce((b,m)=>m.saved>b.saved?m:b);
-    delta=`<div class="udelta">${(u.months||[]).length} months · best <b>${esc(best.label)}</b> ${usd0(best.saved)} · ${ktok(best.in+best.out)} tokens</div>`;
-  }
-  const proj=(p.current&&e.perDay!=null&&p.remaining_days!=null)?`<span title="month to date plus the current per-day rate for the ${p.remaining_days} days left"><b>${usd0(p.saved+e.perDay*p.remaining_days)}</b> projected by ${mon(p.ym)} ${p.days_in_month}</span>`:'';
-  const met=[e.rate!=null?`<span title="blended cloud rate: saved ÷ million tokens; rises with heavier output"><b>$${e.rate.toFixed(2)}</b>/Mtok</span>`:'',
-    e.outsh!=null?`<span title="share of tokens that were output (priced ${(u.pricing||{}).output_per_mtok||'?'}× vs ${(u.pricing||{}).input_per_mtok||'?'} in)"><b>${e.outsh.toFixed(1)}%</b> output</span>`:'',
-    e.perReq!=null?`<span><b>$${e.perReq.toFixed(3)}</b>/req</span>`:'',
-    e.tokReq!=null?`<span><b>${ktok(e.tokReq)}</b> tok/req</span>`:'',
-    `<span><b>${fmt(p.req)}</b> req</span>`,proj].filter(Boolean).join('');
-  return `<div class="tile ucard" id="savetile">
-    <div class="l"><span onclick="saveFlip(1)" style="cursor:pointer" title="click to flip period">Saved vs cloud · ${esc(p.label)}</span>${tag}${nav}</div>
-    <div class="uhero">
-      <div><div class="v s-ok">${usd(p.saved)}</div><div class="s">${e.perDay!=null?'<b>'+usd(e.perDay)+'</b> per day · ':''}${esc((u.pricing||{}).label||'cloud rate')}</div></div>
-      <div><div class="v">${ktok(e.tok)}</div><div class="s">tokens · <b>${ktok(p.in)}</b> in · <b>${ktok(p.out)}</b> out</div></div>
-    </div>${delta}${ucardChart(u,p)}<div class="umetrics">${met}</div></div>`;}
-function saveTable(u){
-  const p=saveSel(u);
-  return `<tr><th>Model <span class="savesub">· ${esc(p.label)}</span></th><th class="num">Req</th><th class="num">Tokens</th><th class="num">Saved</th></tr>`+
-    ((p.by_model||[]).map(m=>`<tr><td class="mono wrap">${esc(m.model)}</td><td class="num">${fmt(m.req)}</td>
-       <td class="num dim">${ktok(m.in+m.out)}</td><td class="num s-ok">${usd(m.saved)}</td></tr>`).join('')
-      ||`<tr><td colspan="4" class="idle">no usage yet</td></tr>`);}
-function saveMonthsTable(u){
-  // one row per month: the cost, the tokens behind it and the rates that make months comparable
-  const ms=u.months||[];if(!ms.length)return `<div class="dim" style="margin-bottom:10px">Per-month totals appear after the gateway is restarted with monthly tracking.</div>`;
-  const max=Math.max(...ms.map(m=>m.saved),1e-9);const sel=saveSel(u);
-  const row=(m,i)=>{const e=ueco(m),prev=ms[i+1],pe=prev?ueco(prev):null;const rd=pe?pct(e.perDay,pe.perDay):null;
-    return `<tr class="${sel.kind==='month'&&sel.ym===m.ym?'ucur':''}" style="cursor:pointer" onclick="savePg=${i};renderSave()" title="show this month in the card">
-      <td>${esc(m.label)}${m.current?' <span class="chip acc" style="padding:0 6px;font-size:10px">to date</span>':''}${m.note?' <span class="dim">('+esc(m.note)+')</span>':''}</td>
-      <td class="num dim">${m.days||'—'}</td>
-      <td class="num"><span class="ubar" style="width:${Math.max(2,Math.round(70*m.saved/max))}px"></span><span class="s-ok"><b>${usd(m.saved)}</b></span></td>
-      <td class="num ${rd==null?'dim':rd>=0?'s-ok':'dim'}">${rd==null?'—':pctTxt(rd)}</td>
-      <td class="num">${e.perDay==null?'—':usd(e.perDay)}</td>
-      <td class="num"><b>${ktok(e.tok)}</b></td><td class="num dim">${ktok(m.in)}</td><td class="num dim">${ktok(m.out)}</td>
-      <td class="num dim">${e.outsh==null?'—':e.outsh.toFixed(1)+'%'}</td>
-      <td class="num">${fmt(m.req)}</td><td class="num dim">${e.rate==null?'—':'$'+e.rate.toFixed(2)}</td></tr>`;};
-  const a={saved:u.saved_usd,in:u.input_tokens,out:u.output_tokens,req:u.requests},ea=ueco(a);
-  return `<table style="margin-bottom:12px"><tr><th>Month</th><th class="num" title="days the gateway was counting in that month">Days</th><th class="num">Saved</th><th class="num" title="per-day rate vs the previous month">Δ /day</th><th class="num">$ / day</th><th class="num">Tokens</th><th class="num">In</th><th class="num">Out</th><th class="num">Out %</th><th class="num">Req</th><th class="num" title="saved ÷ million tokens">$ / Mtok</th></tr>`+
-    ms.map(row).join('')+
-    `<tr><td><b>All time</b> <span class="dim">since ${esc(u.since||'')}</span></td><td class="num dim">${u.since&&u.today?dayN(u.since,u.today)+1:'—'}</td>
-       <td class="num s-ok"><b>${usd(u.saved_usd)}</b></td><td class="num dim">—</td><td class="num">${u.since&&u.today?usd(u.saved_usd/(dayN(u.since,u.today)+1)):'—'}</td>
-       <td class="num"><b>${ktok(ea.tok)}</b></td><td class="num dim">${ktok(u.input_tokens)}</td><td class="num dim">${ktok(u.output_tokens)}</td>
-       <td class="num dim">${ea.outsh==null?'—':ea.outsh.toFixed(1)+'%'}</td><td class="num"><b>${fmt(u.requests)}</b></td><td class="num dim">${ea.rate==null?'—':'$'+ea.rate.toFixed(2)}</td></tr></table>`;}
-function policyTile(p){
-  p=p||{};const a=p.active;
-  if(!a)return `<div class="tile"><div class="l">Action policy</div><div class="v dim" style="font-size:15px">off</div><div class="s">no task has pushed one</div></div>`;
-  const last=(p.events||[]).filter(e=>e.task===a.task).slice(-1)[0];
-  return `<div class="tile ${p.vetoes?'hl':''}" title="tool calls are vetoed before the client executes them"><div class="l">Action policy</div><div class="v" style="font-size:15px">${esc(a.task)}</div><div class="s">${p.vetoes?'<span class="s-warn">'+fmt(p.vetoes)+' vetoed</span>':'<span class="s-ok">0 vetoed</span>'} · ${(a.protected_paths||[]).length} protected · install ${a.allow_install?'allowed':'declared only'}${last?'<br><span class="dim" title="'+esc(last.refused.map(r=>r.reason).join(' | '))+'">last: '+esc(last.refused[0].tool)+' — '+esc(last.refused[0].reason.slice(0,60))+'</span>':''}</div></div>`;}
-function relTable(u){
-  const p=saveSel(u);const rows=(p.by_model||[]).filter(m=>(m.rel_req||0)>0);
-  if(!rows.length)return `<tr><td colspan="7" class="idle">no generations counted yet (tracking starts with this gateway version)</td></tr>`;
-  const pc=(n,d)=>d?`${fmt(n)} <span class="dim">(${(100*n/d).toFixed(1)}%)</span>`:'—';
-  return `<tr><th>Model <span class="savesub">· ${esc(p.label)}</span></th><th class="num">Counted</th><th class="num" title="reply carried no content and no tool call">Empty</th><th class="num" title="empty because the reasoning stream hit the output cap first">Reasoning ate budget</th><th class="num" title="stopped at num_predict or the context window">Capped</th><th class="num" title="client asked for JSON/schema output and the reply did not parse">Bad JSON</th><th class="num">Usable</th></tr>`+
-    rows.map(m=>{const bad=(m.empty||0)+(m.bad_json||0);const ok=m.rel_req-bad;const cls=ok/m.rel_req>=0.97?'s-ok':ok/m.rel_req>=0.9?'s-warn':'s-bad';
-      return `<tr><td class="mono wrap">${esc(m.model)}</td><td class="num">${fmt(m.rel_req)}</td><td class="num">${pc(m.empty||0,m.rel_req)}</td><td class="num">${pc(m.empty_reasoning||0,m.rel_req)}</td><td class="num">${pc(m.capped||0,m.rel_req)}</td><td class="num">${pc(m.bad_json||0,m.rel_req)}</td><td class="num ${cls}"><b>${(100*ok/m.rel_req).toFixed(1)}%</b></td></tr>`;}).join('');}
-function renderSave(){if(!_saveU)return;utipHide();const t=$('savetile');if(t)t.outerHTML=saveTile(_saveU);
-  const s=$('ovsave');if(s)s.innerHTML=saveTable(_saveU);const m=$('ovmonths');if(m)m.innerHTML=saveMonthsTable(_saveU);const r=$('ovrel');if(r)r.innerHTML=relTable(_saveU);}
-const ktok=n=>{n=Number(n||0);return n>=1e6?(n/1e6).toFixed(2)+'M':n>=1e3?(n/1e3).toFixed(1)+'k':String(n);};
-const secs=ms=>{ms=Math.max(0,ms);const s=Math.floor(ms/1000);return Math.floor(s/60)+':'+String(s%60).padStart(2,'0');};
-const upt=s=>{const h=Math.floor(s/3600),m=Math.floor(s%3600/60);return (h?h+'h ':'')+m+'m';};
-const post=(action,extra)=>fetch(withTok('/_dash/action'),{method:'POST',
-  headers:{'Content-Type':'application/json'},body:JSON.stringify(Object.assign({action},extra||{}))});
-
-let D=null, page='overview', _if=[], _ifAt=0, _mctlSig='', _loglines=[];
-let _msort={k:'name',d:1}, _lib=null, _libLoading=false;
-
-/* ---------- shared renderers ---------- */
-function renderInflight(){
-  const el=$('inflight'); if(!el)return;
-  const dt=Date.now()-_ifAt;
-  el.innerHTML=_if.map(r=>{
-    const e=r.elapsed_ms+dt, stall=(r.phase==='streaming')?(r.stall_ms+dt):0;
-    const sev=e>180000?'bad':(e>60000?'warn':'');
-    const badge=stall>15000?`<span class="stall">no output ${Math.floor(stall/1000)}s</span>`:'';
-    const prog=r.phase==='streaming'?`${fmt(r.out)} tok · ${r.tps} tok/s`
-              :(r.phase==='queued'?'waiting for slot':'connecting…');
-    // output token bar vs the effective cap (if any)
-    let tbar='';
-    if(r.cap>0){
-      const pct=Math.min(100,Math.round(r.out/r.cap*100));
-      const bc=pct>=95?'hot':(pct>=80?'warn':'acc');
-      tbar=`<div class="tokbar"><div class="tokbar-l">
-          <span>output tokens</span>
-          <span class="mono ${pct>=95?'s-bad':pct>=80?'s-warn':'dim'}">${fmt(r.out)} / ${fmt(r.cap)} · ${pct}%</span></div>
-        <div class="bar ${bc}"><span style="width:${pct}%"></span></div></div>`;
-    } else if(r.phase==='streaming'){
-      tbar=`<div class="tokbar"><div class="tokbar-l"><span class="dim">output tokens</span>
-        <span class="mono dim">${fmt(r.out)} · uncapped</span></div></div>`;
-    }
-    return `<div class="ifrow ${sev}"><div class="ifmain"><span class="iftime mono">${secs(e)}</span>
-      <span class="ifmodel mono">${esc(r.model)}<span class="dim"> · ${esc(r.path)}</span></span>
-      ${r.source?`<span class="ifsrc" title="${esc(r.ua||'no user-agent')}${r.client?' — from '+esc(r.client):''}">${esc(r.source)}</span>`:''}
-      <span class="ifmeta">${prog}</span>${badge}
-      <button class="ifx" title="clear tracker row (does not kill a live generation)"
-        onclick="post('clear_inflight',{id:${r.id}}).then(tick)">✕</button></div>${tbar}</div>`;
-  }).join('')||'<div class="idle">idle — no requests in flight</div>';
-  const n=$('ifn'); if(n)n.textContent=_if.length||'';
-}
-function gpuBars(gpus){
-  return (gpus||[]).map(x=>{
-    const pct=x.total?Math.round(x.used/x.total*100):0;
-    // bar LENGTH = VRAM fullness (informational); COLOR = temperature (the real health
-    // signal). Full VRAM on an idle, cool card is normal — it should read calm, not alarming.
-    const t=x.temp;
-    const cls=(t!=null&&t>=84)?'hot':(t!=null&&t>=75)?'warn':'';
-    return `<div style="margin-bottom:13px">
-      <div style="display:flex;justify-content:space-between;gap:8px;font-size:12.5px">
-        <span>GPU ${x.index} <span class="dim">${esc((x.name||'').replace('NVIDIA GeForce ',''))}</span></span>
-        <span class="mono dim">${fmt(x.used)}/${fmt(x.total)} MiB · ${x.util}% · ${x.temp==null?'—':x.temp+'°C'}${x.power==null?'':' · '+Math.round(x.power)+' W'}</span></div>
-      <div class="bar ${cls}"><span style="width:${pct}%"></span></div></div>`;
-  }).join('')||'<div class="idle">no nvidia-smi</div>';
-}
-function statusCell(s){
-  const cls=s==='ok'?'s-ok':(s==='FAILED'?'s-bad':'s-warn');
-  return `<span class="${cls}">●</span> ${esc(s)}`;
-}
-function recentRows(list,limit){
-  return (list||[]).slice(0,limit||1e9).map(r=>{
-    const served=(r.fallback||r.why)?`${esc(r.requested||r.model)} <span class="faint">→</span> <b>${esc(r.model)}</b>`:esc(r.model);
-    const capbadge=r.capped?` <span class="chip bad" title="${r.cap_kind==='context'?'prompt filled the context window — no room left to reply':r.cap_kind==='output'?'hit the output cap ('+fmt(r.cap)+' tokens)':'stopped at length'}">capped: ${esc(r.cap_kind||'length')}</span>`:'';
-    const vetobadge=r.vetoes?` <span class="chip warn" title="${esc((r.veto_reasons||[]).join(' | '))}">vetoed ×${r.vetoes}</span>`:'';
-    const fl=r.flags||[];const relbadge=(fl.includes('empty_reasoning')?` <span class="chip bad" title="the model reasoned for ${fmt((r.shape||{}).thinking||0)} characters and hit the output cap before writing an answer">reasoning ate budget</span>`:fl.includes('empty')?` <span class="chip bad" title="the reply carried no content and no tool call">empty reply</span>`:'')+(fl.includes('bad_json')?` <span class="chip warn" title="structured output was requested and the reply does not parse as JSON">bad JSON</span>`:'');
-    const whybadge=r.why?` <span class="chip warn" title="the selected model lacks a capability this request needs (${esc(r.why)}) — the gateway rerouted it to a capable model">needs ${esc(r.why)}</span>`:'';
-    const tok=(r.in!=null&&r.out!=null&&(r.in||r.out))?`${ktok(r.in)} <span class="faint">→</span> ${ktok(r.out)}`:`~${ktok(r.tokens)}`;
-    const src=r.source?`<span class="srcchip" title="${esc(r.ua||'no user-agent')}${r.client?' — from '+esc(r.client):''}">${esc(r.source)}</span>`:'<span class="faint">—</span>';
-    return `<tr><td class="mono dim">${esc(r.t)}</td><td>${src}</td><td class="mono wrap">${served}${whybadge}${capbadge}${relbadge}${vetobadge}</td>
-      <td class="num mono">${tok}</td><td class="num mono dim">${ktok(r.ctx)}</td>
-      <td>${statusCell(r.status)}</td><td class="num dim">${fmt(r.ms)}</td></tr>`;
-  }).join('')||`<tr><td colspan="7" class="idle">no requests yet</td></tr>`;
-}
-const RECENT_HEAD=`<tr><th>Time</th><th>Source</th><th>Model (requested → served)</th><th class="num">Tokens in → out</th><th class="num">ctx</th><th>Status</th><th class="num">ms</th></tr>`;
-
-/* passthrough traffic: embeddings, /api/tags, pulls, non-chat /v1/*. It skips
-   context sizing and failover, so there is no ctx or requested->served story. */
-const PROXY_HEAD=`<tr><th>Time</th><th>Request</th><th>Model</th><th class="num">Bytes</th><th>Status</th><th class="num">ms</th></tr>`;
-function proxyRows(list,limit){
-  return (list||[]).slice(0,limit||1e9).map(r=>
-    `<tr><td class="mono dim">${esc(r.t)}</td>
-      <td class="mono wrap"><span class="faint">${esc(r.method)}</span> ${esc(r.path)}</td>
-      <td class="mono wrap dim">${r.model?esc(r.model):'—'}</td>
-      <td class="num mono dim">${fmt(r.bytes)}</td>
-      <td>${statusCell(r.status)}</td><td class="num dim">${fmt(r.ms)}</td></tr>`
-  ).join('')||`<tr><td colspan="6" class="idle">no passthrough traffic yet</td></tr>`;
-}
-
-/* the effective failover path: primary -> fallbacks, with each model's capabilities */
-function routeStrip(rt){
-  rt=rt||{}; const chain=rt.chain||[];
-  if(!chain.length)return '<div class="idle">no routing info</div>';
-  const strip=chain.map((x,i)=>{
-    const caps=x.caps?`<span class="faint"> · ${esc(x.caps.filter(c=>c!=='completion').join(', ')||'text-only')}</span>`:'';
-    const lbl=i?'':(rt.override?'override · ':'default · ');
-    return `${i?'<span class="faint" style="margin:0 8px">→</span>':''}<span class="chip ${i?'':'acc'} mono" title="${i?'fallback #'+i:'primary (serves Cline)'}">${lbl}${esc(x.model)}${caps}</span>`;
-  }).join('');
-  return `<div style="line-height:2.2">${strip}</div>
-    <div class="note" style="margin-top:6px">Attempt order for Cline traffic. <b>Capability failover:</b> a request is routed
-    past any model missing something it needs — e.g. screenshots in the task need <b>vision</b> — straight to the next capable
-    model (shown as a <span class="chip warn">needs vision</span> row + the caps-rerouted counter). A client-sent <b>think</b>
-    flag is simply stripped for non-thinking models (think:stripped in the log) — the chosen model keeps serving. <b>Error
-    failover:</b> a failed attempt (timeout / upstream error) falls through to the next model in the chain (counted as fb).</div>`;
-}
-
-const GPU_TEMP_WARN=80;      // temp line turns red at/above this °C (thermal watch)
-const HSERIES=[{k:'mem',c:'#4dabf7',f:g=>g.tot?g.u/g.tot*100:0},
-               {k:'util',c:'#51cf66',f:g=>g.util},
-               {k:'temp',c:'#ffa94d',f:g=>g.temp,warn:GPU_TEMP_WARN}];
-let _hist={data:[],H:150};   // latest samples, shared with the hover handlers
-
-function drawChart(cv,i,hoverJ){
-  const hist=_hist.data, H=_hist.H; if(!hist.length)return;
-  const W=cv.clientWidth||700, dpr=window.devicePixelRatio||1;
-  cv.width=W*dpr; cv.height=H*dpr;
-  const ctx=cv.getContext('2d'); ctx.setTransform(dpr,0,0,dpr,0,0); ctx.clearRect(0,0,W,H);
-  ctx.strokeStyle='rgba(255,255,255,.05)'; ctx.lineWidth=1;
-  [0.25,0.5,0.75].forEach(f=>{ctx.beginPath();ctx.moveTo(0,H*f+.5);ctx.lineTo(W,H*f+.5);ctx.stroke();});
-  HSERIES.forEach(sr=>{
-    if(sr.warn){
-      // segment-by-segment so the line goes RED wherever it crosses the threshold
-      let prev=null;
-      hist.forEach((smp,j)=>{
-        const g=smp.g.find(x=>x.i===i); if(!g)return;
-        const raw=Number(sr.f(g))||0, v=Math.max(0,Math.min(100,raw));
-        const x=hist.length>1?j/(hist.length-1)*W:0, y=H-3-(v/100)*(H-6);
-        if(prev){
-          ctx.beginPath();
-          ctx.strokeStyle=(raw>=sr.warn||prev.raw>=sr.warn)?'#ff6b6b':sr.c;
-          ctx.lineWidth=1.6; ctx.moveTo(prev.x,prev.y); ctx.lineTo(x,y); ctx.stroke();
-        }
-        prev={x,y,raw};
-      });
-    } else {
-      ctx.beginPath(); ctx.strokeStyle=sr.c; ctx.lineWidth=1.6; let st=false;
-      hist.forEach((smp,j)=>{
-        const g=smp.g.find(x=>x.i===i); if(!g)return;
-        const v=Math.max(0,Math.min(100,Number(sr.f(g))||0));
-        const x=hist.length>1?j/(hist.length-1)*W:0, y=H-3-(v/100)*(H-6);
-        st?ctx.lineTo(x,y):(ctx.moveTo(x,y),st=true);
-      });
-      ctx.stroke();
-    }
-  });
-  if(hoverJ!=null && hist[hoverJ]){         // crosshair + dots at hovered sample
-    const x=hist.length>1?hoverJ/(hist.length-1)*W:0;
-    ctx.strokeStyle='rgba(255,255,255,.35)'; ctx.lineWidth=1;
-    ctx.beginPath(); ctx.moveTo(x+.5,0); ctx.lineTo(x+.5,H); ctx.stroke();
-    const g=hist[hoverJ].g.find(z=>z.i===i);
-    if(g)HSERIES.forEach(sr=>{
-      const v=Math.max(0,Math.min(100,Number(sr.f(g))||0)), y=H-3-(v/100)*(H-6);
-      ctx.beginPath(); ctx.fillStyle=sr.c; ctx.arc(x,y,2.7,0,7); ctx.fill();
-    });
-  }
-}
-function hookHover(cv,i){
-  if(cv.dataset.hooked)return; cv.dataset.hooked='1';
-  cv.style.cursor='crosshair';
-  cv.addEventListener('mousemove',ev=>{
-    const hist=_hist.data; if(!hist.length)return;
-    const rect=cv.getBoundingClientRect();
-    const j=Math.max(0,Math.min(hist.length-1,Math.round((ev.clientX-rect.left)/rect.width*(hist.length-1))));
-    drawChart(cv,i,j); showTip(ev,hist[j],i);
-  });
-  cv.addEventListener('mouseleave',()=>{ drawChart(cv,i,null); hideTip(); });
-}
-function showTip(ev,smp,i){
-  let t=$('_gputip');
-  if(!t){t=document.createElement('div');t.id='_gputip';t.className='gputip';document.body.appendChild(t);}
-  const g=(smp.g||[]).find(z=>z.i===i)||{};
-  const mem=g.tot?Math.round(g.u/g.tot*100):0;
-  const tm=new Date(smp.t*1000).toLocaleTimeString();
-  t.innerHTML=`<div class="tt-t">GPU ${i} <span class="dim">· ${tm}</span></div>
-    <div><i style="background:#4dabf7"></i>mem <b>${mem}%</b> <span class="dim">${fmt(g.u)} MiB</span></div>
-    <div><i style="background:#51cf66"></i>util <b>${g.util==null?'—':g.util+'%'}</b></div>
-    <div><i style="background:#ffa94d"></i>temp <b>${g.temp==null?'—':g.temp+'°C'}</b></div>
-    ${g.p==null?'':`<div><i style="background:transparent"></i><span class="dim">${Math.round(g.p)} W</span></div>`}`;
-  t.style.display='block';
-  const pad=14,w=t.offsetWidth,h=t.offsetHeight;
-  let x=ev.clientX+pad,y=ev.clientY+pad;
-  if(x+w>innerWidth)x=ev.clientX-w-pad;
-  if(y+h>innerHeight)y=ev.clientY-h-pad;
-  t.style.left=x+'px'; t.style.top=y+'px';
-}
-function hideTip(){const t=$('_gputip'); if(t)t.style.display='none';}
-
-function drawHist(hist,prefix,H){
-  _hist={data:hist,H:H};
-  const last=hist[hist.length-1]; if(!last)return;
-  const span=hist.length>1?last.t-hist[0].t:0;
-  last.g.forEach(gg=>{
-    const i=gg.i, cv=$(prefix+i); if(!cv)return;
-    drawChart(cv,i,null);
-    hookHover(cv,i);
-    const hd=$(prefix+'h'+i);
-    if(hd){const mem=gg.tot?Math.round(gg.u/gg.tot*100):0;
-      hd.innerHTML=`<span><b>GPU ${i}</b> <span class="dim">· last ${span>=3600?(span/3600).toFixed(1)+' h':Math.max(1,Math.round(span/60))+' min'} · hover for values</span></span>
-      <span class="legend mono"><i style="background:#4dabf7"></i>mem ${mem}%
-      <i style="background:#51cf66"></i>util ${gg.util==null?'—':gg.util+'%'}
-      <i style="background:${gg.temp>=GPU_TEMP_WARN?'#ff6b6b':'#ffa94d'}"></i><span style="${gg.temp>=GPU_TEMP_WARN?'color:#ff6b6b;font-weight:600':''}">${gg.temp==null?'—':gg.temp+'°C'}</span>
-      ${gg.p==null?'':'<span class="faint" style="margin-left:12px">'+Math.round(gg.p)+' W</span>'}</span>`;}
-  });
-}
-
-/* ---------- pages ---------- */
-/* ---------- agent-ci: pipeline control + transcript ---------- */
-const AC_STAGES=['PREPARING','BUILDING','VALIDATING','REVIEWING','REPAIRING'];
-const AC_STAGE_LABEL={PREPARING:'prepare worktree',BUILDING:'builder (LLM) working',
- VALIDATING:'running acceptance checks',REVIEWING:'reviewer (LLM) judging',
- REPAIRING:'writing repair prompt'};
-
-function acDur(sec){sec=Math.max(0,Math.round(sec));
- if(sec<90)return sec+'s';
- const m=Math.floor(sec/60);return m<90?m+'m '+(sec%60)+'s':Math.floor(m/60)+'h '+(m%60)+'m'}
-
-// ---- multi-project: which agent-ci dashboard this page is looking at
-let _acProject=(()=>{try{return localStorage.getItem('acProject')||''}catch(e){return ''}})();
-let _acProjects=[];
-// the LAN token: taken from the ?t= the link carried, then remembered
-const TOK=(()=>{const u=new URL(location.href);const t=u.searchParams.get('t');
-  if(t){try{localStorage.setItem('gwToken',t)}catch(e){}
-    u.searchParams.delete('t');history.replaceState({},'',u.toString());return t}
-  try{return localStorage.getItem('gwToken')||''}catch(e){return ''}})();
-function withTok(path){
-  if(!TOK)return path;
-  return path+(path.includes('?')?'&':'?')+'t='+encodeURIComponent(TOK);
-}
-function acUrl(path){
-  const p=_acProject?path+(path.includes('?')?'&':'?')+'project='+encodeURIComponent(_acProject):path;
-  return withTok(p);
-}
-function acSetProject(name){
-  _acProject=name||'';
-  try{localStorage.setItem('acProject',_acProject)}catch(e){}
-  _acBriefing=null; _acRoles=null;
-  if(page==='agentci')PAGES.agentci.update();
-}
-async function acLoadProjects(){
-  try{ _acProjects=(await(await fetch(withTok('/_dash/agentci/projects'),{cache:'no-store'})).json()).projects||[]; }
-  catch(e){ _acProjects=[]; }
-  if(_acProject && !_acProjects.some(p=>p.name===_acProject)) _acProject='';
-  // With two projects the page opened on the first one by name, which was the
-  // finished one: every filter offered "passed" and nothing else, and the
-  // reader's own project was one click away and easy to miss (2026-09-11).
-  if(!_acProject && _acProjects.length>1){
-    const busy=_acProjects.find(p=>p.online&&p.task)
-            || _acProjects.find(p=>p.online&&p.human_required);
-    if(busy) _acProject=busy.name;
-  }
-  acRenderProjects();
-}
-function acRenderProjects(){
-  const el=$('acproj'); if(!el)return;
-  if(_acProjects.length<2){ el.innerHTML=_acProjects.length?`<span class="dim">project <b>${esc(_acProjects[0].name)}</b></span>`:''; return; }
-  const cur=_acProject||_acProjects[0].name;
-  el.innerHTML=`<label class="dim">project</label> <select id="acprojsel" class="btn" onchange="acSetProject(this.value)">`+
-    _acProjects.map(p=>{
-      const tag=!p.online?' · offline':p.task?` · ${esc(p.task)} ${esc((p.status||'').toLowerCase())}`:p.human_required?' · human required':' · idle';
-      return `<option value="${esc(p.name)}"${p.name===cur?' selected':''}>${esc(p.name)}${tag}</option>`;
-    }).join('')+`</select>`;
-}
-
-// ---- task page: one task's spec, runs, attempts and findings, in place
-let _acTaskOpen='';
-function acCloseTask(){ _acTaskOpen=''; const el=$('actask'); if(el)el.innerHTML=''; }
-async function acOpenTask(id){
-  const el=$('actask'); if(!el)return;
-  if(_acTaskOpen===id){acCloseTask();return}
-  _acTaskOpen=id;
-  el.innerHTML='<div class="actaskp"><div class="dim">loading '+acEsc(id)+'…</div></div>';
-  let d;
-  try{ d=await(await fetch(acUrl('/_dash/agentci/task?id='+encodeURIComponent(id)),{cache:'no-store'})).json(); }
-  catch(e){ el.innerHTML='<div class="actaskp s-bad">could not load '+acEsc(id)+'</div>'; return; }
-  if(!d||d.detail){ el.innerHTML='<div class="actaskp s-bad">'+acEsc((d&&d.detail)||'unknown task')+'</div>'; return; }
-  el.innerHTML=acTaskPanel(d);
-  // the panel lives above the stage matrix, so opening a row from further down
-  // the table used to render it off-screen and read as "nothing happened"
-  try{ el.scrollIntoView({behavior:'smooth',block:'nearest'}); }catch(e){}
-}
-function acTaskPanel(d){
-  const sp=d.spec||{};
-  const stcls={PASSED:'ok',RUNNING:'acc',ELIGIBLE:'',BLOCKED:'warn',UNKNOWN:'warn'}[d.state]||'';
-  const esc=d.escalation_cap?` · escalation ${d.escalations_used}/${d.escalation_cap}`:'';
-  let h=`<div class="actaskp"><div class="actaskh"><b>${acEsc(d.id)}</b> `+
-    `<span class="chip ${stcls}">${acEsc(d.state)}</span> ${acEsc(sp.title||'')}`+
-    `<span class="faint">${esc}</span>`+
-    `<button class="btn" style="float:right" onclick="acCloseTask()">close</button></div>`;
-  const ra=d.required_action;
-  if(ra&&ra.headline){
-    h+=`<div class="acnext warn"><b>Required action</b> ${acEsc(ra.headline)}`+
-       (ra.why?`<div class="faint">${acEsc(ra.why)}</div>`:'')+
-       ((ra.steps||[]).length?`<ol class="acsteps">${ra.steps.map(x=>`<li>${acEsc(x)}</li>`).join('')}</ol>`:'')+
-       `</div>`;
-  }
-  if(sp.objective) h+=`<div class="sec"><h3>Objective</h3><div class="wrap">${acEsc(sp.objective)}</div></div>`;
-  if((sp.requirements||[]).length) h+=`<div class="sec"><h3>Requirements</h3><ul class="acreq">`+
-    sp.requirements.map(r=>`<li>${acEsc(r)}</li>`).join('')+`</ul></div>`;
-  if((sp.acceptance||[]).length) h+=`<div class="sec"><h3>Acceptance (run by the supervisor)</h3>`+
-    sp.acceptance.map(c=>`<div class="acblk"><b>${acEsc(c.id)}</b>${c.required===false?' <span class="faint">optional</span>':''}`+
-      `<div class="faint mono wrap">${acEsc(c.command)}</div></div>`).join('')+`</div>`;
-  if((sp.depends_on||[]).length||(sp.owned_paths||[]).length)
-    h+=`<div class="faint">depends on ${(sp.depends_on||[]).map(acEsc).join(', ')||'nothing'}`+
-       ((sp.owned_paths||[]).length?` · owns ${sp.owned_paths.map(acEsc).join(', ')}`:'')+`</div>`;
-  const lr=d.latest_run;
-  if(lr&&(lr.attempts||[]).length){
-    h+=`<div class="sec"><h3>Latest run <span class="faint mono">${acEsc(lr.run_id||'')}</span> · ${acEsc(lr.status||'')}</h3>`+
-      `<table><tr><th>attempt</th><th>failing checks</th><th>verdict</th><th>class</th><th>findings</th><th>files</th></tr>`+
-      lr.attempts.map(a=>`<tr><td>${a.attempt}</td><td class="mono">${(a.failing||[]).map(acEsc).join(', ')||'<span class="s-ok">none</span>'}</td>`+
-        `<td>${acEsc(a.verdict||'')}</td><td class="mono" title="${acEsc(a.reason||'')}">${acEsc(a.class||'')}</td>`+
-        `<td class="mono">${(a.open_findings||[]).length?'open '+a.open_findings.map(acEsc).join(','):''}`+
-        `${(a.resolved_findings||[]).length?' resolved '+a.resolved_findings.map(acEsc).join(','):''}</td>`+
-        `<td class="faint mono">${(a.changed_files||[]).slice(0,6).map(acEsc).join(', ')}${(a.changed_files||[]).length>6?' …':''}</td></tr>`).join('')+
-      `</table></div>`;
-    if((lr.findings||[]).length) h+=`<div class="sec"><h3>Findings</h3>`+
-      lr.findings.map(f=>`<div class="acblk"><span class="mono ${f.status==='resolved'?'s-ok':'s-warn'}">${acEsc(f.id)} [${acEsc(f.priority||'')}] ${acEsc(f.status||'')}</span> `+
-        `${f.file?`<span class="faint mono">${acEsc(f.file)}${f.start?':'+f.start:''}</span> `:''}${acEsc(f.title||'')}</div>`).join('')+`</div>`;
-  }
-  if((d.runs||[]).length) h+=`<div class="sec"><h3>Runs</h3><table><tr><th>run</th><th>status</th><th>attempts</th><th>started</th><th>why it stopped</th><th></th></tr>`+
-    d.runs.map(r=>`<tr><td class="mono">${acEsc((r.run_id||'').slice(4,19))}</td><td>${acEsc(r.status||'')}</td><td>${r.attempt||''}</td>`+
-      `<td class="faint">${acEsc((r.started_at||'').slice(0,16).replace('T',' '))}</td>`+
-      `<td class="faint wrap">${acEsc(r.stall_kind||'')}${r.failure_reason?' — '+acEsc(r.failure_reason.slice(0,120)):''}${r.commit?' · '+acEsc(r.commit):''}</td>`+
-      `<td><a href="#" onclick="acShowRun('${acEsc(r.run_id||'')}');return false">transcript</a></td></tr>`).join('')+`</table></div>`;
-  return h+'</div>';
-}
-
-// ---- ask the local model about this project
-let _acAskHist=[], _acAskBusy=false;
-function acAskToggle(){
-  const b=$('acaskbody'); if(!b)return;
-  b.hidden=!b.hidden;
-  $('acasktoggle').textContent=b.hidden?'open':'hide';
-  if(!b.hidden && !_acAskHist.length) acAsk('How are we doing right now?');
-}
-function acAskAdd(role,text){
-  _acAskHist.push({role,content:text});
-  const log=$('acasklog'); if(!log)return;
-  const who=role==='user'?'you':'local model';
-  log.insertAdjacentHTML('beforeend',
-    `<div class="acaskmsg ${role}"><span class="acaskwho">${who}</span>`+
-    `<div>${acEsc(text).replace(/\n/g,'<br>')}</div></div>`);
-  log.scrollTop=log.scrollHeight;
-}
-async function acAsk(preset){
-  if(_acAskBusy)return;
-  const input=$('acaskin');
-  const text=(preset||(input?input.value:'')||'').trim();
-  if(!text)return;
-  if(input && !preset)input.value='';
-  acAskAdd('user',text);
-  _acAskBusy=true; $('acasksend').textContent='…';
-  const log=$('acasklog');
-  log.insertAdjacentHTML('beforeend','<div class="acaskmsg pending" id="acaskpending">'+
-    '<span class="acaskwho">local model</span><div class="faint">reading the live state…</div></div>');
-  log.scrollTop=log.scrollHeight;
-  try{
-    const r=await fetch(acUrl('/_dash/agentci/chat'),{method:'POST',
-      headers:{'Content-Type':'application/json','X-Gateway-Token':TOK},
-      body:JSON.stringify({message:text,history:_acAskHist.slice(0,-1)})});
-    const b=await r.json();
-    document.getElementById('acaskpending')?.remove();
-    acAskAdd('assistant',b.reply||'(no answer)');
-  }catch(e){
-    document.getElementById('acaskpending')?.remove();
-    acAskAdd('assistant','I could not reach the gateway: '+e.message);
-  }
-  _acAskBusy=false; $('acasksend').textContent='ask';
-}
-
-async function acAct(action,task_id){
-  const msg=$('acmsg'); msg.textContent='working…';
-  try{
-    const res=await fetch(acUrl('/_dash/agentci/action'),{method:'POST',
-      headers:{'Content-Type':'application/json','X-Gateway-Token':TOK},
-      body:JSON.stringify(task_id?{action,task_id}:{action})});
-    const b=await res.json();
-    msg.textContent=(res.ok?'started: ':'refused: ')+(b.detail||JSON.stringify(b));
-    msg.className='acmsg '+(res.ok?'s-ok':'s-warn');
-  }catch(e){ msg.textContent='request failed: '+e; msg.className='acmsg s-bad' }
-  _acSig='';                       // force a redraw on the next poll
-  setTimeout(()=>PAGES.agentci.update(),700);
-}
-function acBtn(label,action,task_id,warn){
-  return `<button class="btn${warn?' warn':''}" onclick="acAct('${action}'`+
-         (task_id?`,'${acEsc(task_id)}'`:'')+`)">${label}</button>`;
-}
-
-function acStepper(st){
-  const a=st.active_run;
-  if(!a||!AC_STAGES.includes(a.status))return '';
-  const i=AC_STAGES.indexOf(a.status);
-  return AC_STAGES.map((s,j)=>
-    `<span class="acs ${j<i?'done':(j===i?'now':'')}">${s}</span>`).join('');
-}
-
-function acNext(st){
-  const g=st.suggestion; if(!g)return '';
-  const cls={running:'run',human_required:'warn',error:'bad',stale:'warn'}[g.kind]||'ok';
-  const link=g.link?` <a href="${acUrl('/_dash/agentci/human_required')}" target="_blank">full report →</a>`:'';
-  // name each blocker with its command, so the fix can start here rather than
-  // in a report the reader has to go find
-  const det=(g.detail||[]).map(d=>
-    `<div class="acblk"><span class="mono ${d.result==='TIMEOUT'?'s-warn':'s-bad'}">`+
-    `${acEsc(d.result)}</span> <b>${acEsc(d.check_id)}</b>`+
-    (d.error?`<div class="acerr mono">${acEsc(d.error)}</div>`:'')+
-    `<div class="faint mono wrap">${acEsc(d.command)}</div></div>`).join('');
-  // the required action, when the pipeline has worked out what a person must
-  // change before a re-run can help
-  const r=g.required||null;
-  const steps=r&&r.steps&&r.steps.length?`<ol class="acsteps">${r.steps.map(x=>`<li>${acEsc(x)}</li>`).join('')}</ol>`:'';
-  const why=r&&r.why?`<div class="faint">${acEsc(r.why)}</div>`:'';
-  const rr=r?`<div class="faint">Does a plain re-run help? <b>${acEsc(r.rerun_helps||'')}</b></div>`:'';
-  return `<div class="acnext ${cls}"><b>${r?'Required action':'Next'}</b> ${acEsc(g.text)}${link}${why}${steps}${rr}${det}</div>`;
-}
-
-function acButtons(st){
-  const a=st.active_run,busy=a&&!st.active_stale,g=st.suggestion||{};
-  const b=[];
-  if(busy){ b.push(acBtn('■ stop','stop',null,1)) }
-  else{
-    if(g.action==='run'&&g.task_id) b.push(acBtn('▶ run '+acEsc(g.task_id),'run',g.task_id));
-    if(a&&st.active_stale) b.push(acBtn('⟲ resume','resume'));
-    b.push(acBtn('▶ next eligible','next'));
-    b.push(acBtn('▶▶ auto (all)','auto'));
-  }
-  if(st.stop_requested) b.push('<span class="chip warn">STOP requested</span>');
-  return b.join('');
-}
-
-function acProgress(st){
-  const t=st.tasks||[]; if(!t.length)return '';
-  const a=st.active_run;
-  const n={PASSED:0,ELIGIBLE:0,BLOCKED:0};
-  t.forEach(x=>{n[x.state]=(n[x.state]||0)+1});
-  const running=a?1:0, passed=n.PASSED||0, total=t.length;
-  const pct=Math.round(100*passed/total);
-  const seg=(cnt,cls)=>cnt?`<span class="acpseg ${cls}" style="flex:${cnt}"></span>`:'';
-  return `<div class="acpbar">${seg(passed,'p')}${seg(running,'r')}`+
-    `${seg((n.ELIGIBLE||0)-running,'e')}${seg(n.BLOCKED||0,'b')}</div>`+
-    `<div class="acplbl"><b>${passed}/${total} passed (${pct}%)</b>`+
-    (a?` · <span class="s-acc">1 running (${acEsc(a.task_id)})</span>`:'')+
-    ` · ${(n.ELIGIBLE||0)-running} eligible · ${n.BLOCKED||0} blocked</div>`;
-}
-
-function acChain(st){
-  // the journey in DEPENDENCY order — the table below sorts by state, which
-  // scrambles the actual path through the work
-  const t=st.tasks||[]; if(!t.length)return '';
-  const by={}; t.forEach(x=>by[x.id]=x);
-  const seen=new Set(), order=[];
-  const visit=id=>{ if(seen.has(id)||!by[id])return; seen.add(id);
-    (by[id].depends_on||[]).forEach(visit); order.push(by[id]); };
-  t.map(x=>x.id).sort().forEach(visit);
-  const a=st.active_run, esc=st.escalation;
-  return '<div class="acchain">'+order.map(x=>{
-    let cls='b', ico='○';
-    if(x.state==='PASSED'){cls='p';ico='✓'}
-    else if(a&&x.id===a.task_id){cls='r';ico='▶'}
-    else if(esc&&esc.alive&&x.id===esc.task_id){cls='r';ico='☁'}
-    else if(x.state==='ELIGIBLE'){cls='e';ico='◌'}
-    return `<span class="acch ${cls}" title="${acEsc(x.title)} [${acEsc(x.state)}] — click for the task page" `+
-           `onclick="acOpenTask('${acEsc(x.id)}')">`+
-           `${ico} ${acEsc(x.id.replace('TASK-',''))}</span>`;
-  }).join('<span class="faint">→</span>')+'</div>';
-}
-
-function acActivity(st){
-  const esc=st.escalation;
-  if(esc&&esc.alive){
-    const lines=(esc.log_tail&&esc.log_tail.length)?esc.log_tail
-      :['(waiting for Claude\'s first streamed event…)'];
-    return `<div class="acactbox" style="border-left-color:var(--purple)">`+
-      `<div><span class="dim">Claude is working ${acEsc(esc.task_id)} — live:</span></div>`+
-      `<div class="acactlog mono">`+lines.map(l=>acEsc(l)).join('<br>')+`</div></div>`;
-  }
-  const a=st.active_run, act=st.activity;
-  if(!a||!act)return '';
-  let h='<div class="acactbox">';
-  if(act.files_changed){
-    const more=act.files_changed>act.files.length?` … +${act.files_changed-act.files.length} more`:'';
-    h+=`<div><span class="dim">✎ ${act.files_changed} file${act.files_changed!==1?'s':''} changing:</span> `+
-       `<span class="mono wrap">${act.files.map(acEsc).join(', ')}${more}</span></div>`;
-  }
-  if(act.log&&act.log.length){
-    h+=`<div class="acactlog mono">`+
-       act.log.slice(-6).map(l=>acEsc(l)).join('<br>')+`</div>`;
-  }
-  return h+'</div>';
-}
-
-function acGates(st){
-  const r=st.active_run||st.last_finished;
-  const v=(r&&r.validation_results)||[];
-  if(!v.length)return '<span class="dim">no validation yet</span>';
-  return '<table>'+v.map(c=>{
-    const cls=c.result==='PASS'?'s-ok':(c.result==='TIMEOUT'?'s-warn':'s-bad');
-    return `<tr><td class="mono ${cls}">${c.result==='PASS'?'✓':'✗'} ${acEsc(c.check_id)}</td>`+
-      `<td class="dim mono wrap">${acEsc(c.command||'')}</td>`+
-      `<td class="num dim">${c.duration_seconds!=null?c.duration_seconds+'s':''}</td>`+
-      `<td class="dim">${c.required?'required':'optional'}</td></tr>`;
-  }).join('')+'</table>';
-}
-
-function acFinalizer(x){
-  // who actually got this task over the line: the local builder/reviewer, or
-  // the Claude Code escalation that runs after max_attempts. Validation stays
-  // the only completion authority either way.
-  const att = x.attempts?`<span class="dim"> ${x.attempts} att</span>`:'';
-  if(x.finalized_by==='claude') return `<span class="s-warn">Claude</span>${att}`;
-  if(x.finalized_by==='local')  return `<span class="s-ok">local</span>${att}`;
-  if(x.escalations)             return `<span class="s-warn">Claude ran</span>${att}`;
-  return att;
-}
-
-/* The Tasks table's own state filter. The Stages table's filter lists only the
-   states of tasks that have RUN, so ELIGIBLE and BLOCKED -- the ones a reader
-   asks for ("what is waiting?") -- could never appear in it (2026-09-11). */
-function acTaskFLoad(){
-  try{ const f=JSON.parse(localStorage.getItem('acTaskF')||'null');
-       if(Array.isArray(f)) return f; }catch(e){}
-  return [];
-}
-let _acTaskF=acTaskFLoad();
-function acTaskRedraw(){
-  // from the status we already hold: waiting for the next 3 s poll left the
-  // table showing every row while the reader had just ticked a state
-  if(_acStatus) acSet('actasks',acTasks(_acStatus));
-  else if(page==='agentci'&&D) PAGES.agentci.update();
-}
-function acTaskToggle(v,on){
-  const s=new Set(_acTaskF); if(on)s.add(v); else s.delete(v);
-  _acTaskF=[...s];
-  try{localStorage.setItem('acTaskF',JSON.stringify(_acTaskF))}catch(e){}
-  acTaskRedraw();
-}
-function acTaskClear(){
-  _acTaskF=[];
-  try{localStorage.setItem('acTaskF','[]')}catch(e){}
-  acTaskRedraw();
-}
-// the same <details> + checkboxes control as the Stages filter, its own state
-function acTaskMenu(states){
-  const el=$('acts-state'); if(!el) return;
-  const sel=new Set(_acTaskF);
-  const all=Array.from(new Set(states.concat([...sel])));
-  const ord={RUNNING:0,ELIGIBLE:1,BLOCKED:2,PASSED:3};
-  all.sort((a,b)=>(ord[a]??9)-(ord[b]??9)||String(a).localeCompare(b));
-  const sum=!sel.size?'state: all':sel.size<=2?`state: ${[...sel].join(', ')}`:`state: ${sel.size} selected`;
-  const html=`<summary class="mxfs${sel.size?' on':''}">${acEsc(sum)} ▾</summary><div class="mxmsp">`+
-    all.map(v=>`<label><input type="checkbox" value="${acEsc(v)}"${sel.has(v)?' checked':''}`+
-      ` onchange="acTaskToggle(this.value,this.checked)"> `+
-      `<span class="mxs ${acEsc(v)}">${acEsc(v)}</span></label>`).join('')+'</div>';
-  if(el._html===html) return;
-  if(el.open){ const s=el.querySelector('summary');
-    if(s){ s.textContent=sum+' ▾'; s.className='mxfs'+(sel.size?' on':''); } return; }
-  el.innerHTML=html; el._html=html;
-}
-function acTasks(st){
-  if(st.tasks_error)return `<div class="s-bad wrap">${acEsc(st.tasks_error)}</div>`;
-  const t=st.tasks||[];
-  if(!t.length)return '<span class="dim">no tasks defined</span>';
-  const runId=st.active_run&&st.active_run.task_id;
-  const order={RUNNING:0,ELIGIBLE:1,BLOCKED:2,PASSED:3};
-  const all=t.map(x=>({...x,state:x.id===runId?'RUNNING':x.state}))
-    .sort((a,b)=>(order[a.state]??4)-(order[b.state]??4)||a.id.localeCompare(b.id));
-  acTaskMenu(all.map(x=>x.state));
-  const fs=new Set(_acTaskF);
-  const rows=fs.size?all.filter(x=>fs.has(x.state)):all;
-  $('actn').textContent=fs.size?`${rows.length} of ${all.length}`:all.length;
-  const cl=$('actsx'); if(cl)cl.hidden=!fs.size;
-  if(!rows.length)return '<span class="dim">no task in this state</span>';
-  return '<table>'+rows.map(x=>{
-    const cls={PASSED:'s-ok',ELIGIBLE:'s-acc',BLOCKED:'faint',RUNNING:'s-warn'}[x.state]||'';
-    const mark=x.state==='RUNNING'?'▶ ':'';
-    return `<tr class="acrow" title="click for the task page" `+
-      `onclick="acOpenTask('${acEsc(x.id)}')"><td class="mono ${cls}">${mark}${acEsc(x.state)}</td>`+
-      `<td class="mono acid">${acEsc(x.id)}</td><td class="wrap">${acEsc(x.title)}</td>`+
-      `<td class="dim mono">${(x.depends_on||[]).map(acEsc).join(', ')}</td>`+
-      `<td class="mono">${acFinalizer(x)}</td></tr>`;
-  }).join('')+'</table>';
-}
-
-let _acBriefing = null;
-
-async function acFetchBriefing(){
-  if(_acBriefing !== null) return _acBriefing;
-  const r = await fetch(acUrl('/_dash/agentci/briefing'), {cache:'no-store'});
-  _acBriefing = await r.text();
-  return _acBriefing;
-}
-
-async function acToggleBriefing(){
-  const body = $('acbriefbody'), btn = $('acbrieftoggle');
-  if(!body.hidden){ body.hidden = true; btn.textContent = 'show'; return }
-  body.textContent = 'loading…'; body.hidden = false; btn.textContent = 'hide';
-  body.textContent = (await acFetchBriefing()) || '(agent-ci is not running)';
-}
-
-async function acCopyBriefing(){
-  const msg = $('acbriefmsg');
-  const text = await acFetchBriefing();
-  if(!text){ msg.textContent = 'agent-ci is not running'; return }
-  try{
-    await navigator.clipboard.writeText(text);
-    msg.textContent = `copied ${text.length.toLocaleString()} chars`;
-  }catch(e){
-    // clipboard needs a secure context; fall back to selecting the text
-    const body = $('acbriefbody');
-    body.hidden = false; body.textContent = text; $('acbrieftoggle').textContent = 'hide';
-    const r = document.createRange(); r.selectNodeContents(body);
-    const sel = getSelection(); sel.removeAllRanges(); sel.addRange(r);
-    msg.textContent = 'selected — press Ctrl+C';
-  }
-  setTimeout(()=>{ msg.textContent = '' }, 4000);
-}
-
-let _acRoles=null, _acModels=null;
-async function acLoadRoles(){
-  try{
-    if(!_acModels){
-      const m=await(await fetch('/v1/models',{cache:'no-store'})).json();
-      _acModels=(m.data||[]).map(x=>x.id).filter(x=>!x.includes('embedding'));
-    }
-    _acRoles=await(await fetch(acUrl('/_dash/agentci/roles'),{cache:'no-store'})).json();
-  }catch(e){}
-  acRenderRoles();
-}
-function acRenderRoles(){
-  const el=$('acroles'); if(!el||!_acRoles||!_acModels)return;
-  if(el.dataset.open!=='1'){ // collapsed summary line
-    el.innerHTML=`<div class="acrolesbar"><span class="dim">model roles</span> `+
-      ['builder','reviewer','test_audit'].map(r=>
-        `<span class="mono">${r.replace('test_audit','auditor')}: <b>${acEsc(_acRoles[r]||'off')}</b></span>`).join(' · ')+
-      ` <button class="btn" onclick="$('acroles').dataset.open='1';acRenderRoles()">change</button></div>`;
-    return;
-  }
-  const sel=r=>{
-    const opts=(r==='test_audit'?['',..._acModels]:_acModels).map(m=>
-      `<option value="${acEsc(m)}"${m===(_acRoles[r]||'')?' selected':''}>${acEsc(m||'(off)')}</option>`).join('');
-    return `<label class="acrole">${r.replace('test_audit','auditor')}
-      <select id="acrole_${r}" class="inp">${opts}</select></label>`;
-  };
-  el.innerHTML=`<div class="acrolesbar open">`+
-    ['builder','reviewer','test_audit'].map(sel).join('')+
-    `<button class="btn" onclick="acApplyRoles()">apply</button>`+
-    `<button class="btn" onclick="$('acroles').dataset.open='0';acRenderRoles()">cancel</button>`+
-    `<span id="acrolemsg" class="dim"></span></div>`+
-    `<div class="faint" style="font-size:11px;margin:4px 0 0">applies when the NEXT run starts — a running attempt keeps its models</div>`;
-}
-async function acApplyRoles(){
-  const body={};
-  for(const r of ['builder','reviewer','test_audit']){
-    const v=document.getElementById('acrole_'+r).value;
-    if(v!==(_acRoles[r]||'')) body[r]=v||'';
-  }
-  const msg=$('acrolemsg');
-  if(!Object.keys(body).length){msg.textContent='no changes';return}
-  try{
-    const res=await fetch(acUrl('/_dash/agentci/roles'),{method:'POST',
-      headers:{'Content-Type':'application/json','X-Gateway-Token':TOK},body:JSON.stringify(body)});
-    const b=await res.json();
-    msg.textContent=b.detail||JSON.stringify(b);
-    _acRoles=null; $('acroles').dataset.open='0';
-    setTimeout(acLoadRoles,600);
-  }catch(e){msg.textContent='failed: '+e}
-}
-
-/* ---------- agent-ci transcript ---------- */
-const AC_WHO={builder:{cls:'b',ini:'B',name:'Builder'},
-              reviewer:{cls:'r',ini:'R',name:'Reviewer'},
-              supervisor:{cls:'s',ini:'S',name:'Supervisor'},
-              validator:{cls:'s',ini:'V',name:'Validator'},
-              human:{cls:'s',ini:'H',name:'You'}};
-let _acOpen={};
-
-function acOffline(){
-  // Every panel below remembers the markup it last showed -- acSet by string,
-  // the transcript by _acSig -- so writing this notice straight into them
-  // would outlive the outage: agent-ci coming back with the state it went
-  // down in would render markup equal to what the cache still claims is on
-  // screen, and the panel would sit on "not running" forever. Go through the
-  // same door the renderer uses, and drop the transcript's signature.
-  acSet('acbar','<span class="chip">agent-ci not running</span>');
-  ['acnext','acstep','acact','acbtns'].forEach(i=>acSet(i,''));
-  const m=$('acmsg'); if(m)m.innerHTML='';
-  ['acgates','actasks'].forEach(i=>acSet(i,'<span class="dim">—</span>'));
-  $('accnt').textContent='';
-  _acSig='';
-  $('acchat').innerHTML='<div class="dim">Start it with '+
-    '<code class="mono">agent-ci dashboard</code> to see the Builder/Reviewer exchange here.</div>';
-}
-
-function acEsc(t){return String(t==null?'':t).replace(/[&<>"]/g,c=>(
-  {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
-
-let _acTok=null, _acTokAt=0;
-async function acTokens(){
-  if(Date.now()-_acTokAt<30000 && _acTok) return _acTok;   // 30s cache
-  try{ _acTok=await(await fetch(acUrl('/_dash/agentci/tokens'),{cache:'no-store'})).json();
-       _acTokAt=Date.now(); }catch(e){}
-  return _acTok;
-}
-function fmtTok(n){return n>=1e6?(n/1e6).toFixed(1)+'M':n>=1e3?(n/1e3).toFixed(0)+'K':''+n}
-async function acRenderTokens(st){
-  const t=await acTokens(); const el=$('actok'); if(!el)return;
-  if(!t||!t.rows){el.innerHTML='';return}
-  const l=t.by_source.local, x=t.by_source.external;
-  let h='<span class="dim">tokens</span> ';
-  if(l) h+=`local ${fmtTok(l.total_tokens)} <span class="faint">(${l.calls} calls)</span>`;
-  if(x) h+=` · <span class="s-acc">Claude ${fmtTok(x.total_tokens)} `+
-        `<b>$${x.cost_usd.toFixed(2)}</b></span> <span class="faint">(${x.calls} escalations)</span>`;
-  // the task on screen, not just the lifetime totals
-  const r=(st&&(st.active_run||st.last_finished));
-  const bt=r&&t.by_task&&t.by_task[r.task_id];
-  if(bt){
-    h+=` <span class="faint">|</span> <span class="dim">${acEsc(r.task_id)}:</span> `+
-       `${fmtTok(bt.local.total_tokens)} local`;
-    if(bt.external.calls) h+=` · <span class="s-acc">${fmtTok(bt.external.total_tokens)} Claude `+
-       `$${bt.external.cost_usd.toFixed(2)}</span>`;
-  }
-  el.innerHTML=h;
-}
-
-function acBar(st){
-  const a=st.active_run,l=st.last_finished,r=a||l;
-  const models=`<span class="dim mono">builder ${acEsc(st.builder_model)} · reviewer ${acEsc(st.reviewer_model)}</span>`;
-  const esc=st.escalation;
-  if(esc&&esc.alive){
-    const since=(esc.started_at||'').slice(11,19);
-    return `<span class="chip" style="color:var(--purple);border-color:#4a3f6b">ESCALATED</span>`+
-      `<span><b>${acEsc(esc.task_id)}</b> <span class="dim">· Claude working headless</span></span>`+
-      `<span class="dim">shot ${esc.attempt_no} of ${esc.cap} · since ${since} UTC</span>`+models;
-  }
-  if(!r){return '<span class="chip">IDLE — no runs yet</span>'+models}
-  const now=new Date(st.now);
-  let time='';
-  if(a){
-    time=`· ${acDur((now-new Date(a.started_at))/1000)} elapsed`;
-  }else{
-    time=`· took ${acDur((new Date(l.updated_at)-new Date(l.started_at))/1000)}`;
-  }
-  const cls=a?(st.active_stale?'warn':'acc')
-             :({PASSED:'ok',HUMAN_REQUIRED:'warn',FAILED:'bad'}[r.status]||'');
-  const label=a?(st.active_stale?'STALE':'RUNNING'):r.status;
-  const stage=(a&&AC_STAGE_LABEL[a.status])?` <span class="dim">(${AC_STAGE_LABEL[a.status]})</span>`:'';
-  return `<span class="chip ${cls}">${acEsc(label)}</span>`+
-         `<span><b>${acEsc(r.task_id)}</b>${stage}</span>`+
-         `<span class="dim">attempt ${r.attempt}${a?'':' of '+r.attempt}</span>`+
-         `<span class="dim">${time}</span>`+models;
-}
-
-function acIssues(d){
-  if(!d)return '';
-  const out=[];
-  (d.blocking_issues||[]).forEach(i=>out.push(
-    `<div class="acissue"><b>${acEsc(i.severity||'blocking')}</b> ${acEsc(i.problem||i.description||'')}</div>`));
-  (d.non_blocking_issues||[]).forEach(i=>out.push(
-    `<div class="acissue minor"><b>${acEsc(i.severity||'minor')}</b> ${acEsc(i.problem||i.description||'')}</div>`));
-  (d.repair_instructions||[]).forEach(i=>out.push(
-    `<div class="acissue minor">→ ${acEsc(i)}</div>`));
-  return out.join('');
-}
-
-function acChecks(d){
-  if(!d||!d.results)return '';
-  return d.results.map(r=>{
-    const c=r.result==='PASS'?'s-ok':(r.result==='TIMEOUT'?'s-warn':'s-bad');
-    return `<span class="acchk ${c}">${r.result==='PASS'?'✓':'✗'} ${acEsc(r.check_id)}</span>`;
-  }).join('');
-}
-
-async function acToggle(runId,file,id){
-  const el=$(id); if(!el)return;
-  if(_acOpen[id]){el.innerHTML='';_acOpen[id]=false;return}
-  el.innerHTML='<div class="dim">loading…</div>';
-  const t=await(await fetch(acUrl(`/_dash/agentci/transcript/body?run_id=${encodeURIComponent(runId)}`+
-                            `&file=${encodeURIComponent(file)}`),{cache:'no-store'})).text();
-  el.innerHTML=`<pre class="acbody">${acEsc(t||'(empty)')}</pre>`;
-  _acOpen[id]=true;
-}
-
-function acRow(r,runId){
-  const who=AC_WHO[r.from]||AC_WHO.supervisor;
-  // validator and final outcome are centred: neither is one model talking to another
-  if(r.kind==='validation'){
-    return `<div class="acrow mid"><div class="acval">`+
-           `<span class="dim">validator</span>${acChecks(r.detail)}</div></div>`;
-  }
-  if(r.kind==='outcome'){
-    const cls=r.summary.indexOf('PASSED')===0?'s-ok':'s-warn';
-    return `<div class="acrow mid"><div class="acout ${cls}">${acEsc(r.summary)}</div></div>`;
-  }
-  const right=(r.from==='reviewer');
-  const bodyId=`acb${r.seq}`;
-  const more=r.body_file
-    ? `<button class="acmore" onclick="acToggle('${acEsc(runId)}','${acEsc(r.body_file)}','${bodyId}')">show ${acEsc(r.kind)}</button>`
-    : '';
-  return `<div class="acrow ${right?'right':''}">`+
-    `<div class="acav ${who.cls}">${who.ini}</div>`+
-    `<div class="acbub"><div class="acwho"><span>${who.name} → ${acEsc(r.to)}</span>`+
-    `<span class="faint">${acEsc((r.timestamp||'').slice(11,19))}</span>${more}</div>`+
-    `<div class="acsum">${acEsc(r.summary)}</div>${acIssues(r.detail)}`+
-    `<div id="${bodyId}"></div></div></div>`;
-}
-
-let _acSig='';
-// Rewriting a panel's innerHTML throws away whatever the reader was doing
-// inside it, and the poll below rewrote all of them every 3 s whether or not
-// anything had changed. On a phone the task chain and the wide tables are
-// horizontal scrollers: swiping one to the last task lasted until the next
-// tick dragged it back to the first. Write only when the markup actually
-// differs -- which on a quiet run is almost never -- and carry the scroll
-// offsets across the writes that do happen.
-function acSet(id,html){
-  const el=$(id); if(!el||el._achtml===html)return;
-  const sel='.acchain,table';
-  const own=[el.scrollLeft,el.scrollTop];
-  const inner=[...el.querySelectorAll(sel)].map(n=>[n.scrollLeft,n.scrollTop]);
-  el.innerHTML=html; el._achtml=html;
-  el.scrollLeft=own[0]; el.scrollTop=own[1];
-  el.querySelectorAll(sel).forEach((n,i)=>{const p=inner[i];
-    if(p){n.scrollLeft=p[0];n.scrollTop=p[1]}});
-}
-/* ---------- the stage matrix: one row per task, one column per stage ------- */
-/* Jenkins' stage view answers "which step is slow and which step broke" at a
-   glance, and nothing here did: the chain shows state but no time, the task
-   table shows time but no stages. This is that view, plus the two columns a
-   Jenkins job never needs -- how the task was RESOLVED (local, escalated, or
-   the builder wrote nothing at all) and what is still ahead of the queue. */
-let _acMatrix=null, _acMatrixAt=0, _acMxSort={k:'id',d:1};
-/* The filters survive a reload: they are the reader's own view of the table,
-   and a page that forgets them on every visit gets them re-typed on every visit. */
-function acMxLoad(){
-  try{ const f=JSON.parse(localStorage.getItem('acMxF')||'null');
-       if(f) return {q:String(f.q||''),state:[].concat(f.state||[]),res:[].concat(f.res||[])}; }catch(e){}
-  return {q:'',state:[],res:[]};
-}
-function acMxSave(){ try{ localStorage.setItem('acMxF',JSON.stringify(_acMxF)); }catch(e){} }
-let _acMxF=acMxLoad();
-
-function acFmtDur(sec){
-  if(!sec) return '';
-  if(sec < 60) return Math.round(sec)+'s';
-  if(sec < 3600) return (sec/60).toFixed(1)+'m';
-  return (sec/3600).toFixed(1)+'h';
-}
-/* A column is read DOWN, so its unit has to be the same all the way down.
-   Switching per value (2.1m next to 1.3h) is what a log line does, and it
-   forces arithmetic on every comparison -- which is the one thing this table
-   exists to remove. One unit per column, chosen from that column's largest
-   value, named once in the header. */
-/* Spelled `min` and `hr`, never `m` and `h`. This table carries durations AND
-   token counts, where M means millions -- so a single-letter `m` next to a
-   `2.6M` is read as millions by anyone scanning, and was. Case is not a safe
-   way to tell two units apart. */
-function acUnitFor(max){
-  if(!max) return {div:1, sfx:'', dp:0};
-  if(max < 90) return {div:1, sfx:'sec', dp:0};
-  if(max < 5400) return {div:60, sfx:'min', dp:1};
-  return {div:3600, sfx:'hr', dp:1};
-}
-function acTok(n){
-  if(!n) return '';
-  if(n >= 1e6) return (n/1e6).toFixed(1)+'M tok';
-  if(n >= 1e3) return Math.round(n/1e3)+'k tok';
-  return n+' tok';
-}
-function acInUnit(sec,u){
-  if(!sec) return '';
-  return (sec/u.div).toFixed(u.dp);
-}
-/* Cell shading is RELATIVE TO THE COLUMN, not to the row: stages have wildly
-   different natural costs (a review is ~1 min, a gate ~14), so one global
-   scale would paint every gate red and every review white and say nothing. */
-function acHeat(v,max){
-  if(!v||!max) return '';
-  const r=v/max;
-  return r>=.75?' mx-hot':r>=.45?' mx-warm':r>=.15?' mx-mild':'';
-}
-async function acLoadMatrix(force){
-  if(!force && _acMatrix && Date.now()-_acMatrixAt<15000) return;
-  // Keep the last good answer. The endpoint intermittently answers 200 with an
-  // EMPTY matrix (one poll in five while runs rewrite their state), and a
-  // failed fetch used to null it outright -- either way the whole table and its
-  // filter bar vanished and came back a poll later, which reads as the page
-  // breaking (2026-09-12).
-  try{
-    const res=await fetch(acUrl('/_dash/agentci/matrix'),{cache:'no-store'});
-    const fresh=res.ok?await res.json():null;   // 504/502 carry no table
-    if(fresh && !fresh.offline && (fresh.tasks||[]).length){ _acMatrix=fresh; _acMatrixAt=Date.now(); }
-    else if(!_acMatrix && fresh && !fresh.offline){ _acMatrix=fresh; }  // nothing better yet
-  }catch(e){ if(!_acMatrix) _acMatrix=null; }   // a live table survives a blip
-  acRenderMatrix();
-}
-function acMxFilter(field,v){ _acMxF[field]=v; acMxSave(); acRenderMatrix(); }
-// status and resolution are SETS: "show me FAILED and HUMAN_REQUIRED" is one
-// question, and a single-choice select made it two
-function acMxToggle(field,v,on){
-  const s=new Set(_acMxF[field]); if(on)s.add(v); else s.delete(v);
-  _acMxF[field]=[...s]; acMxSave(); acRenderMatrix(); }
-function acMxClear(){ _acMxF={q:'',state:[],res:[]}; acMxSave();
-  const e=$('mxq'); if(e)e.value='';
-  document.querySelectorAll('.mxms input[type=checkbox]').forEach(c=>{c.checked=false;});
-  acRenderMatrix(); }
-/* The filter bar is built ONCE and then only patched. It used to be part of the
-   table's html, so the 1 s live clock rebuilt it with the table: the search box
-   lost focus mid-word and an open select snapped shut. */
-function acMxControls(states,reses,n,total){
-  const host=$('acmatrix'); if(!host) return;
-  if(!$('mxbody')){
-    host.innerHTML=`<div class="mxf" id="mxctl">
-      <input id="mxq" class="mxfi" type="search" placeholder="filter task or title…"
-             oninput="acMxFilter('q',this.value)">
-      <details class="mxms" id="mxms-state"></details>
-      <details class="mxms" id="mxms-res"></details>
-      <span class="dim mxcount" id="mxcount"></span>
-      <button class="btn ghost mxfx" id="mxfx" onclick="acMxClear()" hidden>clear</button>
-    </div><div id="mxbody"></div>`;
-    host._achtml=null;
-    $('mxq').value=_acMxF.q||'';
-  }
-  acMxMenu('mxms-state','state','status',states);
-  acMxMenu('mxms-res','res','resolution',reses);
-  $('mxcount').textContent=`${n} of ${total}`;
-  $('mxfx').hidden=!(_acMxF.q||_acMxF.state.length||_acMxF.res.length);
-}
-// One multi-select: a <details> whose panel lists checkboxes. Rebuilt only when
-// its options or selection change, and never while it is open.
-function acMxMenu(id,field,label,opts){
-  const el=$(id); if(!el) return;
-  const sel=new Set(_acMxF[field]);
-  // a selection that is no longer among the options still filters, so it stays listed
-  const all=Array.from(new Set(opts.concat([...sel]))).sort();
-  const sum=!sel.size?`${label}: all`:sel.size<=2?`${label}: ${[...sel].join(', ')}`:`${label}: ${sel.size} selected`;
-  const html=`<summary class="mxfs${sel.size?' on':''}">${acEsc(sum)} ▾</summary><div class="mxmsp">`+
-    all.map(v=>`<label><input type="checkbox" value="${acEsc(v)}"${sel.has(v)?' checked':''}`+
-      ` onchange="acMxToggle('${field}',this.value,this.checked)"> `+
-      `<span${field==='state'?` class="mxs ${acEsc(v)}"`:''}>${acEsc(v)}</span></label>`).join('')+
-    (all.length?'':'<div class="dim">nothing to filter</div>')+'</div>';
-  if(el._html===html) return;
-  if(el.open){ // keep the open panel; only the summary may change under the reader
-    const s=el.querySelector('summary');
-    if(s){ s.textContent=sum+' ▾'; s.className='mxfs'+(sel.size?' on':''); }
-    return;
-  }
-  el.innerHTML=html; el._html=html;
-}
-document.addEventListener('click',e=>{
-  document.querySelectorAll('.mxms[open]').forEach(dt=>{ if(!dt.contains(e.target)) dt.open=false; });
-});
-// the one moving number on the page, written in place
-function acMxTick(){
-  const now=Date.now()/1000;
-  document.querySelectorAll('#mxbody .mxlive').forEach(td=>{
-    const secs=Math.max(0,Math.floor(now-Number(td.dataset.since||now)));
-    const s=td.querySelector('.mxlt'), txt=acFmtDur(secs)||'0s';
-    if(s&&s.textContent!==txt){ s.textContent=txt; td.title='running for '+txt; }
-  });
-}
-/* Rewrite only what changed. Replacing the whole table, even through acSet,
-   throws away the row the browser anchors the scroll position to, so when
-   anything above the table grew, the page jumped under the reader. Unchanged
-   rows now stay the same DOM nodes and a changed row is swapped alone; the full
-   rebuild is kept for when the columns or the set of rows change. */
-function acMxWrite(h,rowsH){
-  const body=$('mxbody'); if(!body) return;
-  const tb=body.querySelector('table.mx tbody');
-  const foot=h.slice(h.indexOf('<tfoot>'));
-  const shape=rowsH.map(x=>x[0]).join('|')+'#'+h.split('<tbody>')[0];
-  if(!tb||body._shape!==shape||tb.children.length!==rowsH.length){
-    acSet('mxbody',h); body._shape=shape; body._rows=rowsH.map(x=>x[1]); body._foot=foot;
-    acMxTick(); return;
-  }
-  rowsH.forEach(([id,html],i)=>{
-    if(body._rows[i]===html) return;
-    const t=document.createElement('tbody'); t.innerHTML=html;
-    tb.children[i].replaceWith(t.firstElementChild); body._rows[i]=html;
-  });
-  const tf=body.querySelector('table.mx tfoot');
-  if(tf&&body._foot!==foot){
-    const t=document.createElement('table'); t.innerHTML=foot.replace('</table></div>','');
-    tf.replaceWith(t.querySelector('tfoot')); body._foot=foot;
-  }
-  body._achtml=h;
-  acMxTick();
-}
-function acMxSort(k){
-  _acMxSort = (_acMxSort.k===k) ? {k:k,d:-_acMxSort.d} : {k:k,d:(k==='id'?1:-1)};
-  acRenderMatrix();
-}
-function acRenderMatrix(){
-  const el=$('acmatrix'); if(!el) return;
-  const m=_acMatrix;
-  if(!m||!m.tasks||!m.tasks.length){
-    // only when nothing has EVER loaded: a table already on screen is never
-    // replaced by this message
-    if(!$('mxbody')) acSet('acmatrix','<div class="idle">no task history yet</div>');
-    return;
-  }
-  const stages=m.stages||[];
-  const all=m.tasks.slice();
-  // the filters run BEFORE the column maxima, so heat and averages describe
-  // what is actually on screen rather than a table the reader cannot see
-  const q=(_acMxF.q||'').toLowerCase();
-  const fs=new Set(_acMxF.state), fr=new Set(_acMxF.res);
-  const rows=all.filter(r=>
-    (!q || r.id.toLowerCase().includes(q) || (r.title||'').toLowerCase().includes(q)) &&
-    (!fs.size || fs.has(r.state)) &&
-    (!fr.size || fr.has(r.resolution||'')));
-  const states=Array.from(new Set(all.map(r=>r.state))).sort();
-  const reses=Array.from(new Set(all.map(r=>r.resolution).filter(Boolean))).sort();
-  acMxControls(states,reses,rows.length,all.length);
-  if(!rows.length){
-    acSet('mxbody','<div class="idle">no task matches this filter</div>'); return;
-  }
-  // column maxima drive the heat, and the averages under the header
-  const val=(r,k)=> k==='gate'?r.gate : k==='escalation'?r.escalation : (r.stages&&r.stages[k])||0;
-  const mx={}, avg={}, unit={};
-  stages.forEach(k=>{
-    const vals=rows.map(r=>val(r,k)).filter(v=>v>0);
-    mx[k]=vals.length?Math.max.apply(null,vals):0;
-    avg[k]=vals.length?vals.reduce((a,b)=>a+b,0)/vals.length:0;
-    unit[k]=acUnitFor(mx[k]);
-  });
-  const totMax=Math.max.apply(null,rows.map(r=>r.total||0).concat([0]));
-  const totUnit=acUnitFor(totMax);
-  const S=_acMxSort;
-  rows.sort((a,b)=>{
-    let x,y;
-    if(S.k==='id'){ // numeric, so 7.2 sorts before 7.11
-      const n=v=>(v.id.match(/\d+/g)||[]).map(Number);
-      const A=n(a),B=n(b);
-      for(let i=0;i<Math.max(A.length,B.length);i++){
-        if((A[i]||0)!==(B[i]||0)) return ((A[i]||0)-(B[i]||0))*S.d;
-      }
-      return 0;
-    }
-    if(S.k==='total'){x=a.total;y=b.total}
-    else if(S.k==='tokens'){x=(a.tokens||{}).total||0;y=(b.tokens||{}).total||0}
-    else if(S.k==='cost'){x=(a.tokens||{}).cost_usd||0;y=(b.tokens||{}).cost_usd||0}
-    else if(S.k==='state'){x=a.state;y=b.state}
-    else {x=val(a,S.k);y=val(b,S.k)}
-    return (x<y?-1:x>y?1:0)*S.d;
-  });
-  const th=k=>`<th class="num mxh" onclick="acMxSort('${k}')" title="sort by ${k} — every value in this column is in ${unit[k].sfx||'seconds'}">`+
-             `${k}${unit[k].sfx?' <span class="mxu">('+unit[k].sfx+')</span>':''}`+
-             `<div class="mxavg">${avg[k]?'avg '+acInUnit(avg[k],unit[k]):''}</div></th>`;
-  let h='<div class="mxwrap"><table class="mx"><thead><tr>'+
-        `<th class="mxh" onclick="acMxSort('id')">Task</th>`+
-        `<th class="mxh" onclick="acMxSort('state')">State</th>`+
-        `<th>Resolution</th>`+
-        stages.map(th).join('')+
-        `<th class="num mxh" onclick="acMxSort('total')">Total`+
-        `${totUnit.sfx?' <span class="mxu">('+totUnit.sfx+')</span>':''}`+
-        `<div class="mxavg">per task</div></th>`+
-        `<th class="num mxh" onclick="acMxSort('tokens')">Tokens<div class="mxavg">local + strong</div></th>`+
-        `<th class="num mxh" onclick="acMxSort('cost')">Cost<div class="mxavg">strong tier only</div></th>`+
-        '</tr></thead><tbody>';
-  const rowsH=[];
-  rows.forEach(r=>{
-    const t=r.tokens||{local:0,external:0,total:0,cost_usd:0,calls:0,external_calls:0};
-    const liveStage=(r.live&&r.live.stage)||'';
-    const cells=stages.map(k=>{
-      const v=val(r,k);
-      // The stage a task is IN gets a clock that started when the stage did,
-      // not a dash. A finished row reports what each stage cost; a running row
-      // used to report nothing, which made the one moving row the only
-      // unreadable one.
-      if(k===liveStage){
-        // The clock is NOT in the html: acMxTick writes it once a second.
-        // Written here it changed the html every second, and the whole table
-        // was rebuilt every second -- which is what made the page jump.
-        return `<td class="num mono mxc mxlive" data-since="${Number(r.live.since)||0}">`+
-               `<span class="mxspin"></span><span class="mxlt"></span></td>`;
-      }
-      // the exact value stays in the tooltip: one unit per column is for
-      // scanning, and a reader who wants the precise number should not lose it
-      return `<td class="num mono mxc${acHeat(v,mx[k])}"${v?` title="${acFmtDur(v)}"`:''}>`+
-             `${v?acInUnit(v,unit[k]):'<span class="faint">·</span>'}</td>`;
-    }).join('');
-    // the resolution is the whole point of the view, so it is spelled out
-    const res=r.resolution==='unaided'
-        ? '<span class="mxr ok" title="the builder wrote code and no escalation was ever spent on this task">local, unaided</span>'
-      : r.resolution==='escalated'
-        ? `<span class="mxr esc" title="the strong tier was used ${r.escalations_used||1}x">escalated${r.escalations_used>1?' ×'+r.escalations_used:''}`+
-          `${t.cost_usd?' · $'+t.cost_usd.toFixed(2):''}</span>`
-      : r.resolution==='no builder edits'
-        ? '<span class="mxr warn" title="the run passed, but the builder made ZERO file edits — the code came from an earlier escalation, not from this build">no builder edits</span>'
-      : r.resolution==='local'
-        ? '<span class="mxr ok">local</span>' : '<span class="faint">—</span>';
-    rowsH.push([r.id,`<tr class="mxrow s-${acEsc(r.state)}" data-id="${acEsc(r.id)}" title="${acEsc(r.title||'')} — click for the task page"`+
-       ` onclick="acOpenTask('${acEsc(r.id)}')">`+
-       `<td class="mono mxid">${acEsc(r.id.replace('TASK-',''))}</td>`+
-       `<td><span class="mxs ${acEsc(r.state)}">${acEsc(r.state)}</span></td>`+
-       `<td>${res}</td>${cells}`+
-       `<td class="num mono mxtot"${r.total?` title="${acFmtDur(r.total)}"`:''}>`+
-       `${r.total?acInUnit(r.total,totUnit):'<span class="faint">·</span>'}</td>`+
-       `<td class="num mono dim" title="${fmt(t.local)} local + ${fmt(t.external)} strong tier, over ${t.calls} call(s)">`+
-       `${t.total?acTok(t.total):'<span class="faint">·</span>'}</td>`+
-       `<td class="num mono ${t.cost_usd?'mxcost':''}" title="${t.cost_usd?('the strong tier, over '+t.external_calls+' call(s). Local inference is billed in electricity, not dollars, so it is not added in here.'):'no strong-tier spend'}">`+
-       `${t.cost_usd?'$'+t.cost_usd.toFixed(2):'<span class="faint">·</span>'}</td></tr>`]);
-  });
-  h+=rowsH.map(x=>x[1]).join('');
-  // a column of durations wants its sum: "where did the time go" is the
-  // question this table exists for, and per-row numbers do not answer it
-  const sum=k=>rows.reduce((a,r)=>a+val(r,k),0);
-  const totTime=rows.reduce((a,r)=>a+(r.total||0),0);
-  const totTok=rows.reduce((a,r)=>a+((r.tokens||{}).total||0),0);
-  const totCost=rows.reduce((a,r)=>a+((r.tokens||{}).cost_usd||0),0);
-  h+='</tbody><tfoot><tr class="mxsum">'+
-     `<td colspan="3">total${rows.length!==all.length?' (filtered)':''}</td>`+
-     stages.map(k=>{const v=sum(k);
-       return `<td class="num mono"${v?` title="${acFmtDur(v)}"`:''}>${v?acInUnit(v,unit[k]):''}</td>`;}).join('')+
-     `<td class="num mono" title="${acFmtDur(totTime)}">${totTime?acInUnit(totTime,totUnit):''}</td>`+
-     `<td class="num mono">${totTok?acTok(totTok):''}</td>`+
-     `<td class="num mono mxcost">${totCost?'$'+totCost.toFixed(2):''}</td>`+
-     '</tr></tfoot></table></div>';
-  // Never innerHTML on the whole table: acMxWrite keeps unchanged rows as the
-  // same nodes. Writing directly rebuilt the table on every 3 s poll, so it
-  // visibly vanished and came back, and any scroll position went with it.
-  acMxWrite(h,rowsH);
-}
-
-let _acStatus=null;
-function acRender(st,tr){
-  _acStatus=st;
-  acSet('acbar',acBar(st));
-  acSet('acnext',acNext(st));
-  acRenderTokens(st);
-  acSet('acstep',acStepper(st));
-  acSet('acprog',acProgress(st)+acChain(st));
-  acSet('acact',acActivity(st));
-  // pin the action log to its newest lines: the whole point is what is
-  // happening NOW, and a scrollbar that rests at the top hides exactly that
-  const _lg=document.querySelector('.acactlog');
-  if(_lg)_lg.scrollTop=_lg.scrollHeight;
-  acSet('acbtns',acButtons(st));
-  // redraw every render (idempotent) so SPA navigation never leaves the bar
-  // blank; only FETCH when we don't yet have the data
-  if(!_acRoles||!_acModels)acLoadRoles(); else acRenderRoles();
-  acSet('acgates',acGates(st));
-  acSet('actasks',acTasks(st));
-  acLoadMatrix();
-  acRenderTranscript(tr);
-}
-
-// the transcript of one run: the live one by default, or a run pinned from a
-// task page until the reader lets go of it
-let _acPinnedRun='';
-function acUnpinRun(){ _acPinnedRun=''; _acSig=''; if(page==='agentci')PAGES.agentci.update(); }
-async function acShowRun(runId){
-  _acPinnedRun=runId; _acSig='';
-  if(page==='agentci')await PAGES.agentci.update();
-  const t=document.querySelector('#acchat'); if(t)t.scrollIntoView({behavior:'smooth'});
-}
-function acRenderTranscript(tr){
-  const rows=(tr&&tr.rows)||[];
-  $('accnt').textContent=(rows.length?`${rows.length} messages`:'')+
-    (_acPinnedRun?` · pinned to ${_acPinnedRun.slice(4,19)} `:'');
-  const pin=_acPinnedRun?`<div class="acdiv">showing run ${acEsc(_acPinnedRun)} `+
-    `<a href="#" onclick="acUnpinRun();return false">back to the live run</a></div>`:'';
-  // the poll runs every few seconds; re-rendering unchanged rows would slam
-  // shut any diff or prompt the user just expanded
-  const sig=`${tr&&tr.run_id}|${rows.length}`;
-  if(sig===_acSig)return;
-  _acSig=sig; _acOpen={}; _acBriefing=null;
-  if(!rows.length){
-    $('acchat').innerHTML=pin+'<div class="dim">No transcript for this run yet. '+
-      'Runs started before this feature have none.</div>';
-    return;
-  }
-  // newest first: the live end of the conversation belongs at the top,
-  // where it is visible without scrolling past every earlier attempt
-  let html='',seen=-1;
-  [...rows].reverse().forEach(r=>{
-    if(r.attempt!==seen){
-      seen=r.attempt;
-      html+=`<div class="acdiv">attempt ${r.attempt}`+
-            (r.attempt>1?' · fresh builder, no memory of earlier attempts':'')+
-            (seen!==rows[rows.length-1].attempt?' (earlier)':' · latest')+`</div>`;
-    }
-    html+=acRow(r,tr.run_id);
-  });
-  $('acchat').innerHTML=pin+html;
-}
-
-const PAGES={
-agentci:{title:'agent-ci',
- skel:()=>`<div class="acproj" id="acproj"></div>
-   <div class="acask" id="acask">
-     <div class="acaskhead"><b>Ask about this project</b>
-       <span class="faint">the local model, reading the live state</span>
-       <button class="btn" onclick="acAskToggle()" id="acasktoggle">open</button></div>
-     <div id="acaskbody" hidden>
-       <div id="acasklog" class="acasklog"></div>
-       <div class="acaskrow">
-         <input id="acaskin" placeholder="how are we doing?" autocomplete="off"
-                onkeydown="if(event.key==='Enter')acAsk()">
-         <button class="btn" onclick="acAsk()" id="acasksend">ask</button>
-       </div>
-       <div class="acaskchips">
-         <button class="btn" onclick="acAsk('How are we doing right now?')">status</button>
-         <button class="btn" onclick="acAsk('What is blocking us and what should I do about it?')">what is blocking us</button>
-         <button class="btn" onclick="acAsk('Is anything drifting or repeating that I should worry about?')">anything drifting</button>
-       </div>
-     </div>
-   </div>
-   <div class="acbar" id="acbar"></div>
-   <div id="acprog"></div>
-   <div class="sec mxsec"><div class="mxtitle">Stages
-     <span class="dim">— every task, every stage, and how it was resolved</span>
-     <button class="btn ghost mxref" onclick="acLoadMatrix(true)">refresh</button></div>
-     <div id="acmatrix"><div class="idle">loading…</div></div></div>
-   <div id="actask"></div>
-   <div id="actok" class="actok"></div>
-   <div id="acnext"></div>
-   <div class="acbrief">
-     <div class="acbriefbar">
-       <b>Project briefing</b>
-       <span class="dim">a self-contained progress summary — paste it into another
-         model to have the state reviewed</span>
-       <button class="btn" onclick="acCopyBriefing()">⧉ Copy</button>
-       <button class="btn" onclick="acToggleBriefing()" id="acbrieftoggle">show</button>
-       <span id="acbriefmsg" class="dim"></span>
-     </div>
-     <pre id="acbriefbody" hidden></pre>
-   </div>
-   <div id="acstep" class="acstep"></div>
-   <div id="acact"></div>
-   <div class="acbtns" id="acbtns"></div>
-   <div class="acroles" id="acroles"></div>
-   <div id="acmsg" class="acmsg"></div>
-   <div class="cols2">
-     <div class="sec"><h3>Validation gates</h3><div id="acgates" class="dim">—</div></div>
-     <div class="sec"><h3>Tasks <span class="cnt" id="actn"></span></h3>
-       <div class="mxf"><details class="mxms" id="acts-state"></details>
-         <button class="btn ghost mxfx" id="actsx" onclick="acTaskClear()" hidden>clear</button></div>
-       <div id="actasks" class="dim">—</div></div>
-   </div>
-   <div class="acnote">The Builder and the Reviewer never talk to each other directly.
-   Every exchange is mediated by the supervisor, and <b>each attempt starts a brand-new
-   Builder with no memory of the last one</b> &mdash; the repository is the memory.
-   The validator is deterministic, not a model: it is the only actor with authority.</div>
-   <div class="sec"><h3>Transcript <span class="cnt" id="accnt"></span></h3>
-     <div id="acchat" class="dim">loading…</div></div>`,
- update:async()=>{
-   let st,tr;
-   await acLoadProjects();
-   try{
-     st=await(await fetch(acUrl('/_dash/agentci/status'),{cache:'no-store'})).json();
-     if(st.offline){acOffline();return}
-     tr=await(await fetch(acUrl('/_dash/agentci/transcript'+(_acPinnedRun?'?run_id='+encodeURIComponent(_acPinnedRun):'')),{cache:'no-store'})).json();
-   }catch(e){acOffline();return}
-   acRender(st,tr);
- }},
-overview:{title:'Overview',
- skel:()=>`<div class="tiles" id="ovtiles"></div>
-   <div class="sec"><h3>Failover chain</h3><div id="ovroute"></div></div>
-   <div class="sec"><h3>Active now <span class="cnt" id="ifn"></span></h3><div class="ifwrap" id="inflight"></div></div>
-   <div class="cols2">
-     <div class="sec"><h3>GPUs</h3><div id="ovgpu"></div></div>
-     <div class="sec"><h3>Savings by model</h3><table id="ovsave"></table></div>
-   </div>
-   <div class="sec"><h3>By month <span class="cnt" title="Every row carries the cost and the tokens of the same month. Days = days the gateway was counting, so $/day is the fair way to compare a partial month with a full one. Click a row to show it in the card.">?</span></h3><div id="ovmonths"></div></div>
-   <div class="sec"><h3>Reliability by model <span class="cnt" title="Of the generations that completed: how many carried no answer at all (empty), how many of those were reasoning that ran into the output cap before answering, how many stopped at a length cap, and how many replies failed the JSON schema the client asked for. Usable = replies that carried an answer and parsed.">?</span></h3><table id="ovrel"></table></div>
-   <div class="sec"><h3>Latest requests</h3><table id="ovrecent"></table></div>`,
- update(d){
-   const g=d.gateway,u=d.usage||{},ct=d.control||{};
-   const active=ct.override||[...new Set(Object.values(g.config.aliases||{}))].join(', ');
-   $('ovtiles').innerHTML=`
-     <div class="tile"><div class="l">Gateway</div><div class="v s-ok">up</div><div class="s">${upt(g.uptime_s)} · :${g.port}</div></div>
-     <div class="tile hl"><div class="l">Serving Cline</div><div class="v" style="font-size:15px" >${esc(active)}</div>
-        <div class="s">${ct.override?'manual override':'default aliases'}${ct.caps?' · '+esc(ct.caps.join(', ')):''}</div></div>
-     <div class="tile"><div class="l">Requests</div><div class="v">${fmt(g.stats.total)}</div>
-        <div class="s"><span class="s-warn">${g.stats.fallbacks} fb</span> · <span class="s-bad">${g.stats.errors} err</span>${g.stats.rerouted?' · <span class="s-warn">'+g.stats.rerouted+' caps-rerouted</span>':''}</div></div>
-     ${policyTile(d.policy)}
-     <div class="tile"><div class="l">Loaded models</div><div class="v">${(d.loaded||[]).length}</div>
-        <div class="s">${(d.installed||[]).length} installed</div></div>
-     ${saveTile(u)}`;
-   $('ovroute').innerHTML=routeStrip(d.routing);
-   renderInflight();
-   $('ovgpu').innerHTML=gpuBars(d.gpu);
-   $('ovsave').innerHTML=saveTable(u);
-   $('ovmonths').innerHTML=saveMonthsTable(u);
-   $('ovrel').innerHTML=relTable(u);
-   $('ovrecent').innerHTML=RECENT_HEAD+recentRows(d.recent,7);
- }},
-activity:{title:'Activity',
- skel:()=>`<div class="tiles" id="attiles"></div>
-   <div class="sec"><h3>In-flight <span class="cnt" id="ifn"></span></h3><div class="ifwrap" id="inflight"></div></div>
-   <div class="sec"><h3>Routing history <span class="cnt" id="rcn"></span></h3><table id="atrecent"></table></div>
-   <div class="sec"><h3>Passthrough <span class="cnt" id="pxn"></span></h3><table id="atproxy"></table>
-     <div class="note">Requests proxied straight to Ollama — embeddings (the history-RAG),
-     <span class="mono">/api/tags</span>, pulls and non-chat <span class="mono">/v1/*</span>. These skip context
-     sizing and failover, so they carry no ctx or fallback story, and they are kept in a separate buffer so a
-     burst of embed calls can't evict the routing history above. Both buffers are in memory and reset when the
-     gateway restarts.</div></div>`,
- update(d){
-   const g=d.gateway, rec=d.recent||[];
-   const ok=rec.filter(r=>r.status==='ok');
-   const avg=ok.length?Math.round(ok.reduce((a,r)=>a+r.ms,0)/ok.length):0;
-   const capped=rec.filter(r=>r.capped).length;
-   const cap=d.gateway.config.num_predict_cap;
-   $('attiles').innerHTML=`
-     <div class="tile"><div class="l">Smart requests</div><div class="v">${fmt(g.stats.total)}</div><div class="s">chat · generate · /v1 chat</div></div>
-     <div class="tile"><div class="l">Passthrough</div><div class="v">${fmt(g.stats.proxied||0)}</div><div class="s">embeddings · tags · pulls</div></div>
-     <div class="tile ${capped?'':''}"><div class="l">Capped turns</div><div class="v ${capped?'s-bad':''}">${fmt(capped)}</div><div class="s">hit ${cap?fmt(cap)+'-tok':'no'} output limit</div></div>
-     <div class="tile"><div class="l">Fallbacks</div><div class="v ${g.stats.fallbacks?'s-warn':''}">${fmt(g.stats.fallbacks)}</div></div>
-     <div class="tile"><div class="l">Avg duration</div><div class="v">${fmt(avg)}<span style="font-size:13px" class="dim"> ms</span></div><div class="s">last ${ok.length} ok</div></div>`;
-   renderInflight();
-   $('rcn').textContent=rec.length?rec.length+' kept':'';
-   $('atrecent').innerHTML=RECENT_HEAD+recentRows(rec);
-   const px=d.proxy||[];
-   $('pxn').textContent=px.length?px.length+' kept':'';
-   $('atproxy').innerHTML=PROXY_HEAD+proxyRows(px);
- }},
-gpus:{title:'GPUs',
- skel:()=>`<div id="gtiles" class="tiles"></div><div id="gcharts"></div>
-   <div class="note">Memory %, utilization % and temperature °C on a 0–100 scale, sampled every 5 s, 1 h retained (in memory — resets on gateway restart).</div>`,
- update(d){
-   const gpus=d.gpu||[];
-   $('gtiles').innerHTML=gpus.map(x=>{
-     const pct=x.total?Math.round(x.used/x.total*100):0;
-     return `<div class="tile"><div class="l">GPU ${x.index} · ${esc((x.name||'').replace('NVIDIA GeForce ',''))}</div>
-       <div class="v">${pct}<span class="dim" style="font-size:13px">% mem</span></div>
-       <div class="s mono">${fmt(x.used)} MiB · ${x.util}% util · ${x.temp==null?'—':x.temp+'°C'} · ${x.power==null?'—':Math.round(x.power)+' W'}</div></div>`;
-   }).join('')||'<div class="idle">no nvidia-smi</div>';
-   const hist=d.gpu_history||[];
-   if(hist.length){
-     const idxs=hist[hist.length-1].g.map(x=>x.i);
-     if($('gcharts').childElementCount!==idxs.length)
-       $('gcharts').innerHTML=idxs.map(i=>`<div class="gblk"><div class="ghead" id="gch${i}"></div><canvas id="gc${i}"></canvas></div>`).join('');
-     drawHist(hist,'gc',150);
-   } else $('gcharts').innerHTML='<div class="idle">collecting samples…</div>';
- }},
-models:{title:'Models',
- skel:()=>`<div class="sec"><h3>Serving Cline</h3><div id="mctl"></div></div>
-   <div class="sec"><h3>Loaded in VRAM <span class="cnt" id="mln"></span></h3><table id="mloaded"></table></div>
-   <div class="sec"><h3>Installed <span class="cnt" id="min"></span></h3><table id="minst"></table></div>
-   <div class="sec"><h3>Install model</h3>
-     <div class="row" style="margin-bottom:8px">
-       <input class="inp" id="libsearch" placeholder="🔎 filter catalog by name…" oninput="filterLib()" style="flex:1;max-width:340px" autocomplete="off"></div>
-     <div class="row">
-       <button class="btn" onclick="refreshLib(1)" id="libbtn">↻ Refresh catalog</button>
-       <select id="libmodel" class="inp" style="flex:1;min-width:210px;max-width:340px" onchange="onLibModel()">
-         <option value="">— catalog not loaded —</option></select>
-       <select id="libtag" class="inp" style="min-width:170px;max-width:280px"><option value="">tag…</option></select>
-       <button class="btn pri" onclick="pullSelected()">Pull</button></div>
-     <div id="libinfo" class="note" style="margin-top:8px"></div>
-     <div class="row" style="margin-top:12px">
-       <input class="inp" id="pullname" placeholder="or type any model:tag manually" style="flex:1;max-width:340px">
-       <button class="btn" onclick="pullModel()">Pull tag</button></div>
-     <div id="mpull" style="margin-top:10px"></div>
-     <div class="note">Catalog comes from ollama.com/library (cached 1 h — Refresh forces a re-fetch).
-     Pulls stream through the local Ollama server; progress shows here and you can leave the page.</div></div>`,
- update(d){
-   const ct=d.control||{}, sw=ct.switch||{}, c=d.gateway.config;
-   const defT=[...new Set(Object.values(c.aliases||{}))].join(', ');
-   const loaded=(d.loaded||[]).map(m=>m.name);
-   const sig=JSON.stringify([(d.installed||[]).map(m=>m.name),ct.override,sw.state,sw.model,loaded]);
-   if(sig!==_mctlSig){
-     _mctlSig=sig;
-     let st='';
-     if(sw.state==='waiting')st=`<span class="chip">waiting for current generation…</span>`;
-     else if(sw.state==='unloading')st=`<span class="chip warn">unloading other models…</span>`;
-     else if(sw.state==='loading')st=`<span class="chip warn">loading ${esc(sw.model)} into VRAM…</span>`;
-     else if(sw.state==='ready')st=`<span class="chip ok">${esc(sw.model)} loaded &amp; ready</span>`;
-     else if((sw.state||'').startsWith('error'))st=`<span class="chip bad">${esc(sw.state)}</span>`;
-     const opts=(d.installed||[]).filter(m=>!/embedding/.test(m.name||''))
-       .map(m=>`<option value="${esc(m.name)}"${m.name===(ct.override||'')?' selected':''}>${esc(m.name)} — ${gb(m.size)}${loaded.includes(m.name)?' · loaded':''}</option>`).join('');
-     $('mctl').innerHTML=`
-       <div class="row" style="margin-bottom:12px">
-         <span class="chip acc mono">${esc(ct.override||defT)}</span>
-         ${ct.override?'<span class="chip warn">override</span>':'<span class="chip ok">default</span>'}${st}
-       </div>
-       <div class="row">
-         <select id="mselect" class="inp" style="flex:1;max-width:420px">${opts}</select>
-         <button class="btn pri" onclick="switchModel()">Switch</button>
-         ${ct.override?'<button class="btn" onclick="useDefault()">Back to default</button>':''}
-       </div>
-       <div class="note">Transparent to Cline — it keeps its configured tag (${esc(Object.keys(c.aliases||{}).join(', '))});
-       the gateway serves those requests with the model selected here. Switching unloads the other models, then pre-loads the new one.</div>
-       <div style="margin-top:10px" id="mroute"></div>`;
-   }
-   if($('mroute'))$('mroute').innerHTML=routeStrip(d.routing);
-   $('mln').textContent=loaded.length||'';
-   $('mloaded').innerHTML=`<tr><th>Model</th><th class="num">VRAM</th><th class="num">Ctx</th><th class="num">TTL</th><th></th></tr>`+
-     ((d.loaded||[]).map(m=>`<tr><td class="mono wrap">${esc(m.name)}</td><td class="num">${gb(m.vram||m.size)}</td>
-        <td class="num dim">${ktok(m.ctx)}</td><td class="num dim">${esc(m.until)}</td>
-        <td class="num"><button class="btn sm danger" onclick="unload('${esc(m.name)}')">Unload</button></td></tr>`).join('')
-      ||`<tr><td colspan="5" class="idle">nothing loaded</td></tr>`);
-   $('min').textContent=(d.installed||[]).length||'';
-   const rows=(d.installed||[]).map(m=>Object.assign({},m,{note:(d.notes||{})[m.name]||''}));
-   rows.sort((a,b)=>{
-     let va=a[_msort.k],vb=b[_msort.k];
-     if(_msort.k==='size'){va=+va||0;vb=+vb||0;}
-     else{va=String(va||'').toLowerCase();vb=String(vb||'').toLowerCase();}
-     return (va<vb?-1:va>vb?1:0)*_msort.d;
-   });
-   const sth=(k,l,num)=>`<th${num?' class="num"':''} style="cursor:pointer" onclick="msort('${k}')">${l}${_msort.k===k?(_msort.d>0?' ▲':' ▼'):''}</th>`;
-   $('minst').innerHTML=sth('name','Model')+sth('size','Size',1)+sth('modified','Installed')+sth('note','Notes')+`<th></th><th class="num">Actions</th>`+
-     rows.map(m=>{
-       const isActive=m.name===(ct.override||''), isLoaded=loaded.includes(m.name);
-       return `<tr><td class="mono wrap">${esc(m.name)}</td><td class="num">${gb(m.size)}</td>
-         <td class="dim mono" style="white-space:nowrap">${esc((m.modified||'').replace('T',' '))}</td>
-         <td class="notecell wrap" onclick="editNote('${esc(m.name)}')" title="click to edit note">${m.note?esc(m.note):'<span class="faint">add note…</span>'}</td>
-         <td>${isActive?'<span class="chip acc">active</span>':''}${isLoaded?' <span class="chip ok">loaded</span>':''}</td>
-         <td class="num" style="white-space:nowrap">
-           <button class="btn sm" onclick="serveModel('${esc(m.name)}')">Serve</button>
-           ${isLoaded?`<button class="btn sm" onclick="unload('${esc(m.name)}')" title="free the VRAM — stays installed">Unload</button>`:''}
-           <button class="btn sm danger" onclick="delModel('${esc(m.name)}')">Delete</button></td></tr>`;
-     }).join('');
-   initLib();
-   const p=d.pull||{};
-   if(p.state==='pulling'){
-     const pct=p.total?Math.round(p.done/p.total*100):0;
-     $('mpull').innerHTML=`<div class="mono" style="font-size:12px">${esc(p.model)} — ${esc(p.status||'')}
-       ${p.total?` · ${(p.done/1073741824).toFixed(1)} / ${(p.total/1073741824).toFixed(1)} GB (${pct}%)`:''}</div>
-       <div class="bar acc" style="max-width:420px"><span style="width:${pct}%"></span></div>`;
-   } else if(p.state==='done') $('mpull').innerHTML=`<span class="chip ok">${esc(p.model)} installed</span>`;
-   else if((p.state||'').startsWith('error')) $('mpull').innerHTML=`<span class="chip bad">${esc(p.state)}</span>`;
-   else $('mpull').innerHTML='';
- }},
-logs:{title:'Logs',
- skel:()=>`<div class="row" style="margin-bottom:12px">
-     <input class="inp" id="lfilter" placeholder="filter… e.g. FAILED, [switch], model=" style="flex:1;max-width:340px" oninput="renderLogs()">
-     <label class="dim" style="font-size:12px;display:flex;gap:6px;align-items:center">
-       <input type="checkbox" id="lfollow" checked> follow</label>
-     <span class="dim" style="font-size:11.5px" id="lcount"></span></div>
-   <pre id="logbox"></pre>`,
- update(){ fetchLogs(); }},
-settings:{title:'Settings',
- skel:()=>`<div class="sec"><h3>Gateway configuration</h3><div class="cfglist" id="cfg"></div>
-     <div class="note">Config is defined at the top of <span class="mono">gateway.py</span> — editing from the UI is a planned addition.</div></div>
-   <div class="sec"><h3>Backend processes</h3><table id="sprocs"></table></div>
-   <div class="sec"><h3>Savings meter</h3><div id="susage"></div></div>`,
- update(d){
-   const c=d.gateway.config, u=d.usage||{}, pr=u.pricing||{};
-   const pg=[];
-   (d.procs||[]).forEach(p=>{let g=pg.find(x=>x.role===p.group);
-     if(!g){g={role:p.group,ps:[]};pg.push(g);} g.ps.push(p);});
-   $('sprocs').innerHTML=`<tr><th>Role</th><th>Processes</th><th class="num">CPU s</th><th class="num">Mem</th></tr>`+
-     (pg.map(g=>{
-       const names=[...new Set(g.ps.map(p=>String(p.name||'').replace(/\.exe$/i,'')))].join(', ');
-       const pids=g.ps.map(p=>p.pid+(p.self?' ★':'')).join(' · ');
-       const cpu=g.ps.reduce((a,p)=>a+(+p.cpu||0),0), mem=g.ps.reduce((a,p)=>a+(+p.mem||0),0);
-       return `<tr><td>${esc(g.role)}${g.ps.length>1?` <span class="faint">×${g.ps.length}</span>`:''}</td>
-         <td class="wrap">${esc(names)}<div class="sub mono" title="★ = this gateway">pid ${pids}</div></td>
-         <td class="num">${cpu.toFixed(1)}</td><td class="num">${fmt(Math.round(mem))} MB</td></tr>`;
-     }).join('')||`<tr><td colspan="4" class="idle">none</td></tr>`);
-   $('cfg').innerHTML=`
-     <div><b>listen → upstream</b><span class="mono">:${d.gateway.port} → ${esc(d.gateway.upstream)}</span></div>
-     <div><b>ctx buckets</b><span class="mono">${c.buckets.map(ktok).join(' · ')} <span class="dim">· cap ${ktok(c.cap)}</span></span></div>
-     <div><b>agentic ctx</b><span class="mono">${c.agentic_ctx?ktok(c.agentic_ctx)+' <span class="dim">· pinned (Cline) — no mid-task reloads</span>':'dynamic'}</span></div>
-     <div><b>output cap</b><span class="mono">${c.num_predict_cap?`num_predict ≤ ${fmt(c.num_predict_cap)} <span class="dim">· agentic requests only</span>`:'off'}</span></div>
-     <div><b>fallback chain</b><span class="mono">${c.fallback.map(esc).join(' → ')}</span></div>
-     <div><b>aliases</b><span class="mono">${Object.entries(c.aliases).map(([k,v])=>`${esc(k)} <span class="faint">→</span> ${esc(v)}`).join('<br>')}</span></div>
-     <div><b>complexity routing</b><span>${c.complexity_routing?'on':'off'}</span></div>
-     <div><b>timeouts</b><span class="mono">stream ${c.timeouts.stream}s · non-stream ${c.timeouts.nonstream}s</span></div>
-     <div><b>watchdog</b><span class="mono">${c.timeouts.watchdog?`abort on stall ${c.timeouts.watchdog.stall}s · max ${c.timeouts.watchdog.max}s <span class="dim">· prevents stuck clients</span>`:'off'}</span></div>
-     <div><b>autostart task</b><span>${esc(d.task.name)} — <span class="${d.task.status==='Running'?'s-ok':'s-warn'}">${esc(d.task.status)}</span></span></div>`;
-   $('susage').innerHTML=`<div class="row" style="gap:20px;margin-bottom:10px">
-       <span>saved <b class="s-ok">${usd(u.saved_usd)}</b> since ${esc(u.since||'')}</span>
-       <span class="dim mono">rate /1M: $${pr.input_per_mtok} in · $${pr.output_per_mtok} out (${esc(pr.label||'')})</span></div>
-     ${saveMonthsTable(u)}
-     <button class="btn danger" onclick="resetUsage()">Reset counters</button>`;
- }},
-};
-
-/* ---------- actions ---------- */
-function switchModel(){
-  const m=($('mselect')||{}).value; if(!m)return;
-  if(!confirm('Switch the serving model to '+m+'?\n\nOther loaded models will be unloaded and '+m+' pre-loaded. Cline needs no config change.'))return;
-  post('switch',{model:m}).then(()=>{_mctlSig='';tick();});
-}
-function serveModel(m){
-  if(!confirm('Serve Cline with '+m+'?\n\nOther loaded models will be unloaded and '+m+' pre-loaded.'))return;
-  post('switch',{model:m}).then(()=>{_mctlSig='';tick();});
-}
-function useDefault(){
-  if(!confirm('Back to the default alias targets?'))return;
-  post('use_default').then(()=>{_mctlSig='';tick();});
-}
-function unload(m){
-  if(!confirm('Unload '+m+' from VRAM?'))return;
-  post('unload',{model:m}).then(tick);
-}
-function delModel(m){
-  const t=prompt('DELETE '+m+' from disk permanently.\n\nType the model name to confirm:');
-  if(t!==m){ if(t!=null)alert('Name did not match — not deleted.'); return; }
-  post('delete',{model:m}).then(async r=>{ if(!r.ok){const e=await r.json().catch(()=>({}));alert('Delete failed: '+(e.error||r.status));} _mctlSig=''; tick(); });
-}
-function pullModel(){
-  const m=($('pullname')||{}).value.trim(); if(!m)return;
-  post('pull',{model:m}).then(async r=>{ if(!r.ok){const e=await r.json().catch(()=>({}));alert(e.error||'pull failed');} tick(); });
-}
-function msort(k){ _msort=(_msort.k===k)?{k,d:-_msort.d}:{k,d:1}; if(D)PAGES.models.update(D); }
-function editNote(m){
-  const cur=((D&&D.notes)||{})[m]||'';
-  const t=prompt('Note for '+m+' (empty to remove):',cur);
-  if(t==null)return;
-  post('set_note',{model:m,note:t}).then(tick);
-}
-async function refreshLib(force){
-  if(_libLoading)return; _libLoading=true;
-  const b=$('libbtn'); if(b)b.textContent='loading…';
-  try{
-    const r=await(await fetch(withTok('/_dash/library')+(force?'?refresh=1':''),{cache:'no-store'})).json();
-    if(r.error)throw r.error;
-    _lib=r.models||[];
-    fillLib();
-  }catch(e){ const i=$('libinfo'); if(i)i.textContent='catalog fetch failed: '+e; }
-  finally{ _libLoading=false; if(b)b.textContent='↻ Refresh catalog'; }
-}
-function fillLib(){
-  const s=$('libmodel'); if(!s||!_lib)return;
-  const cur=s.value;
-  const q=((($('libsearch')||{}).value)||'').trim().toLowerCase();
-  const list=q?_lib.filter(m=>((m.name||'')+' '+(m.desc||'')).toLowerCase().includes(q)):_lib;
-  const head=q?`${list.length} of ${_lib.length} match "${esc(q)}"`:`select from catalog (${_lib.length} models)`;
-  s.innerHTML=`<option value="">— ${head} —</option>`+
-    list.map(m=>`<option value="${esc(m.name)}">${esc(m.name)}${m.pulls?' · '+esc(m.pulls)+' pulls':''}</option>`).join('');
-  if(cur&&list.some(m=>m.name===cur))s.value=cur;
-  s.dataset.ready='1';
-}
-function filterLib(){ fillLib(); }
-function initLib(){
-  const s=$('libmodel'); if(!s)return;
-  if(s.dataset.ready==='1')return;
-  if(_lib)fillLib(); else refreshLib(0);
-}
-async function onLibModel(){
-  const m=($('libmodel')||{}).value, info=$('libinfo'), t=$('libtag');
-  if(!m){ if(t)t.innerHTML='<option value="">tag…</option>'; if(info)info.textContent=''; return; }
-  const meta=(_lib||[]).find(x=>x.name===m);
-  if(info&&meta)info.innerHTML=`${esc(meta.desc)} <span class="faint">· ${esc((meta.caps||[]).concat(meta.sizes||[]).join(' · '))}</span>`;
-  if(t)t.innerHTML='<option value="">loading tags…</option>';
-  try{
-    const r=await(await fetch('/_dash/library/tags?model='+encodeURIComponent(m),{cache:'no-store'})).json();
-    if(r.error)throw r.error;
-    t.innerHTML=(r.tags||[]).map(x=>`<option value="${esc(x.tag)}">${esc(x.tag)} — ${esc(x.size)}${x.ctx?' · '+esc(x.ctx)+' ctx':''}</option>`).join('')
-      ||'<option value="">no tags found</option>';
-  }catch(e){ if(t)t.innerHTML='<option value="">tags fetch failed</option>'; }
-}
-function pullSelected(){
-  const m=($('libmodel')||{}).value, tg=($('libtag')||{}).value;
-  if(!m){ alert('Select a model from the catalog first, or use the manual box below.'); return; }
-  const full=(tg&&tg!=='latest')?m+':'+tg:m;
-  if(!confirm('Pull '+full+' ?'))return;
-  post('pull',{model:full}).then(async r=>{ if(!r.ok){const e=await r.json().catch(()=>({}));alert(e.error||'pull failed');} tick(); });
-}
-function resetUsage(){
-  if(!confirm('Reset the savings / token counters to zero?'))return;
-  post('reset_usage').then(tick);
-}
-async function fetchLogs(){
-  try{ const r=await(await fetch(withTok('/_dash/logs'),{cache:'no-store'})).json(); _loglines=r.lines||[]; }
-  catch(e){ _loglines=['(log fetch failed)']; }
-  renderLogs();
-}
-function renderLogs(){
-  const box=$('logbox'); if(!box)return;
-  const q=(($('lfilter')||{}).value||'').toLowerCase();
-  const lines=_loglines.filter(l=>!q||l.toLowerCase().includes(q));
-  box.innerHTML=lines.map(l=>{
-    const e=esc(l);
-    if(/failed|error/i.test(l))return `<span class="lg-err">${e}</span>`;
-    if(/\[(dash|switch|pull)\]/.test(l))return `<span class="lg-act">${e}</span>`;
-    if(/fallback|BIG-CTX|\[caps\]/.test(l))return `<span class="lg-fb">${e}</span>`;
-    return e;
-  }).join('');
-  const c=$('lcount'); if(c)c.textContent=lines.length+' / '+_loglines.length+' lines';
-  if(($('lfollow')||{}).checked)box.scrollTop=box.scrollHeight;
-}
-
-/* ---------- routing + data loop ---------- */
-function setPage(){
-  const p=(location.hash||'').replace(/^#\/?/,'')||'overview';
-  page=PAGES[p]?p:'overview';
-  document.querySelectorAll('#nav a').forEach(a=>a.classList.toggle('on',a.dataset.page===page));
-  $('ptitle').textContent=PAGES[page].title;
-  $('page').innerHTML=PAGES[page].skel();
-  if(D)PAGES[page].update(D);
-}
-document.querySelectorAll('#nav a').forEach(a=>a.onclick=()=>{location.hash='#/'+a.dataset.page;});
-window.addEventListener('hashchange',setPage);
-
-async function tick(){
-  let d;
-  try{ d=await(await fetch(withTok('/_dash/data'),{cache:'no-store'})).json(); }
-  catch(e){ $('sdot').className='dot'; $('sfoot').textContent='gateway unreachable'; return; }
-  D=d;
-  const g=d.gateway, ct=d.control||{};
-  _if=d.inflight||[]; _ifAt=Date.now();
-  $('sdot').className='dot up';
-  $('sfoot').textContent=`up ${upt(g.uptime_s)} · :${g.port}`;
-  const active=ct.override||[...new Set(Object.values(g.config.aliases||{}))].join(', ');
-  $('tmodel').textContent=active; $('tmodel').className='chip '+(ct.override?'warn':'acc');
-  $('tstats').textContent=`${g.stats.total} req · ${new Date().toLocaleTimeString()}`;
-  PAGES[page].update(d);
-}
-setPage(); tick();
-setInterval(tick,3000); setInterval(renderInflight,250);
-// a live stage counter has to move: acMxTick rewrites just its text, so the
-// table itself is never rebuilt for it
-setInterval(()=>{ if(page==='agentci') acMxTick(); }, 1000);
-</script><script>(function(){var a=document.getElementById("chatlink");if(a){a.href=location.protocol+"//"+location.hostname+":8080/";}})();</script>
-</body></html>"""
 
 
 def main():
-    # `gateway.py --dump-ui` writes the compiled-in page to dashboard.html so it
-    # can be edited live. Extracting 1800 lines by hand is exactly the kind of
-    # chore that stops a small UI fix from happening.
-    if "--dump-ui" in sys.argv:
-        try:
-            with open(UI_OVERRIDE, "wb") as fh:
-                fh.write(DASHBOARD_HTML.encode())
-        except OSError as e:
-            print(f"could not write {UI_OVERRIDE}: {e}", file=sys.stderr)
-            return 1
-        print(f"wrote {UI_OVERRIDE}\n"
-              f"It is now served per request -- edit it and refresh the browser; "
-              f"no restart.\nDelete it to go back to the page compiled into this file.")
-        return 0
     load_usage()
     load_control()
     load_notes()
+    tel()
+    emit_event("gateway.started", f"gateway started on :{LISTEN_PORT} (pid {os.getpid()})",
+               meta={"port": LISTEN_PORT, "upstream": UPSTREAM})
     threading.Thread(target=gpu_sampler, daemon=True).start()
     threading.Thread(target=watchdog, daemon=True).start()
+    threading.Thread(target=journal_follower, daemon=True).start()
     srv = ThreadingHTTPServer((LISTEN_HOST, LISTEN_PORT), Handler)
     log(f"Ollama smart gateway + dashboard on http://{LISTEN_HOST}:{LISTEN_PORT}  ->  {UPSTREAM}")
     # Also answer on legacy/compat ports so clients still pointed at an old port keep working.

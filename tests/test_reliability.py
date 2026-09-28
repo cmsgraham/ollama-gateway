@@ -18,6 +18,7 @@ GATEWAY = os.path.join(os.path.dirname(HERE), "gateway.py")
 @pytest.fixture
 def gw(tmp_path):
     shutil.copy(GATEWAY, tmp_path / "gateway.py")
+    shutil.copy(os.path.join(os.path.dirname(GATEWAY), "telemetry.py"), tmp_path / "telemetry.py")
     (tmp_path / "usage.json").write_text(json.dumps({"requests": 0, "input_tokens": 0, "output_tokens": 0,
                                                      "by_model": {}, "since": "2026-09-22", "months": {}}))
     spec = importlib.util.spec_from_file_location("gw_under_test", tmp_path / "gateway.py")

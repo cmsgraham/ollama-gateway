@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Gateway</title>
+<link rel="stylesheet" href="/ui/app.css"></head><body>
+<div class="app">
+<aside>
+  <div class="brand"><div class="mark">G</div><span>Gateway<small>OLLAMA CONTROL</small></span></div>
+  <nav id="nav">
+    <a data-page="overview"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="1.5" y="1.5" width="5.4" height="5.4" rx="1.2"/><rect x="9.1" y="1.5" width="5.4" height="5.4" rx="1.2"/><rect x="1.5" y="9.1" width="5.4" height="5.4" rx="1.2"/><rect x="9.1" y="9.1" width="5.4" height="5.4" rx="1.2"/></svg><em>Overview</em></a>
+    <a data-page="activity"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"><polyline points="1 8.5 4.5 8.5 6.5 3 9.5 13 11.5 8.5 15 8.5"/></svg><em>Activity</em></a>
+    <a data-page="gpus"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="2.5" y="4" width="11" height="7.5" rx="1.5"/><path d="M5 11.5v2M8 11.5v2M11 11.5v2M2.5 6.5h-1.5M2.5 9h-1.5"/><circle cx="8" cy="7.75" r="1.9"/></svg><em>GPUs</em></a>
+    <a data-page="agentci"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"><path d="M2 3.5h12v7H8.5L5.5 13v-2.5H2z"/><path d="M5 6h6M5 8h4"/></svg><em>agent-ci</em></a>
+    <a id="chatlink" href="#" target="_blank" rel="noopener" title="Chat with the local models (Open WebUI, through this gateway)"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"><path d="M2.5 3h11v7.5H7l-3 2.5v-2.5H2.5z"/><path d="M5.5 6h5M5.5 8h3"/></svg><em>Chat</em></a>
+    <div class="navsec">Admin</div>
+    <a data-page="models"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><path d="M8 1.5 14.5 4.5 8 7.5 1.5 4.5z"/><path d="M1.5 8 8 11l6.5-3M1.5 11.5 8 14.5l6.5-3"/></svg><em>Models</em></a>
+    <a data-page="logs"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M3 2.5h10M3 5.5h10M3 8.5h7M3 11.5h9"/></svg><em>Logs</em></a>
+    <a data-page="settings"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M2 4.5h8M13 4.5h1M2 11.5h1M6 11.5h8"/><circle cx="11" cy="4.5" r="1.8"/><circle cx="4" cy="11.5" r="1.8"/></svg><em>Settings</em></a>
+  </nav>
+  <div class="sfoot"><span class="dot" id="sdot"></span><span id="sfoot">connecting…</span></div>
+</aside>
+<main>
+  <div class="topbar"><h1 id="ptitle"></h1>
+    <div class="tright"><span class="chip" id="tmodel" title="model serving Cline">—</span>
+      <span class="mono" id="tstats"></span></div></div>
+  <div class="content" id="page"></div>
+</main>
+</div>
+<script src="/ui/app.js"></script>
+</body></html>

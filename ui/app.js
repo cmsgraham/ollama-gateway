@@ -1,0 +1,1754 @@
+const $=id=>document.getElementById(id);
+const esc=s=>String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const gb=n=>n?(n/1073741824).toFixed(1)+' GB':'—';
+const fmt=n=>Number(n||0).toLocaleString();
+const usd=n=>'$'+Number(n||0).toLocaleString(undefined,{minimumFractionDigits:2,maximumFractionDigits:2});
+// --- Usage card: the cost and the tokens of ONE period, side by side; arrows walk the
+// months and end on all time. The period chosen here also scopes the by-model tables below.
+let savePg=0,_saveU=null;
+function savePages(u){
+  const ms=(u&&u.months)||[];const pages=ms.map(m=>Object.assign({kind:'month'},m));
+  pages.push({kind:'all',label:'All time',saved:(u&&u.saved_usd)||0,req:(u&&u.requests)||0,in:(u&&u.input_tokens)||0,
+    out:(u&&u.output_tokens)||0,note:'since '+((u&&u.since)||''),by_model:(u&&u.by_model)||[]});
+  return pages;}
+function saveSel(u){const p=savePages(u);if(savePg>=p.length)savePg=0;return p[savePg];}
+function saveFlip(dir,ev){if(ev)ev.stopPropagation();const n=savePages(_saveU).length;savePg=(savePg+dir+n)%n;renderSave();}
+const usd0=n=>Math.abs(Number(n||0))<10?usd(n):'$'+Math.round(Number(n||0)).toLocaleString();
+const pct=(a,b)=>(b>0&&a!=null)?((a-b)/b*100):null;
+const signed=(v,f)=>v==null?'—':(v>=0?'+':'−')+f(Math.abs(v));
+const pctTxt=v=>v==null?'':(v>=0?'+':'−')+Math.abs(v).toFixed(0)+'%';
+const dcls=v=>v==null?'':v>=0?'up':'dn';
+const dayN=(a,b)=>Math.round((Date.parse(b)-Date.parse(a))/864e5);
+const mday=d=>String(Number(d.slice(8,10)));
+const MON=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+const mon=ym=>MON[Number(ym.slice(5,7))-1]||ym;
+const ymShort=ym=>mon(ym)+' '+ym.slice(0,4);
+// derived tokenomics for any {saved,in,out,req,days?}
+function ueco(p){const tok=(p.in||0)+(p.out||0);return{
+  tok, rate:tok?p.saved/(tok/1e6):null, outsh:tok?100*(p.out||0)/tok:null,
+  perReq:p.req?p.saved/p.req:null, tokReq:p.req?tok/p.req:null,
+  perDay:p.days?p.saved/p.days:null, tokDay:p.days?tok/p.days:null};}
+// previous period of a month page: the next older month in the list
+function uprev(u,p){if(p.kind!=='month')return null;const ms=u.months||[];const i=ms.findIndex(m=>m.ym===p.ym);return i>=0?ms[i+1]||null:null;}
+function ucardChart(u,p){
+  // one column per day of the month (or per month on the all-time page); hover carries cost AND tokens
+  let cols=[],axisL='',axisR='',note='';
+  if(p.kind==='month'){
+    if(!p.start||!p.end)return '';
+    const byd={};(u.days||[]).forEach(d=>byd[d.d]=d);
+    const n=dayN(p.start,p.end)+1;const t0=Date.parse(p.start);
+    let seen=0,pre=0;
+    for(let i=0;i<n;i++){const d=new Date(t0+i*864e5).toISOString().slice(0,10);const v=byd[d];
+      const known=u.daily_since&&d>=u.daily_since;
+      if(v)seen+=v.saved;
+      cols.push({k:d,lab:mday(d),saved:v?v.saved:0,in:v?v.in:0,out:v?v.out:0,req:v?v.req:0,none:!known&&!v,cur:d===u.today});}
+    pre=Math.max(0,p.saved-seen);
+    axisL=mon(p.ym)+' '+mday(p.start);axisR=(p.current?'today · ':'')+mon(p.end.slice(0,7))+' '+mday(p.end);
+    if(!u.daily_since)note='daily detail starts after the next gateway restart';
+    else if(u.daily_since>p.start&&pre>0.005)note=`daily detail since ${mon(u.daily_since.slice(0,7))} ${mday(u.daily_since)} · ${usd(pre)} of this month came before it`;
+  }else{
+    const ms=(u.months||[]).slice().reverse();if(ms.length<2)return '';
+    ms.forEach(m=>cols.push({k:m.ym,lab:ymShort(m.ym),saved:m.saved,in:m.in,out:m.out,req:m.req,days:m.days,cur:m.current}));
+  }
+  if(!cols.some(c=>c.saved>0)&&!note)return '';
+  const max=Math.max(...cols.map(c=>c.saved),1e-9);
+  const imax=cols.reduce((b,c,i)=>c.saved>cols[b].saved?i:b,0);
+  _ucols=cols;
+  const bars=cols.map((c,i)=>`<div class="ub${c.cur?' cur':''}${c.none?' none':''}" style="height:${c.saved>0?Math.max(2,Math.round(62*c.saved/max)):0}px" data-i="${i}" onpointerenter="utipShow(event)" onpointermove="utipMove(event)" onpointerleave="utipHide()"></div>`).join('');
+  const peak=(p.kind==='month'&&cols[imax].saved>0)?`<span>peak ${usd0(cols[imax].saved)} · day ${esc(cols[imax].lab)}</span>`:'';
+  const axis=p.kind==='month'?`<div class="uaxis"><span>${esc(axisL)}</span>${peak}<span>${esc(axisR)}</span></div>`
+    :`<div class="uaxis months">${cols.map(c=>`<span>${esc(c.lab)}</span>`).join('')}</div>`;
+  return `<div class="uchart${p.kind==='all'?' months':''}" title="">${bars}</div>${axis}${note?`<div class="s dim" style="margin-top:4px">${esc(note)}</div>`:''}`;}
+let _ucols=[];
+function utipShow(ev){const c=_ucols[+ev.currentTarget.dataset.i];if(!c||c.none)return;
+  let t=$('_utip');if(!t){t=document.createElement('div');t.id='_utip';t.className='gputip';document.body.appendChild(t);}
+  t.textContent='';const e=ueco(c);
+  const add=(v,l,cls)=>{const r=document.createElement('div');const b=document.createElement('b');b.textContent=v;r.appendChild(b);r.appendChild(document.createTextNode(' '+l));if(cls)r.className=cls;t.appendChild(r);};
+  const h=document.createElement('div');h.className='tt-t';h.textContent=c.days?c.lab+' · '+c.days+' days':c.k;t.appendChild(h);
+  add(usd(c.saved),'saved vs cloud');add(ktok(e.tok),'tokens · '+ktok(c.in)+' in · '+ktok(c.out)+' out');
+  add(fmt(c.req),'requests');if(e.rate!=null)add('$'+e.rate.toFixed(2),'per 1M tokens');
+  if(c.days&&e.perDay!=null)add(usd(e.perDay),'per day');
+  t.style.display='block';utipMove(ev);}
+function utipMove(ev){const t=$('_utip');if(!t||t.style.display==='none')return;
+  const w=t.offsetWidth,h=t.offsetHeight;let x=ev.clientX+14,y=ev.clientY+14;
+  if(x+w>innerWidth-8)x=ev.clientX-w-14;if(y+h>innerHeight-8)y=ev.clientY-h-14;t.style.left=x+'px';t.style.top=y+'px';}
+function utipHide(){const t=$('_utip');if(t)t.style.display='none';}
+function saveTile(u){
+  _saveU=u;const pages=savePages(u),p=saveSel(u),e=ueco(p),prev=uprev(u,p),pe=prev?ueco(prev):null;
+  const nav=pages.length>1?`<span class="savenav"><a onclick="saveFlip(-1,event)" title="earlier">&#8249;</a>${savePg+1}/${pages.length}<a onclick="saveFlip(1,event)" title="later / all time">&#8250;</a></span>`:'';
+  const tag=p.kind==='all'?`<span class="chip">${esc(p.note)}</span>`
+           :p.current?`<span class="chip acc">month to date · ${p.days||'?'} of ${p.days_in_month||'?'} days</span>`
+           :p.days?`<span class="chip">${p.days} days${p.note?' · '+esc(p.note):''}</span>`:'';
+  // comparison with the previous month: per-day rate first (spans differ), then the totals
+  let delta='';
+  if(prev&&pe){
+    const rd=pct(e.perDay,pe.perDay),td=pct(p.saved,prev.saved),kd=pct(e.tok,pe.tok);
+    delta=`<div class="udelta">vs ${esc(prev.label.split(' ')[0])}${prev.days?' ('+prev.days+' days)':''}: `+
+      (rd!=null?`<span class="${dcls(rd)}">${pctTxt(rd)}</span> per day · `:'')+
+      `<span class="${dcls(td)}">${signed(p.saved-prev.saved,usd0)} (${pctTxt(td)})</span> total · `+
+      `tokens <span class="${dcls(kd)}">${signed(e.tok-pe.tok,ktok)} (${pctTxt(kd)})</span></div>`;
+  }else if(p.kind==='all'&&(u.months||[]).length>1){
+    const best=(u.months||[]).reduce((b,m)=>m.saved>b.saved?m:b);
+    delta=`<div class="udelta">${(u.months||[]).length} months · best <b>${esc(best.label)}</b> ${usd0(best.saved)} · ${ktok(best.in+best.out)} tokens</div>`;
+  }
+  const proj=(p.current&&e.perDay!=null&&p.remaining_days!=null)?`<span title="month to date plus the current per-day rate for the ${p.remaining_days} days left"><b>${usd0(p.saved+e.perDay*p.remaining_days)}</b> projected by ${mon(p.ym)} ${p.days_in_month}</span>`:'';
+  const met=[e.rate!=null?`<span title="blended cloud rate: saved ÷ million tokens; rises with heavier output"><b>$${e.rate.toFixed(2)}</b>/Mtok</span>`:'',
+    e.outsh!=null?`<span title="share of tokens that were output (priced ${(u.pricing||{}).output_per_mtok||'?'}× vs ${(u.pricing||{}).input_per_mtok||'?'} in)"><b>${e.outsh.toFixed(1)}%</b> output</span>`:'',
+    e.perReq!=null?`<span><b>$${e.perReq.toFixed(3)}</b>/req</span>`:'',
+    e.tokReq!=null?`<span><b>${ktok(e.tokReq)}</b> tok/req</span>`:'',
+    `<span><b>${fmt(p.req)}</b> req</span>`,proj].filter(Boolean).join('');
+  return `<div class="tile ucard" id="savetile">
+    <div class="l"><span onclick="saveFlip(1)" style="cursor:pointer" title="click to flip period">Saved vs cloud · ${esc(p.label)}</span>${tag}${nav}</div>
+    <div class="uhero">
+      <div><div class="v s-ok">${usd(p.saved)}</div><div class="s">${e.perDay!=null?'<b>'+usd(e.perDay)+'</b> per day · ':''}${esc((u.pricing||{}).label||'cloud rate')}</div></div>
+      <div><div class="v">${ktok(e.tok)}</div><div class="s">tokens · <b>${ktok(p.in)}</b> in · <b>${ktok(p.out)}</b> out</div></div>
+    </div>${delta}${ucardChart(u,p)}<div class="umetrics">${met}</div></div>`;}
+function saveTable(u){
+  const p=saveSel(u);
+  return `<tr><th>Model <span class="savesub">· ${esc(p.label)}</span></th><th class="num">Req</th><th class="num">Tokens</th><th class="num">Saved</th></tr>`+
+    ((p.by_model||[]).map(m=>`<tr><td class="mono wrap">${esc(m.model)}</td><td class="num">${fmt(m.req)}</td>
+       <td class="num dim">${ktok(m.in+m.out)}</td><td class="num s-ok">${usd(m.saved)}</td></tr>`).join('')
+      ||`<tr><td colspan="4" class="idle">no usage yet</td></tr>`);}
+function saveMonthsTable(u){
+  // one row per month: the cost, the tokens behind it and the rates that make months comparable
+  const ms=u.months||[];if(!ms.length)return `<div class="dim" style="margin-bottom:10px">Per-month totals appear after the gateway is restarted with monthly tracking.</div>`;
+  const max=Math.max(...ms.map(m=>m.saved),1e-9);const sel=saveSel(u);
+  const row=(m,i)=>{const e=ueco(m),prev=ms[i+1],pe=prev?ueco(prev):null;const rd=pe?pct(e.perDay,pe.perDay):null;
+    return `<tr class="${sel.kind==='month'&&sel.ym===m.ym?'ucur':''}" style="cursor:pointer" onclick="savePg=${i};renderSave()" title="show this month in the card">
+      <td>${esc(m.label)}${m.current?' <span class="chip acc" style="padding:0 6px;font-size:10px">to date</span>':''}${m.note?' <span class="dim">('+esc(m.note)+')</span>':''}</td>
+      <td class="num dim">${m.days||'—'}</td>
+      <td class="num"><span class="ubar" style="width:${Math.max(2,Math.round(70*m.saved/max))}px"></span><span class="s-ok"><b>${usd(m.saved)}</b></span></td>
+      <td class="num ${rd==null?'dim':rd>=0?'s-ok':'dim'}">${rd==null?'—':pctTxt(rd)}</td>
+      <td class="num">${e.perDay==null?'—':usd(e.perDay)}</td>
+      <td class="num"><b>${ktok(e.tok)}</b></td><td class="num dim">${ktok(m.in)}</td><td class="num dim">${ktok(m.out)}</td>
+      <td class="num dim">${e.outsh==null?'—':e.outsh.toFixed(1)+'%'}</td>
+      <td class="num">${fmt(m.req)}</td><td class="num dim">${e.rate==null?'—':'$'+e.rate.toFixed(2)}</td></tr>`;};
+  const a={saved:u.saved_usd,in:u.input_tokens,out:u.output_tokens,req:u.requests},ea=ueco(a);
+  return `<table style="margin-bottom:12px"><tr><th>Month</th><th class="num" title="days the gateway was counting in that month">Days</th><th class="num">Saved</th><th class="num" title="per-day rate vs the previous month">Δ /day</th><th class="num">$ / day</th><th class="num">Tokens</th><th class="num">In</th><th class="num">Out</th><th class="num">Out %</th><th class="num">Req</th><th class="num" title="saved ÷ million tokens">$ / Mtok</th></tr>`+
+    ms.map(row).join('')+
+    `<tr><td><b>All time</b> <span class="dim">since ${esc(u.since||'')}</span></td><td class="num dim">${u.since&&u.today?dayN(u.since,u.today)+1:'—'}</td>
+       <td class="num s-ok"><b>${usd(u.saved_usd)}</b></td><td class="num dim">—</td><td class="num">${u.since&&u.today?usd(u.saved_usd/(dayN(u.since,u.today)+1)):'—'}</td>
+       <td class="num"><b>${ktok(ea.tok)}</b></td><td class="num dim">${ktok(u.input_tokens)}</td><td class="num dim">${ktok(u.output_tokens)}</td>
+       <td class="num dim">${ea.outsh==null?'—':ea.outsh.toFixed(1)+'%'}</td><td class="num"><b>${fmt(u.requests)}</b></td><td class="num dim">${ea.rate==null?'—':'$'+ea.rate.toFixed(2)}</td></tr></table>`;}
+function policyTile(p){
+  p=p||{};const a=p.active;
+  if(!a)return `<div class="tile"><div class="l">Action policy</div><div class="v dim" style="font-size:15px">off</div><div class="s">no task has pushed one</div></div>`;
+  const last=(p.events||[]).filter(e=>e.task===a.task).slice(-1)[0];
+  return `<div class="tile ${p.vetoes?'hl':''}" title="tool calls are vetoed before the client executes them"><div class="l">Action policy</div><div class="v" style="font-size:15px">${esc(a.task)}</div><div class="s">${p.vetoes?'<span class="s-warn">'+fmt(p.vetoes)+' vetoed</span>':'<span class="s-ok">0 vetoed</span>'} · ${(a.protected_paths||[]).length} protected · install ${a.allow_install?'allowed':'declared only'}${last?'<br><span class="dim" title="'+esc(last.refused.map(r=>r.reason).join(' | '))+'">last: '+esc(last.refused[0].tool)+' — '+esc(last.refused[0].reason.slice(0,60))+'</span>':''}</div></div>`;}
+function relTable(u){
+  const p=saveSel(u);const rows=(p.by_model||[]).filter(m=>(m.rel_req||0)>0);
+  if(!rows.length)return `<tr><td colspan="7" class="idle">no generations counted yet (tracking starts with this gateway version)</td></tr>`;
+  const pc=(n,d)=>d?`${fmt(n)} <span class="dim">(${(100*n/d).toFixed(1)}%)</span>`:'—';
+  return `<tr><th>Model <span class="savesub">· ${esc(p.label)}</span></th><th class="num">Counted</th><th class="num" title="reply carried no content and no tool call">Empty</th><th class="num" title="empty because the reasoning stream hit the output cap first">Reasoning ate budget</th><th class="num" title="stopped at num_predict or the context window">Capped</th><th class="num" title="client asked for JSON/schema output and the reply did not parse">Bad JSON</th><th class="num">Usable</th></tr>`+
+    rows.map(m=>{const bad=(m.empty||0)+(m.bad_json||0);const ok=m.rel_req-bad;const cls=ok/m.rel_req>=0.97?'s-ok':ok/m.rel_req>=0.9?'s-warn':'s-bad';
+      return `<tr><td class="mono wrap">${esc(m.model)}</td><td class="num">${fmt(m.rel_req)}</td><td class="num">${pc(m.empty||0,m.rel_req)}</td><td class="num">${pc(m.empty_reasoning||0,m.rel_req)}</td><td class="num">${pc(m.capped||0,m.rel_req)}</td><td class="num">${pc(m.bad_json||0,m.rel_req)}</td><td class="num ${cls}"><b>${(100*ok/m.rel_req).toFixed(1)}%</b></td></tr>`;}).join('');}
+function renderSave(){if(!_saveU)return;utipHide();const t=$('savetile');if(t)t.outerHTML=saveTile(_saveU);
+  const s=$('ovsave');if(s)s.innerHTML=saveTable(_saveU);const m=$('ovmonths');if(m)m.innerHTML=saveMonthsTable(_saveU);const r=$('ovrel');if(r)r.innerHTML=relTable(_saveU);}
+const ktok=n=>{n=Number(n||0);return n>=1e6?(n/1e6).toFixed(2)+'M':n>=1e3?(n/1e3).toFixed(1)+'k':String(n);};
+const secs=ms=>{ms=Math.max(0,ms);const s=Math.floor(ms/1000);return Math.floor(s/60)+':'+String(s%60).padStart(2,'0');};
+const upt=s=>{const h=Math.floor(s/3600),m=Math.floor(s%3600/60);return (h?h+'h ':'')+m+'m';};
+const post=(action,extra)=>fetch(withTok('/_dash/action'),{method:'POST',
+  headers:{'Content-Type':'application/json'},body:JSON.stringify(Object.assign({action},extra||{}))});
+
+let D=null, page='overview', _if=[], _ifAt=0, _mctlSig='', _loglines=[];
+let _msort={k:'name',d:1}, _lib=null, _libLoading=false;
+
+/* ---------- shared renderers ---------- */
+function renderInflight(){
+  const el=$('inflight'); if(!el)return;
+  const dt=Date.now()-_ifAt;
+  el.innerHTML=_if.map(r=>{
+    const e=r.elapsed_ms+dt, stall=(r.phase==='streaming')?(r.stall_ms+dt):0;
+    const sev=e>180000?'bad':(e>60000?'warn':'');
+    const badge=stall>15000?`<span class="stall">no output ${Math.floor(stall/1000)}s</span>`:'';
+    const prog=r.phase==='streaming'?`${fmt(r.out)} tok · ${r.tps} tok/s`
+              :(r.phase==='queued'?'waiting for slot':'connecting…');
+    // output token bar vs the effective cap (if any)
+    let tbar='';
+    if(r.cap>0){
+      const pct=Math.min(100,Math.round(r.out/r.cap*100));
+      const bc=pct>=95?'hot':(pct>=80?'warn':'acc');
+      tbar=`<div class="tokbar"><div class="tokbar-l">
+          <span>output tokens</span>
+          <span class="mono ${pct>=95?'s-bad':pct>=80?'s-warn':'dim'}">${fmt(r.out)} / ${fmt(r.cap)} · ${pct}%</span></div>
+        <div class="bar ${bc}"><span style="width:${pct}%"></span></div></div>`;
+    } else if(r.phase==='streaming'){
+      tbar=`<div class="tokbar"><div class="tokbar-l"><span class="dim">output tokens</span>
+        <span class="mono dim">${fmt(r.out)} · uncapped</span></div></div>`;
+    }
+    return `<div class="ifrow ${sev}"><div class="ifmain"><span class="iftime mono">${secs(e)}</span>
+      <span class="ifmodel mono">${esc(r.model)}<span class="dim"> · ${esc(r.path)}</span></span>
+      ${r.source?`<span class="ifsrc" title="${esc(r.ua||'no user-agent')}${r.client?' — from '+esc(r.client):''}">${esc(r.source)}</span>`:''}
+      <span class="ifmeta">${prog}</span>${badge}
+      <button class="ifx" title="clear tracker row (does not kill a live generation)"
+        onclick="post('clear_inflight',{id:${r.id}}).then(tick)">✕</button></div>${tbar}</div>`;
+  }).join('')||'<div class="idle">idle — no requests in flight</div>';
+  const n=$('ifn'); if(n)n.textContent=_if.length||'';
+}
+function gpuBars(gpus){
+  return (gpus||[]).map(x=>{
+    const pct=x.total?Math.round(x.used/x.total*100):0;
+    // bar LENGTH = VRAM fullness (informational); COLOR = temperature (the real health
+    // signal). Full VRAM on an idle, cool card is normal — it should read calm, not alarming.
+    const t=x.temp;
+    const cls=(t!=null&&t>=84)?'hot':(t!=null&&t>=75)?'warn':'';
+    return `<div style="margin-bottom:13px">
+      <div style="display:flex;justify-content:space-between;gap:8px;font-size:12.5px">
+        <span>GPU ${x.index} <span class="dim">${esc((x.name||'').replace('NVIDIA GeForce ',''))}</span></span>
+        <span class="mono dim">${fmt(x.used)}/${fmt(x.total)} MiB · ${x.util}% · ${x.temp==null?'—':x.temp+'°C'}${x.power==null?'':' · '+Math.round(x.power)+' W'}</span></div>
+      <div class="bar ${cls}"><span style="width:${pct}%"></span></div></div>`;
+  }).join('')||'<div class="idle">no nvidia-smi</div>';
+}
+function statusCell(s){
+  const cls=s==='ok'?'s-ok':(s==='FAILED'?'s-bad':'s-warn');
+  return `<span class="${cls}">●</span> ${esc(s)}`;
+}
+function recentRows(list,limit){
+  return (list||[]).slice(0,limit||1e9).map(r=>{
+    const served=(r.fallback||r.why)?`${esc(r.requested||r.model)} <span class="faint">→</span> <b>${esc(r.model)}</b>`:esc(r.model);
+    const capbadge=r.capped?` <span class="chip bad" title="${r.cap_kind==='context'?'prompt filled the context window — no room left to reply':r.cap_kind==='output'?'hit the output cap ('+fmt(r.cap)+' tokens)':'stopped at length'}">capped: ${esc(r.cap_kind||'length')}</span>`:'';
+    const vetobadge=r.vetoes?` <span class="chip warn" title="${esc((r.veto_reasons||[]).join(' | '))}">vetoed ×${r.vetoes}</span>`:'';
+    const fl=r.flags||[];const relbadge=(fl.includes('empty_reasoning')?` <span class="chip bad" title="the model reasoned for ${fmt((r.shape||{}).thinking||0)} characters and hit the output cap before writing an answer">reasoning ate budget</span>`:fl.includes('empty')?` <span class="chip bad" title="the reply carried no content and no tool call">empty reply</span>`:'')+(fl.includes('bad_json')?` <span class="chip warn" title="structured output was requested and the reply does not parse as JSON">bad JSON</span>`:'');
+    const whybadge=r.why?` <span class="chip warn" title="the selected model lacks a capability this request needs (${esc(r.why)}) — the gateway rerouted it to a capable model">needs ${esc(r.why)}</span>`:'';
+    const tok=(r.in!=null&&r.out!=null&&(r.in||r.out))?`${ktok(r.in)} <span class="faint">→</span> ${ktok(r.out)}`:`~${ktok(r.tokens)}`;
+    const src=r.source?`<span class="srcchip" title="${esc(r.ua||'no user-agent')}${r.client?' — from '+esc(r.client):''}">${esc(r.source)}</span>`:'<span class="faint">—</span>';
+    return `<tr><td class="mono dim">${esc(r.t)}</td><td>${src}</td><td class="mono wrap">${served}${whybadge}${capbadge}${relbadge}${vetobadge}</td>
+      <td class="num mono">${tok}</td><td class="num mono dim">${ktok(r.ctx)}</td>
+      <td>${statusCell(r.status)}</td><td class="num dim">${fmt(r.ms)}</td></tr>`;
+  }).join('')||`<tr><td colspan="7" class="idle">no requests yet</td></tr>`;
+}
+const RECENT_HEAD=`<tr><th>Time</th><th>Source</th><th>Model (requested → served)</th><th class="num">Tokens in → out</th><th class="num">ctx</th><th>Status</th><th class="num">ms</th></tr>`;
+
+/* passthrough traffic: embeddings, /api/tags, pulls, non-chat /v1/*. It skips
+   context sizing and failover, so there is no ctx or requested->served story. */
+const PROXY_HEAD=`<tr><th>Time</th><th>Request</th><th>Model</th><th class="num">Bytes</th><th>Status</th><th class="num">ms</th></tr>`;
+function proxyRows(list,limit){
+  return (list||[]).slice(0,limit||1e9).map(r=>
+    `<tr><td class="mono dim">${esc(r.t)}</td>
+      <td class="mono wrap"><span class="faint">${esc(r.method)}</span> ${esc(r.path)}</td>
+      <td class="mono wrap dim">${r.model?esc(r.model):'—'}</td>
+      <td class="num mono dim">${fmt(r.bytes)}</td>
+      <td>${statusCell(r.status)}</td><td class="num dim">${fmt(r.ms)}</td></tr>`
+  ).join('')||`<tr><td colspan="6" class="idle">no passthrough traffic yet</td></tr>`;
+}
+
+/* the effective failover path: primary -> fallbacks, with each model's capabilities */
+function routeStrip(rt){
+  rt=rt||{}; const chain=rt.chain||[];
+  if(!chain.length)return '<div class="idle">no routing info</div>';
+  const strip=chain.map((x,i)=>{
+    const caps=x.caps?`<span class="faint"> · ${esc(x.caps.filter(c=>c!=='completion').join(', ')||'text-only')}</span>`:'';
+    const lbl=i?'':(rt.override?'override · ':'default · ');
+    return `${i?'<span class="faint" style="margin:0 8px">→</span>':''}<span class="chip ${i?'':'acc'} mono" title="${i?'fallback #'+i:'primary (serves Cline)'}">${lbl}${esc(x.model)}${caps}</span>`;
+  }).join('');
+  return `<div style="line-height:2.2">${strip}</div>
+    <div class="note" style="margin-top:6px">Attempt order for Cline traffic. <b>Capability failover:</b> a request is routed
+    past any model missing something it needs — e.g. screenshots in the task need <b>vision</b> — straight to the next capable
+    model (shown as a <span class="chip warn">needs vision</span> row + the caps-rerouted counter). A client-sent <b>think</b>
+    flag is simply stripped for non-thinking models (think:stripped in the log) — the chosen model keeps serving. <b>Error
+    failover:</b> a failed attempt (timeout / upstream error) falls through to the next model in the chain (counted as fb).</div>`;
+}
+
+const GPU_TEMP_WARN=80;      // temp line turns red at/above this °C (thermal watch)
+const HSERIES=[{k:'mem',c:'#4dabf7',f:g=>g.tot?g.u/g.tot*100:0},
+               {k:'util',c:'#51cf66',f:g=>g.util},
+               {k:'temp',c:'#ffa94d',f:g=>g.temp,warn:GPU_TEMP_WARN}];
+let _hist={data:[],H:150};   // latest samples, shared with the hover handlers
+
+function drawChart(cv,i,hoverJ){
+  const hist=_hist.data, H=_hist.H; if(!hist.length)return;
+  const W=cv.clientWidth||700, dpr=window.devicePixelRatio||1;
+  cv.width=W*dpr; cv.height=H*dpr;
+  const ctx=cv.getContext('2d'); ctx.setTransform(dpr,0,0,dpr,0,0); ctx.clearRect(0,0,W,H);
+  ctx.strokeStyle='rgba(255,255,255,.05)'; ctx.lineWidth=1;
+  [0.25,0.5,0.75].forEach(f=>{ctx.beginPath();ctx.moveTo(0,H*f+.5);ctx.lineTo(W,H*f+.5);ctx.stroke();});
+  HSERIES.forEach(sr=>{
+    if(sr.warn){
+      // segment-by-segment so the line goes RED wherever it crosses the threshold
+      let prev=null;
+      hist.forEach((smp,j)=>{
+        const g=smp.g.find(x=>x.i===i); if(!g)return;
+        const raw=Number(sr.f(g))||0, v=Math.max(0,Math.min(100,raw));
+        const x=hist.length>1?j/(hist.length-1)*W:0, y=H-3-(v/100)*(H-6);
+        if(prev){
+          ctx.beginPath();
+          ctx.strokeStyle=(raw>=sr.warn||prev.raw>=sr.warn)?'#ff6b6b':sr.c;
+          ctx.lineWidth=1.6; ctx.moveTo(prev.x,prev.y); ctx.lineTo(x,y); ctx.stroke();
+        }
+        prev={x,y,raw};
+      });
+    } else {
+      ctx.beginPath(); ctx.strokeStyle=sr.c; ctx.lineWidth=1.6; let st=false;
+      hist.forEach((smp,j)=>{
+        const g=smp.g.find(x=>x.i===i); if(!g)return;
+        const v=Math.max(0,Math.min(100,Number(sr.f(g))||0));
+        const x=hist.length>1?j/(hist.length-1)*W:0, y=H-3-(v/100)*(H-6);
+        st?ctx.lineTo(x,y):(ctx.moveTo(x,y),st=true);
+      });
+      ctx.stroke();
+    }
+  });
+  if(hoverJ!=null && hist[hoverJ]){         // crosshair + dots at hovered sample
+    const x=hist.length>1?hoverJ/(hist.length-1)*W:0;
+    ctx.strokeStyle='rgba(255,255,255,.35)'; ctx.lineWidth=1;
+    ctx.beginPath(); ctx.moveTo(x+.5,0); ctx.lineTo(x+.5,H); ctx.stroke();
+    const g=hist[hoverJ].g.find(z=>z.i===i);
+    if(g)HSERIES.forEach(sr=>{
+      const v=Math.max(0,Math.min(100,Number(sr.f(g))||0)), y=H-3-(v/100)*(H-6);
+      ctx.beginPath(); ctx.fillStyle=sr.c; ctx.arc(x,y,2.7,0,7); ctx.fill();
+    });
+  }
+}
+function hookHover(cv,i){
+  if(cv.dataset.hooked)return; cv.dataset.hooked='1';
+  cv.style.cursor='crosshair';
+  cv.addEventListener('mousemove',ev=>{
+    const hist=_hist.data; if(!hist.length)return;
+    const rect=cv.getBoundingClientRect();
+    const j=Math.max(0,Math.min(hist.length-1,Math.round((ev.clientX-rect.left)/rect.width*(hist.length-1))));
+    drawChart(cv,i,j); showTip(ev,hist[j],i);
+  });
+  cv.addEventListener('mouseleave',()=>{ drawChart(cv,i,null); hideTip(); });
+}
+function showTip(ev,smp,i){
+  let t=$('_gputip');
+  if(!t){t=document.createElement('div');t.id='_gputip';t.className='gputip';document.body.appendChild(t);}
+  const g=(smp.g||[]).find(z=>z.i===i)||{};
+  const mem=g.tot?Math.round(g.u/g.tot*100):0;
+  const tm=new Date(smp.t*1000).toLocaleTimeString();
+  t.innerHTML=`<div class="tt-t">GPU ${i} <span class="dim">· ${tm}</span></div>
+    <div><i style="background:#4dabf7"></i>mem <b>${mem}%</b> <span class="dim">${fmt(g.u)} MiB</span></div>
+    <div><i style="background:#51cf66"></i>util <b>${g.util==null?'—':g.util+'%'}</b></div>
+    <div><i style="background:#ffa94d"></i>temp <b>${g.temp==null?'—':g.temp+'°C'}</b></div>
+    ${g.p==null?'':`<div><i style="background:transparent"></i><span class="dim">${Math.round(g.p)} W</span></div>`}`;
+  t.style.display='block';
+  const pad=14,w=t.offsetWidth,h=t.offsetHeight;
+  let x=ev.clientX+pad,y=ev.clientY+pad;
+  if(x+w>innerWidth)x=ev.clientX-w-pad;
+  if(y+h>innerHeight)y=ev.clientY-h-pad;
+  t.style.left=x+'px'; t.style.top=y+'px';
+}
+function hideTip(){const t=$('_gputip'); if(t)t.style.display='none';}
+
+function drawHist(hist,prefix,H){
+  _hist={data:hist,H:H};
+  const last=hist[hist.length-1]; if(!last)return;
+  const span=hist.length>1?last.t-hist[0].t:0;
+  last.g.forEach(gg=>{
+    const i=gg.i, cv=$(prefix+i); if(!cv)return;
+    drawChart(cv,i,null);
+    hookHover(cv,i);
+    const hd=$(prefix+'h'+i);
+    if(hd){const mem=gg.tot?Math.round(gg.u/gg.tot*100):0;
+      hd.innerHTML=`<span><b>GPU ${i}</b> <span class="dim">· last ${span>=3600?(span/3600).toFixed(1)+' h':Math.max(1,Math.round(span/60))+' min'} · hover for values</span></span>
+      <span class="legend mono"><i style="background:#4dabf7"></i>mem ${mem}%
+      <i style="background:#51cf66"></i>util ${gg.util==null?'—':gg.util+'%'}
+      <i style="background:${gg.temp>=GPU_TEMP_WARN?'#ff6b6b':'#ffa94d'}"></i><span style="${gg.temp>=GPU_TEMP_WARN?'color:#ff6b6b;font-weight:600':''}">${gg.temp==null?'—':gg.temp+'°C'}</span>
+      ${gg.p==null?'':'<span class="faint" style="margin-left:12px">'+Math.round(gg.p)+' W</span>'}</span>`;}
+  });
+}
+
+/* ---------- pages ---------- */
+/* ---------- agent-ci: pipeline control + transcript ---------- */
+const AC_STAGES=['PREPARING','BUILDING','VALIDATING','REVIEWING','REPAIRING'];
+const AC_STAGE_LABEL={PREPARING:'prepare worktree',BUILDING:'builder (LLM) working',
+ VALIDATING:'running acceptance checks',REVIEWING:'reviewer (LLM) judging',
+ REPAIRING:'writing repair prompt'};
+
+function acDur(sec){sec=Math.max(0,Math.round(sec));
+ if(sec<90)return sec+'s';
+ const m=Math.floor(sec/60);return m<90?m+'m '+(sec%60)+'s':Math.floor(m/60)+'h '+(m%60)+'m'}
+
+// ---- multi-project: which agent-ci dashboard this page is looking at
+let _acProject=(()=>{try{return localStorage.getItem('acProject')||''}catch(e){return ''}})();
+let _acProjects=[];
+// the LAN token: taken from the ?t= the link carried, then remembered
+const TOK=(()=>{const u=new URL(location.href);const t=u.searchParams.get('t');
+  if(t){try{localStorage.setItem('gwToken',t)}catch(e){}
+    u.searchParams.delete('t');history.replaceState({},'',u.toString());return t}
+  try{return localStorage.getItem('gwToken')||''}catch(e){return ''}})();
+function withTok(path){
+  if(!TOK)return path;
+  return path+(path.includes('?')?'&':'?')+'t='+encodeURIComponent(TOK);
+}
+function acUrl(path){
+  const p=_acProject?path+(path.includes('?')?'&':'?')+'project='+encodeURIComponent(_acProject):path;
+  return withTok(p);
+}
+function acSetProject(name){
+  _acProject=name||'';
+  try{localStorage.setItem('acProject',_acProject)}catch(e){}
+  _acBriefing=null; _acRoles=null;
+  if(page==='agentci')PAGES.agentci.update();
+}
+async function acLoadProjects(){
+  try{ _acProjects=(await(await fetch(withTok('/_dash/agentci/projects'),{cache:'no-store'})).json()).projects||[]; }
+  catch(e){ _acProjects=[]; }
+  if(_acProject && !_acProjects.some(p=>p.name===_acProject)) _acProject='';
+  // With two projects the page opened on the first one by name, which was the
+  // finished one: every filter offered "passed" and nothing else, and the
+  // reader's own project was one click away and easy to miss (2026-09-11).
+  if(!_acProject && _acProjects.length>1){
+    const busy=_acProjects.find(p=>p.online&&p.task)
+            || _acProjects.find(p=>p.online&&p.human_required);
+    if(busy) _acProject=busy.name;
+  }
+  acRenderProjects();
+}
+function acRenderProjects(){
+  const el=$('acproj'); if(!el)return;
+  if(_acProjects.length<2){ el.innerHTML=_acProjects.length?`<span class="dim">project <b>${esc(_acProjects[0].name)}</b></span>`:''; return; }
+  const cur=_acProject||_acProjects[0].name;
+  el.innerHTML=`<label class="dim">project</label> <select id="acprojsel" class="btn" onchange="acSetProject(this.value)">`+
+    _acProjects.map(p=>{
+      const tag=!p.online?' · offline':p.task?` · ${esc(p.task)} ${esc((p.status||'').toLowerCase())}`:p.human_required?' · human required':' · idle';
+      return `<option value="${esc(p.name)}"${p.name===cur?' selected':''}>${esc(p.name)}${tag}</option>`;
+    }).join('')+`</select>`;
+}
+
+// ---- task page: one task's spec, runs, attempts and findings, in place
+let _acTaskOpen='';
+function acCloseTask(){ _acTaskOpen=''; const el=$('actask'); if(el)el.innerHTML=''; }
+async function acOpenTask(id){
+  const el=$('actask'); if(!el)return;
+  if(_acTaskOpen===id){acCloseTask();return}
+  _acTaskOpen=id;
+  el.innerHTML='<div class="actaskp"><div class="dim">loading '+acEsc(id)+'…</div></div>';
+  let d;
+  try{ d=await(await fetch(acUrl('/_dash/agentci/task?id='+encodeURIComponent(id)),{cache:'no-store'})).json(); }
+  catch(e){ el.innerHTML='<div class="actaskp s-bad">could not load '+acEsc(id)+'</div>'; return; }
+  if(!d||d.detail){ el.innerHTML='<div class="actaskp s-bad">'+acEsc((d&&d.detail)||'unknown task')+'</div>'; return; }
+  el.innerHTML=acTaskPanel(d);
+  // the panel lives above the stage matrix, so opening a row from further down
+  // the table used to render it off-screen and read as "nothing happened"
+  try{ el.scrollIntoView({behavior:'smooth',block:'nearest'}); }catch(e){}
+}
+function acTaskPanel(d){
+  const sp=d.spec||{};
+  const stcls={PASSED:'ok',RUNNING:'acc',ELIGIBLE:'',BLOCKED:'warn',UNKNOWN:'warn'}[d.state]||'';
+  const esc=d.escalation_cap?` · escalation ${d.escalations_used}/${d.escalation_cap}`:'';
+  let h=`<div class="actaskp"><div class="actaskh"><b>${acEsc(d.id)}</b> `+
+    `<span class="chip ${stcls}">${acEsc(d.state)}</span> ${acEsc(sp.title||'')}`+
+    `<span class="faint">${esc}</span>`+
+    `<button class="btn" style="float:right" onclick="acCloseTask()">close</button></div>`;
+  const ra=d.required_action;
+  if(ra&&ra.headline){
+    h+=`<div class="acnext warn"><b>Required action</b> ${acEsc(ra.headline)}`+
+       (ra.why?`<div class="faint">${acEsc(ra.why)}</div>`:'')+
+       ((ra.steps||[]).length?`<ol class="acsteps">${ra.steps.map(x=>`<li>${acEsc(x)}</li>`).join('')}</ol>`:'')+
+       `</div>`;
+  }
+  if(sp.objective) h+=`<div class="sec"><h3>Objective</h3><div class="wrap">${acEsc(sp.objective)}</div></div>`;
+  if((sp.requirements||[]).length) h+=`<div class="sec"><h3>Requirements</h3><ul class="acreq">`+
+    sp.requirements.map(r=>`<li>${acEsc(r)}</li>`).join('')+`</ul></div>`;
+  if((sp.acceptance||[]).length) h+=`<div class="sec"><h3>Acceptance (run by the supervisor)</h3>`+
+    sp.acceptance.map(c=>`<div class="acblk"><b>${acEsc(c.id)}</b>${c.required===false?' <span class="faint">optional</span>':''}`+
+      `<div class="faint mono wrap">${acEsc(c.command)}</div></div>`).join('')+`</div>`;
+  if((sp.depends_on||[]).length||(sp.owned_paths||[]).length)
+    h+=`<div class="faint">depends on ${(sp.depends_on||[]).map(acEsc).join(', ')||'nothing'}`+
+       ((sp.owned_paths||[]).length?` · owns ${sp.owned_paths.map(acEsc).join(', ')}`:'')+`</div>`;
+  const lr=d.latest_run;
+  if(lr&&(lr.attempts||[]).length){
+    h+=`<div class="sec"><h3>Latest run <span class="faint mono">${acEsc(lr.run_id||'')}</span> · ${acEsc(lr.status||'')}</h3>`+
+      `<table><tr><th>attempt</th><th>failing checks</th><th>verdict</th><th>class</th><th>findings</th><th>files</th></tr>`+
+      lr.attempts.map(a=>`<tr><td>${a.attempt}</td><td class="mono">${(a.failing||[]).map(acEsc).join(', ')||'<span class="s-ok">none</span>'}</td>`+
+        `<td>${acEsc(a.verdict||'')}</td><td class="mono" title="${acEsc(a.reason||'')}">${acEsc(a.class||'')}</td>`+
+        `<td class="mono">${(a.open_findings||[]).length?'open '+a.open_findings.map(acEsc).join(','):''}`+
+        `${(a.resolved_findings||[]).length?' resolved '+a.resolved_findings.map(acEsc).join(','):''}</td>`+
+        `<td class="faint mono">${(a.changed_files||[]).slice(0,6).map(acEsc).join(', ')}${(a.changed_files||[]).length>6?' …':''}</td></tr>`).join('')+
+      `</table></div>`;
+    if((lr.findings||[]).length) h+=`<div class="sec"><h3>Findings</h3>`+
+      lr.findings.map(f=>`<div class="acblk"><span class="mono ${f.status==='resolved'?'s-ok':'s-warn'}">${acEsc(f.id)} [${acEsc(f.priority||'')}] ${acEsc(f.status||'')}</span> `+
+        `${f.file?`<span class="faint mono">${acEsc(f.file)}${f.start?':'+f.start:''}</span> `:''}${acEsc(f.title||'')}</div>`).join('')+`</div>`;
+  }
+  if((d.runs||[]).length) h+=`<div class="sec"><h3>Runs</h3><table><tr><th>run</th><th>status</th><th>attempts</th><th>started</th><th>why it stopped</th><th></th></tr>`+
+    d.runs.map(r=>`<tr><td class="mono">${acEsc((r.run_id||'').slice(4,19))}</td><td>${acEsc(r.status||'')}</td><td>${r.attempt||''}</td>`+
+      `<td class="faint">${acEsc((r.started_at||'').slice(0,16).replace('T',' '))}</td>`+
+      `<td class="faint wrap">${acEsc(r.stall_kind||'')}${r.failure_reason?' — '+acEsc(r.failure_reason.slice(0,120)):''}${r.commit?' · '+acEsc(r.commit):''}</td>`+
+      `<td><a href="#" onclick="acShowRun('${acEsc(r.run_id||'')}');return false">transcript</a></td></tr>`).join('')+`</table></div>`;
+  return h+'</div>';
+}
+
+// ---- ask the local model about this project
+let _acAskHist=[], _acAskBusy=false;
+function acAskToggle(){
+  const b=$('acaskbody'); if(!b)return;
+  b.hidden=!b.hidden;
+  $('acasktoggle').textContent=b.hidden?'open':'hide';
+  if(!b.hidden && !_acAskHist.length) acAsk('How are we doing right now?');
+}
+function acAskAdd(role,text){
+  _acAskHist.push({role,content:text});
+  const log=$('acasklog'); if(!log)return;
+  const who=role==='user'?'you':'local model';
+  log.insertAdjacentHTML('beforeend',
+    `<div class="acaskmsg ${role}"><span class="acaskwho">${who}</span>`+
+    `<div>${acEsc(text).replace(/\n/g,'<br>')}</div></div>`);
+  log.scrollTop=log.scrollHeight;
+}
+async function acAsk(preset){
+  if(_acAskBusy)return;
+  const input=$('acaskin');
+  const text=(preset||(input?input.value:'')||'').trim();
+  if(!text)return;
+  if(input && !preset)input.value='';
+  acAskAdd('user',text);
+  _acAskBusy=true; $('acasksend').textContent='…';
+  const log=$('acasklog');
+  log.insertAdjacentHTML('beforeend','<div class="acaskmsg pending" id="acaskpending">'+
+    '<span class="acaskwho">local model</span><div class="faint">reading the live state…</div></div>');
+  log.scrollTop=log.scrollHeight;
+  try{
+    const r=await fetch(acUrl('/_dash/agentci/chat'),{method:'POST',
+      headers:{'Content-Type':'application/json','X-Gateway-Token':TOK},
+      body:JSON.stringify({message:text,history:_acAskHist.slice(0,-1)})});
+    const b=await r.json();
+    document.getElementById('acaskpending')?.remove();
+    acAskAdd('assistant',b.reply||'(no answer)');
+  }catch(e){
+    document.getElementById('acaskpending')?.remove();
+    acAskAdd('assistant','I could not reach the gateway: '+e.message);
+  }
+  _acAskBusy=false; $('acasksend').textContent='ask';
+}
+
+async function acAct(action,task_id){
+  const msg=$('acmsg'); msg.textContent='working…';
+  try{
+    const res=await fetch(acUrl('/_dash/agentci/action'),{method:'POST',
+      headers:{'Content-Type':'application/json','X-Gateway-Token':TOK},
+      body:JSON.stringify(task_id?{action,task_id}:{action})});
+    const b=await res.json();
+    msg.textContent=(res.ok?'started: ':'refused: ')+(b.detail||JSON.stringify(b));
+    msg.className='acmsg '+(res.ok?'s-ok':'s-warn');
+  }catch(e){ msg.textContent='request failed: '+e; msg.className='acmsg s-bad' }
+  _acSig='';                       // force a redraw on the next poll
+  setTimeout(()=>PAGES.agentci.update(),700);
+}
+function acBtn(label,action,task_id,warn){
+  return `<button class="btn${warn?' warn':''}" onclick="acAct('${action}'`+
+         (task_id?`,'${acEsc(task_id)}'`:'')+`)">${label}</button>`;
+}
+
+function acStepper(st){
+  const a=st.active_run;
+  if(!a||!AC_STAGES.includes(a.status))return '';
+  const i=AC_STAGES.indexOf(a.status);
+  return AC_STAGES.map((s,j)=>
+    `<span class="acs ${j<i?'done':(j===i?'now':'')}">${s}</span>`).join('');
+}
+
+function acNext(st){
+  const g=st.suggestion; if(!g)return '';
+  const cls={running:'run',human_required:'warn',error:'bad',stale:'warn'}[g.kind]||'ok';
+  const link=g.link?` <a href="${acUrl('/_dash/agentci/human_required')}" target="_blank">full report →</a>`:'';
+  // name each blocker with its command, so the fix can start here rather than
+  // in a report the reader has to go find
+  const det=(g.detail||[]).map(d=>
+    `<div class="acblk"><span class="mono ${d.result==='TIMEOUT'?'s-warn':'s-bad'}">`+
+    `${acEsc(d.result)}</span> <b>${acEsc(d.check_id)}</b>`+
+    (d.error?`<div class="acerr mono">${acEsc(d.error)}</div>`:'')+
+    `<div class="faint mono wrap">${acEsc(d.command)}</div></div>`).join('');
+  // the required action, when the pipeline has worked out what a person must
+  // change before a re-run can help
+  const r=g.required||null;
+  const steps=r&&r.steps&&r.steps.length?`<ol class="acsteps">${r.steps.map(x=>`<li>${acEsc(x)}</li>`).join('')}</ol>`:'';
+  const why=r&&r.why?`<div class="faint">${acEsc(r.why)}</div>`:'';
+  const rr=r?`<div class="faint">Does a plain re-run help? <b>${acEsc(r.rerun_helps||'')}</b></div>`:'';
+  return `<div class="acnext ${cls}"><b>${r?'Required action':'Next'}</b> ${acEsc(g.text)}${link}${why}${steps}${rr}${det}</div>`;
+}
+
+function acButtons(st){
+  const a=st.active_run,busy=a&&!st.active_stale,g=st.suggestion||{};
+  const b=[];
+  if(busy){ b.push(acBtn('■ stop','stop',null,1)) }
+  else{
+    if(g.action==='run'&&g.task_id) b.push(acBtn('▶ run '+acEsc(g.task_id),'run',g.task_id));
+    if(a&&st.active_stale) b.push(acBtn('⟲ resume','resume'));
+    b.push(acBtn('▶ next eligible','next'));
+    b.push(acBtn('▶▶ auto (all)','auto'));
+  }
+  if(st.stop_requested) b.push('<span class="chip warn">STOP requested</span>');
+  return b.join('');
+}
+
+function acProgress(st){
+  const t=st.tasks||[]; if(!t.length)return '';
+  const a=st.active_run;
+  const n={PASSED:0,ELIGIBLE:0,BLOCKED:0};
+  t.forEach(x=>{n[x.state]=(n[x.state]||0)+1});
+  const running=a?1:0, passed=n.PASSED||0, total=t.length;
+  const pct=Math.round(100*passed/total);
+  const seg=(cnt,cls)=>cnt?`<span class="acpseg ${cls}" style="flex:${cnt}"></span>`:'';
+  return `<div class="acpbar">${seg(passed,'p')}${seg(running,'r')}`+
+    `${seg((n.ELIGIBLE||0)-running,'e')}${seg(n.BLOCKED||0,'b')}</div>`+
+    `<div class="acplbl"><b>${passed}/${total} passed (${pct}%)</b>`+
+    (a?` · <span class="s-acc">1 running (${acEsc(a.task_id)})</span>`:'')+
+    ` · ${(n.ELIGIBLE||0)-running} eligible · ${n.BLOCKED||0} blocked</div>`;
+}
+
+function acChain(st){
+  // the journey in DEPENDENCY order — the table below sorts by state, which
+  // scrambles the actual path through the work
+  const t=st.tasks||[]; if(!t.length)return '';
+  const by={}; t.forEach(x=>by[x.id]=x);
+  const seen=new Set(), order=[];
+  const visit=id=>{ if(seen.has(id)||!by[id])return; seen.add(id);
+    (by[id].depends_on||[]).forEach(visit); order.push(by[id]); };
+  t.map(x=>x.id).sort().forEach(visit);
+  const a=st.active_run, esc=st.escalation;
+  return '<div class="acchain">'+order.map(x=>{
+    let cls='b', ico='○';
+    if(x.state==='PASSED'){cls='p';ico='✓'}
+    else if(a&&x.id===a.task_id){cls='r';ico='▶'}
+    else if(esc&&esc.alive&&x.id===esc.task_id){cls='r';ico='☁'}
+    else if(x.state==='ELIGIBLE'){cls='e';ico='◌'}
+    return `<span class="acch ${cls}" title="${acEsc(x.title)} [${acEsc(x.state)}] — click for the task page" `+
+           `onclick="acOpenTask('${acEsc(x.id)}')">`+
+           `${ico} ${acEsc(x.id.replace('TASK-',''))}</span>`;
+  }).join('<span class="faint">→</span>')+'</div>';
+}
+
+function acActivity(st){
+  const esc=st.escalation;
+  if(esc&&esc.alive){
+    const lines=(esc.log_tail&&esc.log_tail.length)?esc.log_tail
+      :['(waiting for Claude\'s first streamed event…)'];
+    return `<div class="acactbox" style="border-left-color:var(--purple)">`+
+      `<div><span class="dim">Claude is working ${acEsc(esc.task_id)} — live:</span></div>`+
+      `<div class="acactlog mono">`+lines.map(l=>acEsc(l)).join('<br>')+`</div></div>`;
+  }
+  const a=st.active_run, act=st.activity;
+  if(!a||!act)return '';
+  let h='<div class="acactbox">';
+  if(act.files_changed){
+    const more=act.files_changed>act.files.length?` … +${act.files_changed-act.files.length} more`:'';
+    h+=`<div><span class="dim">✎ ${act.files_changed} file${act.files_changed!==1?'s':''} changing:</span> `+
+       `<span class="mono wrap">${act.files.map(acEsc).join(', ')}${more}</span></div>`;
+  }
+  if(act.log&&act.log.length){
+    h+=`<div class="acactlog mono">`+
+       act.log.slice(-6).map(l=>acEsc(l)).join('<br>')+`</div>`;
+  }
+  return h+'</div>';
+}
+
+function acGates(st){
+  const r=st.active_run||st.last_finished;
+  const v=(r&&r.validation_results)||[];
+  if(!v.length)return '<span class="dim">no validation yet</span>';
+  return '<table>'+v.map(c=>{
+    const cls=c.result==='PASS'?'s-ok':(c.result==='TIMEOUT'?'s-warn':'s-bad');
+    return `<tr><td class="mono ${cls}">${c.result==='PASS'?'✓':'✗'} ${acEsc(c.check_id)}</td>`+
+      `<td class="dim mono wrap">${acEsc(c.command||'')}</td>`+
+      `<td class="num dim">${c.duration_seconds!=null?c.duration_seconds+'s':''}</td>`+
+      `<td class="dim">${c.required?'required':'optional'}</td></tr>`;
+  }).join('')+'</table>';
+}
+
+function acFinalizer(x){
+  // who actually got this task over the line: the local builder/reviewer, or
+  // the Claude Code escalation that runs after max_attempts. Validation stays
+  // the only completion authority either way.
+  const att = x.attempts?`<span class="dim"> ${x.attempts} att</span>`:'';
+  if(x.finalized_by==='claude') return `<span class="s-warn">Claude</span>${att}`;
+  if(x.finalized_by==='local')  return `<span class="s-ok">local</span>${att}`;
+  if(x.escalations)             return `<span class="s-warn">Claude ran</span>${att}`;
+  return att;
+}
+
+/* The Tasks table's own state filter. The Stages table's filter lists only the
+   states of tasks that have RUN, so ELIGIBLE and BLOCKED -- the ones a reader
+   asks for ("what is waiting?") -- could never appear in it (2026-09-11). */
+function acTaskFLoad(){
+  try{ const f=JSON.parse(localStorage.getItem('acTaskF')||'null');
+       if(Array.isArray(f)) return f; }catch(e){}
+  return [];
+}
+let _acTaskF=acTaskFLoad();
+function acTaskRedraw(){
+  // from the status we already hold: waiting for the next 3 s poll left the
+  // table showing every row while the reader had just ticked a state
+  if(_acStatus) acSet('actasks',acTasks(_acStatus));
+  else if(page==='agentci'&&D) PAGES.agentci.update();
+}
+function acTaskToggle(v,on){
+  const s=new Set(_acTaskF); if(on)s.add(v); else s.delete(v);
+  _acTaskF=[...s];
+  try{localStorage.setItem('acTaskF',JSON.stringify(_acTaskF))}catch(e){}
+  acTaskRedraw();
+}
+function acTaskClear(){
+  _acTaskF=[];
+  try{localStorage.setItem('acTaskF','[]')}catch(e){}
+  acTaskRedraw();
+}
+// the same <details> + checkboxes control as the Stages filter, its own state
+function acTaskMenu(states){
+  const el=$('acts-state'); if(!el) return;
+  const sel=new Set(_acTaskF);
+  const all=Array.from(new Set(states.concat([...sel])));
+  const ord={RUNNING:0,ELIGIBLE:1,BLOCKED:2,PASSED:3};
+  all.sort((a,b)=>(ord[a]??9)-(ord[b]??9)||String(a).localeCompare(b));
+  const sum=!sel.size?'state: all':sel.size<=2?`state: ${[...sel].join(', ')}`:`state: ${sel.size} selected`;
+  const html=`<summary class="mxfs${sel.size?' on':''}">${acEsc(sum)} ▾</summary><div class="mxmsp">`+
+    all.map(v=>`<label><input type="checkbox" value="${acEsc(v)}"${sel.has(v)?' checked':''}`+
+      ` onchange="acTaskToggle(this.value,this.checked)"> `+
+      `<span class="mxs ${acEsc(v)}">${acEsc(v)}</span></label>`).join('')+'</div>';
+  if(el._html===html) return;
+  if(el.open){ const s=el.querySelector('summary');
+    if(s){ s.textContent=sum+' ▾'; s.className='mxfs'+(sel.size?' on':''); } return; }
+  el.innerHTML=html; el._html=html;
+}
+function acTasks(st){
+  if(st.tasks_error)return `<div class="s-bad wrap">${acEsc(st.tasks_error)}</div>`;
+  const t=st.tasks||[];
+  if(!t.length)return '<span class="dim">no tasks defined</span>';
+  const runId=st.active_run&&st.active_run.task_id;
+  const order={RUNNING:0,ELIGIBLE:1,BLOCKED:2,PASSED:3};
+  const all=t.map(x=>({...x,state:x.id===runId?'RUNNING':x.state}))
+    .sort((a,b)=>(order[a.state]??4)-(order[b.state]??4)||a.id.localeCompare(b.id));
+  acTaskMenu(all.map(x=>x.state));
+  const fs=new Set(_acTaskF);
+  const rows=fs.size?all.filter(x=>fs.has(x.state)):all;
+  $('actn').textContent=fs.size?`${rows.length} of ${all.length}`:all.length;
+  const cl=$('actsx'); if(cl)cl.hidden=!fs.size;
+  if(!rows.length)return '<span class="dim">no task in this state</span>';
+  return '<table>'+rows.map(x=>{
+    const cls={PASSED:'s-ok',ELIGIBLE:'s-acc',BLOCKED:'faint',RUNNING:'s-warn'}[x.state]||'';
+    const mark=x.state==='RUNNING'?'▶ ':'';
+    return `<tr class="acrow" title="click for the task page" `+
+      `onclick="acOpenTask('${acEsc(x.id)}')"><td class="mono ${cls}">${mark}${acEsc(x.state)}</td>`+
+      `<td class="mono acid">${acEsc(x.id)}</td><td class="wrap">${acEsc(x.title)}</td>`+
+      `<td class="dim mono">${(x.depends_on||[]).map(acEsc).join(', ')}</td>`+
+      `<td class="mono">${acFinalizer(x)}</td></tr>`;
+  }).join('')+'</table>';
+}
+
+let _acBriefing = null;
+
+async function acFetchBriefing(){
+  if(_acBriefing !== null) return _acBriefing;
+  const r = await fetch(acUrl('/_dash/agentci/briefing'), {cache:'no-store'});
+  _acBriefing = await r.text();
+  return _acBriefing;
+}
+
+async function acToggleBriefing(){
+  const body = $('acbriefbody'), btn = $('acbrieftoggle');
+  if(!body.hidden){ body.hidden = true; btn.textContent = 'show'; return }
+  body.textContent = 'loading…'; body.hidden = false; btn.textContent = 'hide';
+  body.textContent = (await acFetchBriefing()) || '(agent-ci is not running)';
+}
+
+async function acCopyBriefing(){
+  const msg = $('acbriefmsg');
+  const text = await acFetchBriefing();
+  if(!text){ msg.textContent = 'agent-ci is not running'; return }
+  try{
+    await navigator.clipboard.writeText(text);
+    msg.textContent = `copied ${text.length.toLocaleString()} chars`;
+  }catch(e){
+    // clipboard needs a secure context; fall back to selecting the text
+    const body = $('acbriefbody');
+    body.hidden = false; body.textContent = text; $('acbrieftoggle').textContent = 'hide';
+    const r = document.createRange(); r.selectNodeContents(body);
+    const sel = getSelection(); sel.removeAllRanges(); sel.addRange(r);
+    msg.textContent = 'selected — press Ctrl+C';
+  }
+  setTimeout(()=>{ msg.textContent = '' }, 4000);
+}
+
+let _acRoles=null, _acModels=null;
+async function acLoadRoles(){
+  try{
+    if(!_acModels){
+      const m=await(await fetch('/v1/models',{cache:'no-store'})).json();
+      _acModels=(m.data||[]).map(x=>x.id).filter(x=>!x.includes('embedding'));
+    }
+    _acRoles=await(await fetch(acUrl('/_dash/agentci/roles'),{cache:'no-store'})).json();
+  }catch(e){}
+  acRenderRoles();
+}
+function acRenderRoles(){
+  const el=$('acroles'); if(!el||!_acRoles||!_acModels)return;
+  if(el.dataset.open!=='1'){ // collapsed summary line
+    el.innerHTML=`<div class="acrolesbar"><span class="dim">model roles</span> `+
+      ['builder','reviewer','test_audit'].map(r=>
+        `<span class="mono">${r.replace('test_audit','auditor')}: <b>${acEsc(_acRoles[r]||'off')}</b></span>`).join(' · ')+
+      ` <button class="btn" onclick="$('acroles').dataset.open='1';acRenderRoles()">change</button></div>`;
+    return;
+  }
+  const sel=r=>{
+    const opts=(r==='test_audit'?['',..._acModels]:_acModels).map(m=>
+      `<option value="${acEsc(m)}"${m===(_acRoles[r]||'')?' selected':''}>${acEsc(m||'(off)')}</option>`).join('');
+    return `<label class="acrole">${r.replace('test_audit','auditor')}
+      <select id="acrole_${r}" class="inp">${opts}</select></label>`;
+  };
+  el.innerHTML=`<div class="acrolesbar open">`+
+    ['builder','reviewer','test_audit'].map(sel).join('')+
+    `<button class="btn" onclick="acApplyRoles()">apply</button>`+
+    `<button class="btn" onclick="$('acroles').dataset.open='0';acRenderRoles()">cancel</button>`+
+    `<span id="acrolemsg" class="dim"></span></div>`+
+    `<div class="faint" style="font-size:11px;margin:4px 0 0">applies when the NEXT run starts — a running attempt keeps its models</div>`;
+}
+async function acApplyRoles(){
+  const body={};
+  for(const r of ['builder','reviewer','test_audit']){
+    const v=document.getElementById('acrole_'+r).value;
+    if(v!==(_acRoles[r]||'')) body[r]=v||'';
+  }
+  const msg=$('acrolemsg');
+  if(!Object.keys(body).length){msg.textContent='no changes';return}
+  try{
+    const res=await fetch(acUrl('/_dash/agentci/roles'),{method:'POST',
+      headers:{'Content-Type':'application/json','X-Gateway-Token':TOK},body:JSON.stringify(body)});
+    const b=await res.json();
+    msg.textContent=b.detail||JSON.stringify(b);
+    _acRoles=null; $('acroles').dataset.open='0';
+    setTimeout(acLoadRoles,600);
+  }catch(e){msg.textContent='failed: '+e}
+}
+
+/* ---------- agent-ci transcript ---------- */
+const AC_WHO={builder:{cls:'b',ini:'B',name:'Builder'},
+              reviewer:{cls:'r',ini:'R',name:'Reviewer'},
+              supervisor:{cls:'s',ini:'S',name:'Supervisor'},
+              validator:{cls:'s',ini:'V',name:'Validator'},
+              human:{cls:'s',ini:'H',name:'You'}};
+let _acOpen={};
+
+function acOffline(){
+  // Every panel below remembers the markup it last showed -- acSet by string,
+  // the transcript by _acSig -- so writing this notice straight into them
+  // would outlive the outage: agent-ci coming back with the state it went
+  // down in would render markup equal to what the cache still claims is on
+  // screen, and the panel would sit on "not running" forever. Go through the
+  // same door the renderer uses, and drop the transcript's signature.
+  acSet('acbar','<span class="chip">agent-ci not running</span>');
+  ['acnext','acstep','acact','acbtns'].forEach(i=>acSet(i,''));
+  const m=$('acmsg'); if(m)m.innerHTML='';
+  ['acgates','actasks'].forEach(i=>acSet(i,'<span class="dim">—</span>'));
+  $('accnt').textContent='';
+  _acSig='';
+  $('acchat').innerHTML='<div class="dim">Start it with '+
+    '<code class="mono">agent-ci dashboard</code> to see the Builder/Reviewer exchange here.</div>';
+}
+
+function acEsc(t){return String(t==null?'':t).replace(/[&<>"]/g,c=>(
+  {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
+
+let _acTok=null, _acTokAt=0;
+async function acTokens(){
+  if(Date.now()-_acTokAt<30000 && _acTok) return _acTok;   // 30s cache
+  try{ _acTok=await(await fetch(acUrl('/_dash/agentci/tokens'),{cache:'no-store'})).json();
+       _acTokAt=Date.now(); }catch(e){}
+  return _acTok;
+}
+function fmtTok(n){return n>=1e6?(n/1e6).toFixed(1)+'M':n>=1e3?(n/1e3).toFixed(0)+'K':''+n}
+async function acRenderTokens(st){
+  const t=await acTokens(); const el=$('actok'); if(!el)return;
+  if(!t||!t.rows){el.innerHTML='';return}
+  const l=t.by_source.local, x=t.by_source.external;
+  let h='<span class="dim">tokens</span> ';
+  if(l) h+=`local ${fmtTok(l.total_tokens)} <span class="faint">(${l.calls} calls)</span>`;
+  if(x) h+=` · <span class="s-acc">Claude ${fmtTok(x.total_tokens)} `+
+        `<b>$${x.cost_usd.toFixed(2)}</b></span> <span class="faint">(${x.calls} escalations)</span>`;
+  // the task on screen, not just the lifetime totals
+  const r=(st&&(st.active_run||st.last_finished));
+  const bt=r&&t.by_task&&t.by_task[r.task_id];
+  if(bt){
+    h+=` <span class="faint">|</span> <span class="dim">${acEsc(r.task_id)}:</span> `+
+       `${fmtTok(bt.local.total_tokens)} local`;
+    if(bt.external.calls) h+=` · <span class="s-acc">${fmtTok(bt.external.total_tokens)} Claude `+
+       `$${bt.external.cost_usd.toFixed(2)}</span>`;
+  }
+  el.innerHTML=h;
+}
+
+function acBar(st){
+  const a=st.active_run,l=st.last_finished,r=a||l;
+  const models=`<span class="dim mono">builder ${acEsc(st.builder_model)} · reviewer ${acEsc(st.reviewer_model)}</span>`;
+  const esc=st.escalation;
+  if(esc&&esc.alive){
+    const since=(esc.started_at||'').slice(11,19);
+    return `<span class="chip" style="color:var(--purple);border-color:#4a3f6b">ESCALATED</span>`+
+      `<span><b>${acEsc(esc.task_id)}</b> <span class="dim">· Claude working headless</span></span>`+
+      `<span class="dim">shot ${esc.attempt_no} of ${esc.cap} · since ${since} UTC</span>`+models;
+  }
+  if(!r){return '<span class="chip">IDLE — no runs yet</span>'+models}
+  const now=new Date(st.now);
+  let time='';
+  if(a){
+    time=`· ${acDur((now-new Date(a.started_at))/1000)} elapsed`;
+  }else{
+    time=`· took ${acDur((new Date(l.updated_at)-new Date(l.started_at))/1000)}`;
+  }
+  const cls=a?(st.active_stale?'warn':'acc')
+             :({PASSED:'ok',HUMAN_REQUIRED:'warn',FAILED:'bad'}[r.status]||'');
+  const label=a?(st.active_stale?'STALE':'RUNNING'):r.status;
+  const stage=(a&&AC_STAGE_LABEL[a.status])?` <span class="dim">(${AC_STAGE_LABEL[a.status]})</span>`:'';
+  return `<span class="chip ${cls}">${acEsc(label)}</span>`+
+         `<span><b>${acEsc(r.task_id)}</b>${stage}</span>`+
+         `<span class="dim">attempt ${r.attempt}${a?'':' of '+r.attempt}</span>`+
+         `<span class="dim">${time}</span>`+models;
+}
+
+function acIssues(d){
+  if(!d)return '';
+  const out=[];
+  (d.blocking_issues||[]).forEach(i=>out.push(
+    `<div class="acissue"><b>${acEsc(i.severity||'blocking')}</b> ${acEsc(i.problem||i.description||'')}</div>`));
+  (d.non_blocking_issues||[]).forEach(i=>out.push(
+    `<div class="acissue minor"><b>${acEsc(i.severity||'minor')}</b> ${acEsc(i.problem||i.description||'')}</div>`));
+  (d.repair_instructions||[]).forEach(i=>out.push(
+    `<div class="acissue minor">→ ${acEsc(i)}</div>`));
+  return out.join('');
+}
+
+function acChecks(d){
+  if(!d||!d.results)return '';
+  return d.results.map(r=>{
+    const c=r.result==='PASS'?'s-ok':(r.result==='TIMEOUT'?'s-warn':'s-bad');
+    return `<span class="acchk ${c}">${r.result==='PASS'?'✓':'✗'} ${acEsc(r.check_id)}</span>`;
+  }).join('');
+}
+
+async function acToggle(runId,file,id){
+  const el=$(id); if(!el)return;
+  if(_acOpen[id]){el.innerHTML='';_acOpen[id]=false;return}
+  el.innerHTML='<div class="dim">loading…</div>';
+  const t=await(await fetch(acUrl(`/_dash/agentci/transcript/body?run_id=${encodeURIComponent(runId)}`+
+                            `&file=${encodeURIComponent(file)}`),{cache:'no-store'})).text();
+  el.innerHTML=`<pre class="acbody">${acEsc(t||'(empty)')}</pre>`;
+  _acOpen[id]=true;
+}
+
+function acRow(r,runId){
+  const who=AC_WHO[r.from]||AC_WHO.supervisor;
+  // validator and final outcome are centred: neither is one model talking to another
+  if(r.kind==='validation'){
+    return `<div class="acrow mid"><div class="acval">`+
+           `<span class="dim">validator</span>${acChecks(r.detail)}</div></div>`;
+  }
+  if(r.kind==='outcome'){
+    const cls=r.summary.indexOf('PASSED')===0?'s-ok':'s-warn';
+    return `<div class="acrow mid"><div class="acout ${cls}">${acEsc(r.summary)}</div></div>`;
+  }
+  const right=(r.from==='reviewer');
+  const bodyId=`acb${r.seq}`;
+  const more=r.body_file
+    ? `<button class="acmore" onclick="acToggle('${acEsc(runId)}','${acEsc(r.body_file)}','${bodyId}')">show ${acEsc(r.kind)}</button>`
+    : '';
+  return `<div class="acrow ${right?'right':''}">`+
+    `<div class="acav ${who.cls}">${who.ini}</div>`+
+    `<div class="acbub"><div class="acwho"><span>${who.name} → ${acEsc(r.to)}</span>`+
+    `<span class="faint">${acEsc((r.timestamp||'').slice(11,19))}</span>${more}</div>`+
+    `<div class="acsum">${acEsc(r.summary)}</div>${acIssues(r.detail)}`+
+    `<div id="${bodyId}"></div></div></div>`;
+}
+
+let _acSig='';
+// Rewriting a panel's innerHTML throws away whatever the reader was doing
+// inside it, and the poll below rewrote all of them every 3 s whether or not
+// anything had changed. On a phone the task chain and the wide tables are
+// horizontal scrollers: swiping one to the last task lasted until the next
+// tick dragged it back to the first. Write only when the markup actually
+// differs -- which on a quiet run is almost never -- and carry the scroll
+// offsets across the writes that do happen.
+function acSet(id,html){
+  const el=$(id); if(!el||el._achtml===html)return;
+  const sel='.acchain,table';
+  const own=[el.scrollLeft,el.scrollTop];
+  const inner=[...el.querySelectorAll(sel)].map(n=>[n.scrollLeft,n.scrollTop]);
+  el.innerHTML=html; el._achtml=html;
+  el.scrollLeft=own[0]; el.scrollTop=own[1];
+  el.querySelectorAll(sel).forEach((n,i)=>{const p=inner[i];
+    if(p){n.scrollLeft=p[0];n.scrollTop=p[1]}});
+}
+/* ---------- the stage matrix: one row per task, one column per stage ------- */
+/* Jenkins' stage view answers "which step is slow and which step broke" at a
+   glance, and nothing here did: the chain shows state but no time, the task
+   table shows time but no stages. This is that view, plus the two columns a
+   Jenkins job never needs -- how the task was RESOLVED (local, escalated, or
+   the builder wrote nothing at all) and what is still ahead of the queue. */
+let _acMatrix=null, _acMatrixAt=0, _acMxSort={k:'id',d:1};
+/* The filters survive a reload: they are the reader's own view of the table,
+   and a page that forgets them on every visit gets them re-typed on every visit. */
+function acMxLoad(){
+  try{ const f=JSON.parse(localStorage.getItem('acMxF')||'null');
+       if(f) return {q:String(f.q||''),state:[].concat(f.state||[]),res:[].concat(f.res||[])}; }catch(e){}
+  return {q:'',state:[],res:[]};
+}
+function acMxSave(){ try{ localStorage.setItem('acMxF',JSON.stringify(_acMxF)); }catch(e){} }
+let _acMxF=acMxLoad();
+
+function acFmtDur(sec){
+  if(!sec) return '';
+  if(sec < 60) return Math.round(sec)+'s';
+  if(sec < 3600) return (sec/60).toFixed(1)+'m';
+  return (sec/3600).toFixed(1)+'h';
+}
+/* A column is read DOWN, so its unit has to be the same all the way down.
+   Switching per value (2.1m next to 1.3h) is what a log line does, and it
+   forces arithmetic on every comparison -- which is the one thing this table
+   exists to remove. One unit per column, chosen from that column's largest
+   value, named once in the header. */
+/* Spelled `min` and `hr`, never `m` and `h`. This table carries durations AND
+   token counts, where M means millions -- so a single-letter `m` next to a
+   `2.6M` is read as millions by anyone scanning, and was. Case is not a safe
+   way to tell two units apart. */
+function acUnitFor(max){
+  if(!max) return {div:1, sfx:'', dp:0};
+  if(max < 90) return {div:1, sfx:'sec', dp:0};
+  if(max < 5400) return {div:60, sfx:'min', dp:1};
+  return {div:3600, sfx:'hr', dp:1};
+}
+function acTok(n){
+  if(!n) return '';
+  if(n >= 1e6) return (n/1e6).toFixed(1)+'M tok';
+  if(n >= 1e3) return Math.round(n/1e3)+'k tok';
+  return n+' tok';
+}
+function acInUnit(sec,u){
+  if(!sec) return '';
+  return (sec/u.div).toFixed(u.dp);
+}
+/* Cell shading is RELATIVE TO THE COLUMN, not to the row: stages have wildly
+   different natural costs (a review is ~1 min, a gate ~14), so one global
+   scale would paint every gate red and every review white and say nothing. */
+function acHeat(v,max){
+  if(!v||!max) return '';
+  const r=v/max;
+  return r>=.75?' mx-hot':r>=.45?' mx-warm':r>=.15?' mx-mild':'';
+}
+async function acLoadMatrix(force){
+  if(!force && _acMatrix && Date.now()-_acMatrixAt<15000) return;
+  // Keep the last good answer. The endpoint intermittently answers 200 with an
+  // EMPTY matrix (one poll in five while runs rewrite their state), and a
+  // failed fetch used to null it outright -- either way the whole table and its
+  // filter bar vanished and came back a poll later, which reads as the page
+  // breaking (2026-09-12).
+  try{
+    const res=await fetch(acUrl('/_dash/agentci/matrix'),{cache:'no-store'});
+    const fresh=res.ok?await res.json():null;   // 504/502 carry no table
+    if(fresh && !fresh.offline && (fresh.tasks||[]).length){ _acMatrix=fresh; _acMatrixAt=Date.now(); }
+    else if(!_acMatrix && fresh && !fresh.offline){ _acMatrix=fresh; }  // nothing better yet
+  }catch(e){ if(!_acMatrix) _acMatrix=null; }   // a live table survives a blip
+  acRenderMatrix();
+}
+function acMxFilter(field,v){ _acMxF[field]=v; acMxSave(); acRenderMatrix(); }
+// status and resolution are SETS: "show me FAILED and HUMAN_REQUIRED" is one
+// question, and a single-choice select made it two
+function acMxToggle(field,v,on){
+  const s=new Set(_acMxF[field]); if(on)s.add(v); else s.delete(v);
+  _acMxF[field]=[...s]; acMxSave(); acRenderMatrix(); }
+function acMxClear(){ _acMxF={q:'',state:[],res:[]}; acMxSave();
+  const e=$('mxq'); if(e)e.value='';
+  document.querySelectorAll('.mxms input[type=checkbox]').forEach(c=>{c.checked=false;});
+  acRenderMatrix(); }
+/* The filter bar is built ONCE and then only patched. It used to be part of the
+   table's html, so the 1 s live clock rebuilt it with the table: the search box
+   lost focus mid-word and an open select snapped shut. */
+function acMxControls(states,reses,n,total){
+  const host=$('acmatrix'); if(!host) return;
+  if(!$('mxbody')){
+    host.innerHTML=`<div class="mxf" id="mxctl">
+      <input id="mxq" class="mxfi" type="search" placeholder="filter task or title…"
+             oninput="acMxFilter('q',this.value)">
+      <details class="mxms" id="mxms-state"></details>
+      <details class="mxms" id="mxms-res"></details>
+      <span class="dim mxcount" id="mxcount"></span>
+      <button class="btn ghost mxfx" id="mxfx" onclick="acMxClear()" hidden>clear</button>
+    </div><div id="mxbody"></div>`;
+    host._achtml=null;
+    $('mxq').value=_acMxF.q||'';
+  }
+  acMxMenu('mxms-state','state','status',states);
+  acMxMenu('mxms-res','res','resolution',reses);
+  $('mxcount').textContent=`${n} of ${total}`;
+  $('mxfx').hidden=!(_acMxF.q||_acMxF.state.length||_acMxF.res.length);
+}
+// One multi-select: a <details> whose panel lists checkboxes. Rebuilt only when
+// its options or selection change, and never while it is open.
+function acMxMenu(id,field,label,opts){
+  const el=$(id); if(!el) return;
+  const sel=new Set(_acMxF[field]);
+  // a selection that is no longer among the options still filters, so it stays listed
+  const all=Array.from(new Set(opts.concat([...sel]))).sort();
+  const sum=!sel.size?`${label}: all`:sel.size<=2?`${label}: ${[...sel].join(', ')}`:`${label}: ${sel.size} selected`;
+  const html=`<summary class="mxfs${sel.size?' on':''}">${acEsc(sum)} ▾</summary><div class="mxmsp">`+
+    all.map(v=>`<label><input type="checkbox" value="${acEsc(v)}"${sel.has(v)?' checked':''}`+
+      ` onchange="acMxToggle('${field}',this.value,this.checked)"> `+
+      `<span${field==='state'?` class="mxs ${acEsc(v)}"`:''}>${acEsc(v)}</span></label>`).join('')+
+    (all.length?'':'<div class="dim">nothing to filter</div>')+'</div>';
+  if(el._html===html) return;
+  if(el.open){ // keep the open panel; only the summary may change under the reader
+    const s=el.querySelector('summary');
+    if(s){ s.textContent=sum+' ▾'; s.className='mxfs'+(sel.size?' on':''); }
+    return;
+  }
+  el.innerHTML=html; el._html=html;
+}
+document.addEventListener('click',e=>{
+  document.querySelectorAll('.mxms[open]').forEach(dt=>{ if(!dt.contains(e.target)) dt.open=false; });
+});
+// the one moving number on the page, written in place
+function acMxTick(){
+  const now=Date.now()/1000;
+  document.querySelectorAll('#mxbody .mxlive').forEach(td=>{
+    const secs=Math.max(0,Math.floor(now-Number(td.dataset.since||now)));
+    const s=td.querySelector('.mxlt'), txt=acFmtDur(secs)||'0s';
+    if(s&&s.textContent!==txt){ s.textContent=txt; td.title='running for '+txt; }
+  });
+}
+/* Rewrite only what changed. Replacing the whole table, even through acSet,
+   throws away the row the browser anchors the scroll position to, so when
+   anything above the table grew, the page jumped under the reader. Unchanged
+   rows now stay the same DOM nodes and a changed row is swapped alone; the full
+   rebuild is kept for when the columns or the set of rows change. */
+function acMxWrite(h,rowsH){
+  const body=$('mxbody'); if(!body) return;
+  const tb=body.querySelector('table.mx tbody');
+  const foot=h.slice(h.indexOf('<tfoot>'));
+  const shape=rowsH.map(x=>x[0]).join('|')+'#'+h.split('<tbody>')[0];
+  if(!tb||body._shape!==shape||tb.children.length!==rowsH.length){
+    acSet('mxbody',h); body._shape=shape; body._rows=rowsH.map(x=>x[1]); body._foot=foot;
+    acMxTick(); return;
+  }
+  rowsH.forEach(([id,html],i)=>{
+    if(body._rows[i]===html) return;
+    const t=document.createElement('tbody'); t.innerHTML=html;
+    tb.children[i].replaceWith(t.firstElementChild); body._rows[i]=html;
+  });
+  const tf=body.querySelector('table.mx tfoot');
+  if(tf&&body._foot!==foot){
+    const t=document.createElement('table'); t.innerHTML=foot.replace('</table></div>','');
+    tf.replaceWith(t.querySelector('tfoot')); body._foot=foot;
+  }
+  body._achtml=h;
+  acMxTick();
+}
+function acMxSort(k){
+  _acMxSort = (_acMxSort.k===k) ? {k:k,d:-_acMxSort.d} : {k:k,d:(k==='id'?1:-1)};
+  acRenderMatrix();
+}
+function acRenderMatrix(){
+  const el=$('acmatrix'); if(!el) return;
+  const m=_acMatrix;
+  if(!m||!m.tasks||!m.tasks.length){
+    // only when nothing has EVER loaded: a table already on screen is never
+    // replaced by this message
+    if(!$('mxbody')) acSet('acmatrix','<div class="idle">no task history yet</div>');
+    return;
+  }
+  const stages=m.stages||[];
+  const all=m.tasks.slice();
+  // the filters run BEFORE the column maxima, so heat and averages describe
+  // what is actually on screen rather than a table the reader cannot see
+  const q=(_acMxF.q||'').toLowerCase();
+  const fs=new Set(_acMxF.state), fr=new Set(_acMxF.res);
+  const rows=all.filter(r=>
+    (!q || r.id.toLowerCase().includes(q) || (r.title||'').toLowerCase().includes(q)) &&
+    (!fs.size || fs.has(r.state)) &&
+    (!fr.size || fr.has(r.resolution||'')));
+  const states=Array.from(new Set(all.map(r=>r.state))).sort();
+  const reses=Array.from(new Set(all.map(r=>r.resolution).filter(Boolean))).sort();
+  acMxControls(states,reses,rows.length,all.length);
+  if(!rows.length){
+    acSet('mxbody','<div class="idle">no task matches this filter</div>'); return;
+  }
+  // column maxima drive the heat, and the averages under the header
+  const val=(r,k)=> k==='gate'?r.gate : k==='escalation'?r.escalation : (r.stages&&r.stages[k])||0;
+  const mx={}, avg={}, unit={};
+  stages.forEach(k=>{
+    const vals=rows.map(r=>val(r,k)).filter(v=>v>0);
+    mx[k]=vals.length?Math.max.apply(null,vals):0;
+    avg[k]=vals.length?vals.reduce((a,b)=>a+b,0)/vals.length:0;
+    unit[k]=acUnitFor(mx[k]);
+  });
+  const totMax=Math.max.apply(null,rows.map(r=>r.total||0).concat([0]));
+  const totUnit=acUnitFor(totMax);
+  const S=_acMxSort;
+  rows.sort((a,b)=>{
+    let x,y;
+    if(S.k==='id'){ // numeric, so 7.2 sorts before 7.11
+      const n=v=>(v.id.match(/\d+/g)||[]).map(Number);
+      const A=n(a),B=n(b);
+      for(let i=0;i<Math.max(A.length,B.length);i++){
+        if((A[i]||0)!==(B[i]||0)) return ((A[i]||0)-(B[i]||0))*S.d;
+      }
+      return 0;
+    }
+    if(S.k==='total'){x=a.total;y=b.total}
+    else if(S.k==='tokens'){x=(a.tokens||{}).total||0;y=(b.tokens||{}).total||0}
+    else if(S.k==='cost'){x=(a.tokens||{}).cost_usd||0;y=(b.tokens||{}).cost_usd||0}
+    else if(S.k==='state'){x=a.state;y=b.state}
+    else {x=val(a,S.k);y=val(b,S.k)}
+    return (x<y?-1:x>y?1:0)*S.d;
+  });
+  const th=k=>`<th class="num mxh" onclick="acMxSort('${k}')" title="sort by ${k} — every value in this column is in ${unit[k].sfx||'seconds'}">`+
+             `${k}${unit[k].sfx?' <span class="mxu">('+unit[k].sfx+')</span>':''}`+
+             `<div class="mxavg">${avg[k]?'avg '+acInUnit(avg[k],unit[k]):''}</div></th>`;
+  let h='<div class="mxwrap"><table class="mx"><thead><tr>'+
+        `<th class="mxh" onclick="acMxSort('id')">Task</th>`+
+        `<th class="mxh" onclick="acMxSort('state')">State</th>`+
+        `<th>Resolution</th>`+
+        stages.map(th).join('')+
+        `<th class="num mxh" onclick="acMxSort('total')">Total`+
+        `${totUnit.sfx?' <span class="mxu">('+totUnit.sfx+')</span>':''}`+
+        `<div class="mxavg">per task</div></th>`+
+        `<th class="num mxh" onclick="acMxSort('tokens')">Tokens<div class="mxavg">local + strong</div></th>`+
+        `<th class="num mxh" onclick="acMxSort('cost')">Cost<div class="mxavg">strong tier only</div></th>`+
+        '</tr></thead><tbody>';
+  const rowsH=[];
+  rows.forEach(r=>{
+    const t=r.tokens||{local:0,external:0,total:0,cost_usd:0,calls:0,external_calls:0};
+    const liveStage=(r.live&&r.live.stage)||'';
+    const cells=stages.map(k=>{
+      const v=val(r,k);
+      // The stage a task is IN gets a clock that started when the stage did,
+      // not a dash. A finished row reports what each stage cost; a running row
+      // used to report nothing, which made the one moving row the only
+      // unreadable one.
+      if(k===liveStage){
+        // The clock is NOT in the html: acMxTick writes it once a second.
+        // Written here it changed the html every second, and the whole table
+        // was rebuilt every second -- which is what made the page jump.
+        return `<td class="num mono mxc mxlive" data-since="${Number(r.live.since)||0}">`+
+               `<span class="mxspin"></span><span class="mxlt"></span></td>`;
+      }
+      // the exact value stays in the tooltip: one unit per column is for
+      // scanning, and a reader who wants the precise number should not lose it
+      return `<td class="num mono mxc${acHeat(v,mx[k])}"${v?` title="${acFmtDur(v)}"`:''}>`+
+             `${v?acInUnit(v,unit[k]):'<span class="faint">·</span>'}</td>`;
+    }).join('');
+    // the resolution is the whole point of the view, so it is spelled out
+    const res=r.resolution==='unaided'
+        ? '<span class="mxr ok" title="the builder wrote code and no escalation was ever spent on this task">local, unaided</span>'
+      : r.resolution==='escalated'
+        ? `<span class="mxr esc" title="the strong tier was used ${r.escalations_used||1}x">escalated${r.escalations_used>1?' ×'+r.escalations_used:''}`+
+          `${t.cost_usd?' · $'+t.cost_usd.toFixed(2):''}</span>`
+      : r.resolution==='no builder edits'
+        ? '<span class="mxr warn" title="the run passed, but the builder made ZERO file edits — the code came from an earlier escalation, not from this build">no builder edits</span>'
+      : r.resolution==='local'
+        ? '<span class="mxr ok">local</span>' : '<span class="faint">—</span>';
+    rowsH.push([r.id,`<tr class="mxrow s-${acEsc(r.state)}" data-id="${acEsc(r.id)}" title="${acEsc(r.title||'')} — click for the task page"`+
+       ` onclick="acOpenTask('${acEsc(r.id)}')">`+
+       `<td class="mono mxid">${acEsc(r.id.replace('TASK-',''))}</td>`+
+       `<td><span class="mxs ${acEsc(r.state)}">${acEsc(r.state)}</span></td>`+
+       `<td>${res}</td>${cells}`+
+       `<td class="num mono mxtot"${r.total?` title="${acFmtDur(r.total)}"`:''}>`+
+       `${r.total?acInUnit(r.total,totUnit):'<span class="faint">·</span>'}</td>`+
+       `<td class="num mono dim" title="${fmt(t.local)} local + ${fmt(t.external)} strong tier, over ${t.calls} call(s)">`+
+       `${t.total?acTok(t.total):'<span class="faint">·</span>'}</td>`+
+       `<td class="num mono ${t.cost_usd?'mxcost':''}" title="${t.cost_usd?('the strong tier, over '+t.external_calls+' call(s). Local inference is billed in electricity, not dollars, so it is not added in here.'):'no strong-tier spend'}">`+
+       `${t.cost_usd?'$'+t.cost_usd.toFixed(2):'<span class="faint">·</span>'}</td></tr>`]);
+  });
+  h+=rowsH.map(x=>x[1]).join('');
+  // a column of durations wants its sum: "where did the time go" is the
+  // question this table exists for, and per-row numbers do not answer it
+  const sum=k=>rows.reduce((a,r)=>a+val(r,k),0);
+  const totTime=rows.reduce((a,r)=>a+(r.total||0),0);
+  const totTok=rows.reduce((a,r)=>a+((r.tokens||{}).total||0),0);
+  const totCost=rows.reduce((a,r)=>a+((r.tokens||{}).cost_usd||0),0);
+  h+='</tbody><tfoot><tr class="mxsum">'+
+     `<td colspan="3">total${rows.length!==all.length?' (filtered)':''}</td>`+
+     stages.map(k=>{const v=sum(k);
+       return `<td class="num mono"${v?` title="${acFmtDur(v)}"`:''}>${v?acInUnit(v,unit[k]):''}</td>`;}).join('')+
+     `<td class="num mono" title="${acFmtDur(totTime)}">${totTime?acInUnit(totTime,totUnit):''}</td>`+
+     `<td class="num mono">${totTok?acTok(totTok):''}</td>`+
+     `<td class="num mono mxcost">${totCost?'$'+totCost.toFixed(2):''}</td>`+
+     '</tr></tfoot></table></div>';
+  // Never innerHTML on the whole table: acMxWrite keeps unchanged rows as the
+  // same nodes. Writing directly rebuilt the table on every 3 s poll, so it
+  // visibly vanished and came back, and any scroll position went with it.
+  acMxWrite(h,rowsH);
+}
+
+let _acStatus=null;
+function acRender(st,tr){
+  _acStatus=st;
+  acSet('acbar',acBar(st));
+  acSet('acnext',acNext(st));
+  acRenderTokens(st);
+  acSet('acstep',acStepper(st));
+  acSet('acprog',acProgress(st)+acChain(st));
+  acSet('acact',acActivity(st));
+  // pin the action log to its newest lines: the whole point is what is
+  // happening NOW, and a scrollbar that rests at the top hides exactly that
+  const _lg=document.querySelector('.acactlog');
+  if(_lg)_lg.scrollTop=_lg.scrollHeight;
+  acSet('acbtns',acButtons(st));
+  // redraw every render (idempotent) so SPA navigation never leaves the bar
+  // blank; only FETCH when we don't yet have the data
+  if(!_acRoles||!_acModels)acLoadRoles(); else acRenderRoles();
+  acSet('acgates',acGates(st));
+  acSet('actasks',acTasks(st));
+  acLoadMatrix();
+  acRenderTranscript(tr);
+}
+
+// the transcript of one run: the live one by default, or a run pinned from a
+// task page until the reader lets go of it
+let _acPinnedRun='';
+function acUnpinRun(){ _acPinnedRun=''; _acSig=''; if(page==='agentci')PAGES.agentci.update(); }
+async function acShowRun(runId){
+  _acPinnedRun=runId; _acSig='';
+  if(page==='agentci')await PAGES.agentci.update();
+  const t=document.querySelector('#acchat'); if(t)t.scrollIntoView({behavior:'smooth'});
+}
+function acRenderTranscript(tr){
+  const rows=(tr&&tr.rows)||[];
+  $('accnt').textContent=(rows.length?`${rows.length} messages`:'')+
+    (_acPinnedRun?` · pinned to ${_acPinnedRun.slice(4,19)} `:'');
+  const pin=_acPinnedRun?`<div class="acdiv">showing run ${acEsc(_acPinnedRun)} `+
+    `<a href="#" onclick="acUnpinRun();return false">back to the live run</a></div>`:'';
+  // the poll runs every few seconds; re-rendering unchanged rows would slam
+  // shut any diff or prompt the user just expanded
+  const sig=`${tr&&tr.run_id}|${rows.length}`;
+  if(sig===_acSig)return;
+  _acSig=sig; _acOpen={}; _acBriefing=null;
+  if(!rows.length){
+    $('acchat').innerHTML=pin+'<div class="dim">No transcript for this run yet. '+
+      'Runs started before this feature have none.</div>';
+    return;
+  }
+  // newest first: the live end of the conversation belongs at the top,
+  // where it is visible without scrolling past every earlier attempt
+  let html='',seen=-1;
+  [...rows].reverse().forEach(r=>{
+    if(r.attempt!==seen){
+      seen=r.attempt;
+      html+=`<div class="acdiv">attempt ${r.attempt}`+
+            (r.attempt>1?' · fresh builder, no memory of earlier attempts':'')+
+            (seen!==rows[rows.length-1].attempt?' (earlier)':' · latest')+`</div>`;
+    }
+    html+=acRow(r,tr.run_id);
+  });
+  $('acchat').innerHTML=pin+html;
+}
+
+const PAGES={
+agentci:{title:'agent-ci',
+ skel:()=>`<div class="acproj" id="acproj"></div>
+   <div class="acask" id="acask">
+     <div class="acaskhead"><b>Ask about this project</b>
+       <span class="faint">the local model, reading the live state</span>
+       <button class="btn" onclick="acAskToggle()" id="acasktoggle">open</button></div>
+     <div id="acaskbody" hidden>
+       <div id="acasklog" class="acasklog"></div>
+       <div class="acaskrow">
+         <input id="acaskin" placeholder="how are we doing?" autocomplete="off"
+                onkeydown="if(event.key==='Enter')acAsk()">
+         <button class="btn" onclick="acAsk()" id="acasksend">ask</button>
+       </div>
+       <div class="acaskchips">
+         <button class="btn" onclick="acAsk('How are we doing right now?')">status</button>
+         <button class="btn" onclick="acAsk('What is blocking us and what should I do about it?')">what is blocking us</button>
+         <button class="btn" onclick="acAsk('Is anything drifting or repeating that I should worry about?')">anything drifting</button>
+       </div>
+     </div>
+   </div>
+   <div class="acbar" id="acbar"></div>
+   <div id="acprog"></div>
+   <div class="sec mxsec"><div class="mxtitle">Stages
+     <span class="dim">— every task, every stage, and how it was resolved</span>
+     <button class="btn ghost mxref" onclick="acLoadMatrix(true)">refresh</button></div>
+     <div id="acmatrix"><div class="idle">loading…</div></div></div>
+   <div id="actask"></div>
+   <div id="actok" class="actok"></div>
+   <div id="acnext"></div>
+   <div class="acbrief">
+     <div class="acbriefbar">
+       <b>Project briefing</b>
+       <span class="dim">a self-contained progress summary — paste it into another
+         model to have the state reviewed</span>
+       <button class="btn" onclick="acCopyBriefing()">⧉ Copy</button>
+       <button class="btn" onclick="acToggleBriefing()" id="acbrieftoggle">show</button>
+       <span id="acbriefmsg" class="dim"></span>
+     </div>
+     <pre id="acbriefbody" hidden></pre>
+   </div>
+   <div id="acstep" class="acstep"></div>
+   <div id="acact"></div>
+   <div class="acbtns" id="acbtns"></div>
+   <div class="acroles" id="acroles"></div>
+   <div id="acmsg" class="acmsg"></div>
+   <div class="cols2">
+     <div class="sec"><h3>Validation gates</h3><div id="acgates" class="dim">—</div></div>
+     <div class="sec"><h3>Tasks <span class="cnt" id="actn"></span></h3>
+       <div class="mxf"><details class="mxms" id="acts-state"></details>
+         <button class="btn ghost mxfx" id="actsx" onclick="acTaskClear()" hidden>clear</button></div>
+       <div id="actasks" class="dim">—</div></div>
+   </div>
+   <div class="acnote">The Builder and the Reviewer never talk to each other directly.
+   Every exchange is mediated by the supervisor, and <b>each attempt starts a brand-new
+   Builder with no memory of the last one</b> &mdash; the repository is the memory.
+   The validator is deterministic, not a model: it is the only actor with authority.</div>
+   <div class="sec"><h3>Transcript <span class="cnt" id="accnt"></span></h3>
+     <div id="acchat" class="dim">loading…</div></div>`,
+ update:async()=>{
+   let st,tr;
+   await acLoadProjects();
+   try{
+     st=await(await fetch(acUrl('/_dash/agentci/status'),{cache:'no-store'})).json();
+     if(st.offline){acOffline();return}
+     tr=await(await fetch(acUrl('/_dash/agentci/transcript'+(_acPinnedRun?'?run_id='+encodeURIComponent(_acPinnedRun):'')),{cache:'no-store'})).json();
+   }catch(e){acOffline();return}
+   acRender(st,tr);
+ }},
+overview:{title:'Overview',
+ skel:()=>`<div class="tiles" id="ovtiles"></div>
+   <div class="sec"><h3>Failover chain</h3><div id="ovroute"></div></div>
+   <div class="sec"><h3>Active now <span class="cnt" id="ifn"></span></h3><div class="ifwrap" id="inflight"></div></div>
+   <div class="cols2">
+     <div class="sec"><h3>GPUs</h3><div id="ovgpu"></div></div>
+     <div class="sec"><h3>Savings by model</h3><table id="ovsave"></table></div>
+   </div>
+   <div class="sec"><h3>By month <span class="cnt" title="Every row carries the cost and the tokens of the same month. Days = days the gateway was counting, so $/day is the fair way to compare a partial month with a full one. Click a row to show it in the card.">?</span></h3><div id="ovmonths"></div></div>
+   <div class="sec"><h3>Reliability by model <span class="cnt" title="Of the generations that completed: how many carried no answer at all (empty), how many of those were reasoning that ran into the output cap before answering, how many stopped at a length cap, and how many replies failed the JSON schema the client asked for. Usable = replies that carried an answer and parsed.">?</span></h3><table id="ovrel"></table></div>
+   <div class="sec"><h3>Latest requests</h3><table id="ovrecent"></table></div>`,
+ update(d){
+   const g=d.gateway,u=d.usage||{},ct=d.control||{};
+   const active=ct.override||[...new Set(Object.values(g.config.aliases||{}))].join(', ');
+   $('ovtiles').innerHTML=`
+     <div class="tile"><div class="l">Gateway</div><div class="v s-ok">up</div><div class="s">${upt(g.uptime_s)} · :${g.port}</div></div>
+     <div class="tile hl"><div class="l">Serving Cline</div><div class="v" style="font-size:15px" >${esc(active)}</div>
+        <div class="s">${ct.override?'manual override':'default aliases'}${ct.caps?' · '+esc(ct.caps.join(', ')):''}</div></div>
+     <div class="tile"><div class="l">Requests</div><div class="v">${fmt(g.stats.total)}</div>
+        <div class="s"><span class="s-warn">${g.stats.fallbacks} fb</span> · <span class="s-bad">${g.stats.errors} err</span>${g.stats.rerouted?' · <span class="s-warn">'+g.stats.rerouted+' caps-rerouted</span>':''}</div></div>
+     ${policyTile(d.policy)}
+     <div class="tile"><div class="l">Loaded models</div><div class="v">${(d.loaded||[]).length}</div>
+        <div class="s">${(d.installed||[]).length} installed</div></div>
+     ${saveTile(u)}`;
+   $('ovroute').innerHTML=routeStrip(d.routing);
+   renderInflight();
+   $('ovgpu').innerHTML=gpuBars(d.gpu);
+   $('ovsave').innerHTML=saveTable(u);
+   $('ovmonths').innerHTML=saveMonthsTable(u);
+   $('ovrel').innerHTML=relTable(u);
+   $('ovrecent').innerHTML=RECENT_HEAD+recentRows(d.recent,7);
+ }},
+activity:{title:'Activity',
+ skel:()=>`<div class="tiles" id="attiles"></div>
+   <div class="sec"><h3>In-flight <span class="cnt" id="ifn"></span></h3><div class="ifwrap" id="inflight"></div></div>
+   <div class="sec"><h3>Routing history <span class="cnt" id="rcn"></span></h3><table id="atrecent"></table></div>
+   <div class="sec"><h3>Passthrough <span class="cnt" id="pxn"></span></h3><table id="atproxy"></table>
+     <div class="note">Requests proxied straight to Ollama — embeddings (the history-RAG),
+     <span class="mono">/api/tags</span>, pulls and non-chat <span class="mono">/v1/*</span>. These skip context
+     sizing and failover, so they carry no ctx or fallback story, and they are kept in a separate buffer so a
+     burst of embed calls can't evict the routing history above. Both buffers are in memory and reset when the
+     gateway restarts.</div></div>`,
+ update(d){
+   const g=d.gateway, rec=d.recent||[];
+   const ok=rec.filter(r=>r.status==='ok');
+   const avg=ok.length?Math.round(ok.reduce((a,r)=>a+r.ms,0)/ok.length):0;
+   const capped=rec.filter(r=>r.capped).length;
+   const cap=d.gateway.config.num_predict_cap;
+   $('attiles').innerHTML=`
+     <div class="tile"><div class="l">Smart requests</div><div class="v">${fmt(g.stats.total)}</div><div class="s">chat · generate · /v1 chat</div></div>
+     <div class="tile"><div class="l">Passthrough</div><div class="v">${fmt(g.stats.proxied||0)}</div><div class="s">embeddings · tags · pulls</div></div>
+     <div class="tile ${capped?'':''}"><div class="l">Capped turns</div><div class="v ${capped?'s-bad':''}">${fmt(capped)}</div><div class="s">hit ${cap?fmt(cap)+'-tok':'no'} output limit</div></div>
+     <div class="tile"><div class="l">Fallbacks</div><div class="v ${g.stats.fallbacks?'s-warn':''}">${fmt(g.stats.fallbacks)}</div></div>
+     <div class="tile"><div class="l">Avg duration</div><div class="v">${fmt(avg)}<span style="font-size:13px" class="dim"> ms</span></div><div class="s">last ${ok.length} ok</div></div>`;
+   renderInflight();
+   $('rcn').textContent=rec.length?rec.length+' kept':'';
+   $('atrecent').innerHTML=RECENT_HEAD+recentRows(rec);
+   const px=d.proxy||[];
+   $('pxn').textContent=px.length?px.length+' kept':'';
+   $('atproxy').innerHTML=PROXY_HEAD+proxyRows(px);
+ }},
+gpus:{title:'GPUs',
+ skel:()=>`<div id="gtiles" class="tiles"></div><div id="gcharts"></div>
+   <div class="note">Memory %, utilization % and temperature °C on a 0–100 scale, sampled every 5 s, 1 h retained (in memory — resets on gateway restart).</div>`,
+ update(d){
+   const gpus=d.gpu||[];
+   $('gtiles').innerHTML=gpus.map(x=>{
+     const pct=x.total?Math.round(x.used/x.total*100):0;
+     return `<div class="tile"><div class="l">GPU ${x.index} · ${esc((x.name||'').replace('NVIDIA GeForce ',''))}</div>
+       <div class="v">${pct}<span class="dim" style="font-size:13px">% mem</span></div>
+       <div class="s mono">${fmt(x.used)} MiB · ${x.util}% util · ${x.temp==null?'—':x.temp+'°C'} · ${x.power==null?'—':Math.round(x.power)+' W'}</div></div>`;
+   }).join('')||'<div class="idle">no nvidia-smi</div>';
+   const hist=d.gpu_history||[];
+   if(hist.length){
+     const idxs=hist[hist.length-1].g.map(x=>x.i);
+     if($('gcharts').childElementCount!==idxs.length)
+       $('gcharts').innerHTML=idxs.map(i=>`<div class="gblk"><div class="ghead" id="gch${i}"></div><canvas id="gc${i}"></canvas></div>`).join('');
+     drawHist(hist,'gc',150);
+   } else $('gcharts').innerHTML='<div class="idle">collecting samples…</div>';
+ }},
+models:{title:'Models',
+ skel:()=>`<div class="sec"><h3>Serving Cline</h3><div id="mctl"></div></div>
+   <div class="sec"><h3>Loaded in VRAM <span class="cnt" id="mln"></span></h3><table id="mloaded"></table></div>
+   <div class="sec"><h3>Installed <span class="cnt" id="min"></span></h3><table id="minst"></table></div>
+   <div class="sec"><h3>Install model</h3>
+     <div class="row" style="margin-bottom:8px">
+       <input class="inp" id="libsearch" placeholder="🔎 filter catalog by name…" oninput="filterLib()" style="flex:1;max-width:340px" autocomplete="off"></div>
+     <div class="row">
+       <button class="btn" onclick="refreshLib(1)" id="libbtn">↻ Refresh catalog</button>
+       <select id="libmodel" class="inp" style="flex:1;min-width:210px;max-width:340px" onchange="onLibModel()">
+         <option value="">— catalog not loaded —</option></select>
+       <select id="libtag" class="inp" style="min-width:170px;max-width:280px"><option value="">tag…</option></select>
+       <button class="btn pri" onclick="pullSelected()">Pull</button></div>
+     <div id="libinfo" class="note" style="margin-top:8px"></div>
+     <div class="row" style="margin-top:12px">
+       <input class="inp" id="pullname" placeholder="or type any model:tag manually" style="flex:1;max-width:340px">
+       <button class="btn" onclick="pullModel()">Pull tag</button></div>
+     <div id="mpull" style="margin-top:10px"></div>
+     <div class="note">Catalog comes from ollama.com/library (cached 1 h — Refresh forces a re-fetch).
+     Pulls stream through the local Ollama server; progress shows here and you can leave the page.</div></div>`,
+ update(d){
+   const ct=d.control||{}, sw=ct.switch||{}, c=d.gateway.config;
+   const defT=[...new Set(Object.values(c.aliases||{}))].join(', ');
+   const loaded=(d.loaded||[]).map(m=>m.name);
+   const sig=JSON.stringify([(d.installed||[]).map(m=>m.name),ct.override,sw.state,sw.model,loaded]);
+   if(sig!==_mctlSig){
+     _mctlSig=sig;
+     let st='';
+     if(sw.state==='waiting')st=`<span class="chip">waiting for current generation…</span>`;
+     else if(sw.state==='unloading')st=`<span class="chip warn">unloading other models…</span>`;
+     else if(sw.state==='loading')st=`<span class="chip warn">loading ${esc(sw.model)} into VRAM…</span>`;
+     else if(sw.state==='ready')st=`<span class="chip ok">${esc(sw.model)} loaded &amp; ready</span>`;
+     else if((sw.state||'').startsWith('error'))st=`<span class="chip bad">${esc(sw.state)}</span>`;
+     const opts=(d.installed||[]).filter(m=>!/embedding/.test(m.name||''))
+       .map(m=>`<option value="${esc(m.name)}"${m.name===(ct.override||'')?' selected':''}>${esc(m.name)} — ${gb(m.size)}${loaded.includes(m.name)?' · loaded':''}</option>`).join('');
+     $('mctl').innerHTML=`
+       <div class="row" style="margin-bottom:12px">
+         <span class="chip acc mono">${esc(ct.override||defT)}</span>
+         ${ct.override?'<span class="chip warn">override</span>':'<span class="chip ok">default</span>'}${st}
+       </div>
+       <div class="row">
+         <select id="mselect" class="inp" style="flex:1;max-width:420px">${opts}</select>
+         <button class="btn pri" onclick="switchModel()">Switch</button>
+         ${ct.override?'<button class="btn" onclick="useDefault()">Back to default</button>':''}
+       </div>
+       <div class="note">Transparent to Cline — it keeps its configured tag (${esc(Object.keys(c.aliases||{}).join(', '))});
+       the gateway serves those requests with the model selected here. Switching unloads the other models, then pre-loads the new one.</div>
+       <div style="margin-top:10px" id="mroute"></div>`;
+   }
+   if($('mroute'))$('mroute').innerHTML=routeStrip(d.routing);
+   $('mln').textContent=loaded.length||'';
+   $('mloaded').innerHTML=`<tr><th>Model</th><th class="num">VRAM</th><th class="num">Ctx</th><th class="num">TTL</th><th></th></tr>`+
+     ((d.loaded||[]).map(m=>`<tr><td class="mono wrap">${esc(m.name)}</td><td class="num">${gb(m.vram||m.size)}</td>
+        <td class="num dim">${ktok(m.ctx)}</td><td class="num dim">${esc(m.until)}</td>
+        <td class="num"><button class="btn sm danger" onclick="unload('${esc(m.name)}')">Unload</button></td></tr>`).join('')
+      ||`<tr><td colspan="5" class="idle">nothing loaded</td></tr>`);
+   $('min').textContent=(d.installed||[]).length||'';
+   const rows=(d.installed||[]).map(m=>Object.assign({},m,{note:(d.notes||{})[m.name]||''}));
+   rows.sort((a,b)=>{
+     let va=a[_msort.k],vb=b[_msort.k];
+     if(_msort.k==='size'){va=+va||0;vb=+vb||0;}
+     else{va=String(va||'').toLowerCase();vb=String(vb||'').toLowerCase();}
+     return (va<vb?-1:va>vb?1:0)*_msort.d;
+   });
+   const sth=(k,l,num)=>`<th${num?' class="num"':''} style="cursor:pointer" onclick="msort('${k}')">${l}${_msort.k===k?(_msort.d>0?' ▲':' ▼'):''}</th>`;
+   $('minst').innerHTML=sth('name','Model')+sth('size','Size',1)+sth('modified','Installed')+sth('note','Notes')+`<th></th><th class="num">Actions</th>`+
+     rows.map(m=>{
+       const isActive=m.name===(ct.override||''), isLoaded=loaded.includes(m.name);
+       return `<tr><td class="mono wrap">${esc(m.name)}</td><td class="num">${gb(m.size)}</td>
+         <td class="dim mono" style="white-space:nowrap">${esc((m.modified||'').replace('T',' '))}</td>
+         <td class="notecell wrap" onclick="editNote('${esc(m.name)}')" title="click to edit note">${m.note?esc(m.note):'<span class="faint">add note…</span>'}</td>
+         <td>${isActive?'<span class="chip acc">active</span>':''}${isLoaded?' <span class="chip ok">loaded</span>':''}</td>
+         <td class="num" style="white-space:nowrap">
+           <button class="btn sm" onclick="serveModel('${esc(m.name)}')">Serve</button>
+           ${isLoaded?`<button class="btn sm" onclick="unload('${esc(m.name)}')" title="free the VRAM — stays installed">Unload</button>`:''}
+           <button class="btn sm danger" onclick="delModel('${esc(m.name)}')">Delete</button></td></tr>`;
+     }).join('');
+   initLib();
+   const p=d.pull||{};
+   if(p.state==='pulling'){
+     const pct=p.total?Math.round(p.done/p.total*100):0;
+     $('mpull').innerHTML=`<div class="mono" style="font-size:12px">${esc(p.model)} — ${esc(p.status||'')}
+       ${p.total?` · ${(p.done/1073741824).toFixed(1)} / ${(p.total/1073741824).toFixed(1)} GB (${pct}%)`:''}</div>
+       <div class="bar acc" style="max-width:420px"><span style="width:${pct}%"></span></div>`;
+   } else if(p.state==='done') $('mpull').innerHTML=`<span class="chip ok">${esc(p.model)} installed</span>`;
+   else if((p.state||'').startsWith('error')) $('mpull').innerHTML=`<span class="chip bad">${esc(p.state)}</span>`;
+   else $('mpull').innerHTML='';
+ }},
+logs:{title:'Logs',
+ skel:()=>`<div class="row" style="margin-bottom:12px">
+     <input class="inp" id="lfilter" placeholder="filter… e.g. FAILED, [switch], model=" style="flex:1;max-width:340px" oninput="renderLogs()">
+     <label class="dim" style="font-size:12px;display:flex;gap:6px;align-items:center">
+       <input type="checkbox" id="lfollow" checked> follow</label>
+     <span class="dim" style="font-size:11.5px" id="lcount"></span></div>
+   <pre id="logbox"></pre>`,
+ update(){ fetchLogs(); }},
+settings:{title:'Settings',
+ skel:()=>`<div class="sec"><h3>Gateway configuration</h3><div class="cfglist" id="cfg"></div>
+     <div class="note">Config is defined at the top of <span class="mono">gateway.py</span> — editing from the UI is a planned addition.</div></div>
+   <div class="sec"><h3>Backend processes</h3><table id="sprocs"></table></div>
+   <div class="sec"><h3>Savings meter</h3><div id="susage"></div></div>`,
+ update(d){
+   const c=d.gateway.config, u=d.usage||{}, pr=u.pricing||{};
+   const pg=[];
+   (d.procs||[]).forEach(p=>{let g=pg.find(x=>x.role===p.group);
+     if(!g){g={role:p.group,ps:[]};pg.push(g);} g.ps.push(p);});
+   $('sprocs').innerHTML=`<tr><th>Role</th><th>Processes</th><th class="num">CPU s</th><th class="num">Mem</th></tr>`+
+     (pg.map(g=>{
+       const names=[...new Set(g.ps.map(p=>String(p.name||'').replace(/\.exe$/i,'')))].join(', ');
+       const pids=g.ps.map(p=>p.pid+(p.self?' ★':'')).join(' · ');
+       const cpu=g.ps.reduce((a,p)=>a+(+p.cpu||0),0), mem=g.ps.reduce((a,p)=>a+(+p.mem||0),0);
+       return `<tr><td>${esc(g.role)}${g.ps.length>1?` <span class="faint">×${g.ps.length}</span>`:''}</td>
+         <td class="wrap">${esc(names)}<div class="sub mono" title="★ = this gateway">pid ${pids}</div></td>
+         <td class="num">${cpu.toFixed(1)}</td><td class="num">${fmt(Math.round(mem))} MB</td></tr>`;
+     }).join('')||`<tr><td colspan="4" class="idle">none</td></tr>`);
+   $('cfg').innerHTML=`
+     <div><b>listen → upstream</b><span class="mono">:${d.gateway.port} → ${esc(d.gateway.upstream)}</span></div>
+     <div><b>ctx buckets</b><span class="mono">${c.buckets.map(ktok).join(' · ')} <span class="dim">· cap ${ktok(c.cap)}</span></span></div>
+     <div><b>agentic ctx</b><span class="mono">${c.agentic_ctx?ktok(c.agentic_ctx)+' <span class="dim">· pinned (Cline) — no mid-task reloads</span>':'dynamic'}</span></div>
+     <div><b>output cap</b><span class="mono">${c.num_predict_cap?`num_predict ≤ ${fmt(c.num_predict_cap)} <span class="dim">· agentic requests only</span>`:'off'}</span></div>
+     <div><b>fallback chain</b><span class="mono">${c.fallback.map(esc).join(' → ')}</span></div>
+     <div><b>aliases</b><span class="mono">${Object.entries(c.aliases).map(([k,v])=>`${esc(k)} <span class="faint">→</span> ${esc(v)}`).join('<br>')}</span></div>
+     <div><b>complexity routing</b><span>${c.complexity_routing?'on':'off'}</span></div>
+     <div><b>timeouts</b><span class="mono">stream ${c.timeouts.stream}s · non-stream ${c.timeouts.nonstream}s</span></div>
+     <div><b>watchdog</b><span class="mono">${c.timeouts.watchdog?`abort on stall ${c.timeouts.watchdog.stall}s · max ${c.timeouts.watchdog.max}s <span class="dim">· prevents stuck clients</span>`:'off'}</span></div>
+     <div><b>autostart task</b><span>${esc(d.task.name)} — <span class="${d.task.status==='Running'?'s-ok':'s-warn'}">${esc(d.task.status)}</span></span></div>`;
+   $('susage').innerHTML=`<div class="row" style="gap:20px;margin-bottom:10px">
+       <span>saved <b class="s-ok">${usd(u.saved_usd)}</b> since ${esc(u.since||'')}</span>
+       <span class="dim mono">rate /1M: $${pr.input_per_mtok} in · $${pr.output_per_mtok} out (${esc(pr.label||'')})</span></div>
+     ${saveMonthsTable(u)}
+     <button class="btn danger" onclick="resetUsage()">Reset counters</button>`;
+ }},
+};
+
+/* ---------- actions ---------- */
+function switchModel(){
+  const m=($('mselect')||{}).value; if(!m)return;
+  if(!confirm('Switch the serving model to '+m+'?\n\nOther loaded models will be unloaded and '+m+' pre-loaded. Cline needs no config change.'))return;
+  post('switch',{model:m}).then(()=>{_mctlSig='';tick();});
+}
+function serveModel(m){
+  if(!confirm('Serve Cline with '+m+'?\n\nOther loaded models will be unloaded and '+m+' pre-loaded.'))return;
+  post('switch',{model:m}).then(()=>{_mctlSig='';tick();});
+}
+function useDefault(){
+  if(!confirm('Back to the default alias targets?'))return;
+  post('use_default').then(()=>{_mctlSig='';tick();});
+}
+function unload(m){
+  if(!confirm('Unload '+m+' from VRAM?'))return;
+  post('unload',{model:m}).then(tick);
+}
+function delModel(m){
+  const t=prompt('DELETE '+m+' from disk permanently.\n\nType the model name to confirm:');
+  if(t!==m){ if(t!=null)alert('Name did not match — not deleted.'); return; }
+  post('delete',{model:m}).then(async r=>{ if(!r.ok){const e=await r.json().catch(()=>({}));alert('Delete failed: '+(e.error||r.status));} _mctlSig=''; tick(); });
+}
+function pullModel(){
+  const m=($('pullname')||{}).value.trim(); if(!m)return;
+  post('pull',{model:m}).then(async r=>{ if(!r.ok){const e=await r.json().catch(()=>({}));alert(e.error||'pull failed');} tick(); });
+}
+function msort(k){ _msort=(_msort.k===k)?{k,d:-_msort.d}:{k,d:1}; if(D)PAGES.models.update(D); }
+function editNote(m){
+  const cur=((D&&D.notes)||{})[m]||'';
+  const t=prompt('Note for '+m+' (empty to remove):',cur);
+  if(t==null)return;
+  post('set_note',{model:m,note:t}).then(tick);
+}
+async function refreshLib(force){
+  if(_libLoading)return; _libLoading=true;
+  const b=$('libbtn'); if(b)b.textContent='loading…';
+  try{
+    const r=await(await fetch(withTok('/_dash/library')+(force?'?refresh=1':''),{cache:'no-store'})).json();
+    if(r.error)throw r.error;
+    _lib=r.models||[];
+    fillLib();
+  }catch(e){ const i=$('libinfo'); if(i)i.textContent='catalog fetch failed: '+e; }
+  finally{ _libLoading=false; if(b)b.textContent='↻ Refresh catalog'; }
+}
+function fillLib(){
+  const s=$('libmodel'); if(!s||!_lib)return;
+  const cur=s.value;
+  const q=((($('libsearch')||{}).value)||'').trim().toLowerCase();
+  const list=q?_lib.filter(m=>((m.name||'')+' '+(m.desc||'')).toLowerCase().includes(q)):_lib;
+  const head=q?`${list.length} of ${_lib.length} match "${esc(q)}"`:`select from catalog (${_lib.length} models)`;
+  s.innerHTML=`<option value="">— ${head} —</option>`+
+    list.map(m=>`<option value="${esc(m.name)}">${esc(m.name)}${m.pulls?' · '+esc(m.pulls)+' pulls':''}</option>`).join('');
+  if(cur&&list.some(m=>m.name===cur))s.value=cur;
+  s.dataset.ready='1';
+}
+function filterLib(){ fillLib(); }
+function initLib(){
+  const s=$('libmodel'); if(!s)return;
+  if(s.dataset.ready==='1')return;
+  if(_lib)fillLib(); else refreshLib(0);
+}
+async function onLibModel(){
+  const m=($('libmodel')||{}).value, info=$('libinfo'), t=$('libtag');
+  if(!m){ if(t)t.innerHTML='<option value="">tag…</option>'; if(info)info.textContent=''; return; }
+  const meta=(_lib||[]).find(x=>x.name===m);
+  if(info&&meta)info.innerHTML=`${esc(meta.desc)} <span class="faint">· ${esc((meta.caps||[]).concat(meta.sizes||[]).join(' · '))}</span>`;
+  if(t)t.innerHTML='<option value="">loading tags…</option>';
+  try{
+    const r=await(await fetch('/_dash/library/tags?model='+encodeURIComponent(m),{cache:'no-store'})).json();
+    if(r.error)throw r.error;
+    t.innerHTML=(r.tags||[]).map(x=>`<option value="${esc(x.tag)}">${esc(x.tag)} — ${esc(x.size)}${x.ctx?' · '+esc(x.ctx)+' ctx':''}</option>`).join('')
+      ||'<option value="">no tags found</option>';
+  }catch(e){ if(t)t.innerHTML='<option value="">tags fetch failed</option>'; }
+}
+function pullSelected(){
+  const m=($('libmodel')||{}).value, tg=($('libtag')||{}).value;
+  if(!m){ alert('Select a model from the catalog first, or use the manual box below.'); return; }
+  const full=(tg&&tg!=='latest')?m+':'+tg:m;
+  if(!confirm('Pull '+full+' ?'))return;
+  post('pull',{model:full}).then(async r=>{ if(!r.ok){const e=await r.json().catch(()=>({}));alert(e.error||'pull failed');} tick(); });
+}
+function resetUsage(){
+  if(!confirm('Reset the savings / token counters to zero?'))return;
+  post('reset_usage').then(tick);
+}
+async function fetchLogs(){
+  try{ const r=await(await fetch(withTok('/_dash/logs'),{cache:'no-store'})).json(); _loglines=r.lines||[]; }
+  catch(e){ _loglines=['(log fetch failed)']; }
+  renderLogs();
+}
+function renderLogs(){
+  const box=$('logbox'); if(!box)return;
+  const q=(($('lfilter')||{}).value||'').toLowerCase();
+  const lines=_loglines.filter(l=>!q||l.toLowerCase().includes(q));
+  box.innerHTML=lines.map(l=>{
+    const e=esc(l);
+    if(/failed|error/i.test(l))return `<span class="lg-err">${e}</span>`;
+    if(/\[(dash|switch|pull)\]/.test(l))return `<span class="lg-act">${e}</span>`;
+    if(/fallback|BIG-CTX|\[caps\]/.test(l))return `<span class="lg-fb">${e}</span>`;
+    return e;
+  }).join('');
+  const c=$('lcount'); if(c)c.textContent=lines.length+' / '+_loglines.length+' lines';
+  if(($('lfollow')||{}).checked)box.scrollTop=box.scrollHeight;
+}
+
+/* ---------- routing + data loop ---------- */
+function setPage(){
+  const p=(location.hash||'').replace(/^#\/?/,'')||'overview';
+  page=PAGES[p]?p:'overview';
+  document.querySelectorAll('#nav a').forEach(a=>a.classList.toggle('on',a.dataset.page===page));
+  $('ptitle').textContent=PAGES[page].title;
+  $('page').innerHTML=PAGES[page].skel();
+  if(D)PAGES[page].update(D);
+}
+document.querySelectorAll('#nav a').forEach(a=>a.onclick=()=>{location.hash='#/'+a.dataset.page;});
+window.addEventListener('hashchange',setPage);
+
+async function tick(){
+  let d;
+  try{ d=await(await fetch(withTok('/_dash/data'),{cache:'no-store'})).json(); }
+  catch(e){ $('sdot').className='dot'; $('sfoot').textContent='gateway unreachable'; return; }
+  D=d;
+  const g=d.gateway, ct=d.control||{};
+  _if=d.inflight||[]; _ifAt=Date.now();
+  $('sdot').className='dot up';
+  $('sfoot').textContent=`up ${upt(g.uptime_s)} · :${g.port}`;
+  const active=ct.override||[...new Set(Object.values(g.config.aliases||{}))].join(', ');
+  $('tmodel').textContent=active; $('tmodel').className='chip '+(ct.override?'warn':'acc');
+  $('tstats').textContent=`${g.stats.total} req · ${new Date().toLocaleTimeString()}`;
+  PAGES[page].update(d);
+}
+setPage(); tick();
+setInterval(tick,3000); setInterval(renderInflight,250);
+// a live stage counter has to move: acMxTick rewrites just its text, so the
+// table itself is never rebuilt for it
+setInterval(()=>{ if(page==='agentci') acMxTick(); }, 1000);
+
+/* chat link: Open WebUI on the same host */
+(function(){var a=document.getElementById("chatlink");if(a){a.href=location.protocol+"//"+location.hostname+":8080/";}})();
