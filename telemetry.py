@@ -111,6 +111,28 @@ class Store:
         self._last_prune = 0.0
 
     # ------------------------------------------------------------- requests
+    def estimate_pairs(self, limit=400):
+        """(source, estimated prompt tokens, prompt tokens Ollama counted) of the most
+        recent completed generations, newest first — what the gateway calibrates its
+        character estimate against. Truncated prompts are left out: their count is the
+        window, not the prompt."""
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT source, tin, ctx, doc FROM requests WHERE kind = 'smart' AND status = 'ok' "
+                "AND tin > 0 ORDER BY ts DESC LIMIT ?", (int(limit),)).fetchall()
+        out = []
+        for r in rows:
+            try:
+                est = int((json.loads(r["doc"]) or {}).get("tokens") or 0)
+            except Exception:
+                continue
+            if est <= 0 or (r["ctx"] and r["tin"] >= r["ctx"] - 64):
+                continue
+            if r["ctx"] and abs(r["tin"] - r["ctx"] // 2) <= 64 and r["tin"] < est * 0.9:
+                continue                      # Ollama cut this prompt to half the window
+            out.append((r["source"] or "?", est, int(r["tin"])))
+        return out
+
     def add_request(self, doc, kind="smart"):
         """doc is the dashboard row (kept verbatim in `doc`); indexed columns are
         pulled out of it. Returns the row id."""
@@ -217,9 +239,16 @@ class Store:
                   "aborted": sum(1 for r in smart if r["status"] == "aborted"),
                   "cancelled": sum(1 for r in smart if r["status"] == "cancelled"),
                   "drop": sum(1 for r in smart if r["status"] == "drop"),
+                  "refused": sum(1 for r in smart if r["status"] == "refused"),
                   "fallback": sum(1 for r in smart if r["fallback"]),
                   "capped": sum(1 for r in smart if r["cap_kind"]),
                   "empty": sum(1 for r in smart if r["flags"] and "empty" in r["flags"].split(",")),
+                  "prefill_timeout": sum(1 for r in smart
+                                         if r["flags"] and "prefill_timeout" in r["flags"].split(",")),
+                  "client_gone": sum(1 for r in smart
+                                     if r["flags"] and "client_gone" in r["flags"].split(",")),
+                  "truncated": sum(1 for r in smart
+                                   if r["flags"] and "prompt_truncated" in r["flags"].split(",")),
                   "passthrough": len(passthrough)}
         routing = {}
         for r in smart:
@@ -714,11 +743,14 @@ class JournalParser:
     the GGUF blob, and the llama.cpp buffer lines that follow say how many MiB of
     it (and of its KV cache) landed on each CUDA device."""
 
-    def __init__(self, store, name_for_digest, on_event=None, on_oom=None):
+    def __init__(self, store, name_for_digest, on_event=None, on_oom=None, gpu_map=None):
         self.store = store
         self.name_for_digest = name_for_digest
         self.on_event = on_event
         self.on_oom = on_oom
+        # an Ollama instance pinned with CUDA_VISIBLE_DEVICES logs its card as CUDA0 whatever the physical
+        # index; gpu_map turns the process-local index into the physical one (None: identity)
+        self.gpu_map = gpu_map
         self.digest = None
         self.model = None
         self.seen = {}
@@ -745,6 +777,8 @@ class JournalParser:
         if not m:
             return None
         gpu, kind, mib = int(m.group(1)), m.group(2), float(m.group(3))
+        if self.gpu_map:
+            gpu = int(self.gpu_map(gpu))
         col = {"model": "model_mib", "KV": "kv_mib", "compute": "compute_mib"}[kind]
         self.store.add_placement(self.digest, gpu, model=self.model, ts=self.load_ts, **{col: mib})
         first = gpu not in self.seen

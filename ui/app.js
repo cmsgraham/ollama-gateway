@@ -1,4 +1,5 @@
 const $=id=>document.getElementById(id);
+let _lastGpus=null;   // the last non-empty nvidia-smi sample: a slow poll must not blank the GPU tiles for one tick
 const esc=s=>String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const gb=n=>n?(n/1073741824).toFixed(1)+' GB':'—';
 const fmt=n=>Number(n||0).toLocaleString();
@@ -178,13 +179,16 @@ function renderInflight(){
   const dt=Date.now()-_ifAt;
   el.innerHTML=_if.map(r=>{
     const e=r.elapsed_ms+dt, stall=(r.phase==='streaming')?(r.stall_ms+dt):0;
-    const sev=r.aborted?'bad':e>180000?'bad':(e>60000?'warn':'');
+    // a prefill inside its allowance is the model reading a long prompt, not a fault:
+    // amber only in the last fifth of the allowance, red when it is over
+    const pre=!r.aborted&&(r.phase_ui==='prefill'||r.phase_ui==='connecting')&&r.prefill_limit_s;
+    const sev=r.aborted?'bad':pre?(e>r.prefill_limit_s*1000?'bad':e>r.prefill_limit_s*800?'warn':''):e>180000?'bad':(e>60000?'warn':'');
     const stallb=stall>15000?`<span class="stall">no output ${Math.floor(stall/1000)}s</span>`:'';
     const ph=r.phase_ui||(r.phase==='streaming'?'decoding':r.phase);
     const phb=badge(ph==='decoding'?'running':ph==='queued'?'queued':ph==='cancelled'||ph==='aborted'?'failed':'starting',ph,
       ph==='prefill'?'the model is reading the prompt (a non-streaming reply stays here until it is complete)':ph==='queued'?'waiting for the generation slot':ph);
     const gl=gpusOfModel(r.model);
-    const prog=ph==='decoding'?`${fmt(r.out)} tok · <b>${r.tps}</b> tok/s`:ph==='queued'?`waited ${msf(r.queue_ms+dt)}`:ph==='prefill'?`~${ktok(r.tokens)} prompt tokens`:'';
+    const prog=ph==='decoding'?`${fmt(r.out)} tok · <b>${r.tps}</b> tok/s`:ph==='queued'?`waited ${msf(r.queue_ms+dt)}`:ph==='prefill'?`~${ktok(r.tokens_cal||r.tokens)} prompt tokens${r.prefill_limit_s?` · <span title="the wait for the first token is sized from the prompt: load time + prompt tokens at the floor reading speed">first token within ${secs(r.prefill_limit_s*1000)}</span>`:''}`:'';
     const ctxocc=r.ctx?`${ktok((r.tokens||0)+(r.out||0))} / ${ktok(r.ctx)} ctx · ${Math.min(100,Math.round(((r.tokens||0)+(r.out||0))/r.ctx*100))}%`:'';
     let tbar='';
     if(r.cap>0){
@@ -197,7 +201,7 @@ function renderInflight(){
     return `<div class="ifrow ${sev}"><div class="ifmain"><span class="iftime mono">${secs(e)}</span>
       <span class="ifmodel mono">${linkModel(r.model)}<span class="dim"> · ${esc(r.path)}</span>${gl?` <span class="faint">on ${gl.map(i=>linkGpu(i)).join(' + ')}</span>`:''}</span>
       ${phb}${r.source?`<span class="ifsrc" title="${esc(r.ua||'no user-agent')}${r.client?' — from '+esc(r.client):''}">${esc(r.source)}</span>`:''}
-      <span class="ifmeta">${prog}</span>${stallb}
+      <span class="ifmeta">${prog}</span>${r.early_headers?`<span class="chip" title="the response headers were sent and keep-alive bytes flow, so the client keeps waiting while the model reads">keep-alive</span>`:''}${stallb}
       <button class="ifx" title="cancel this generation: the client gets a clean end" onclick="cancelRequest(${r.id},'${esc(r.model)}')">✕ cancel</button></div>
       <div class="ifsub dim">queue ${msf(r.queue_ms)}${r.ttfb_ms!=null?' · first byte '+msf(r.ttfb_ms):''} · ${ctxocc||'ctx unknown'}${r.aborted?' · <span class="s-bad">'+esc(r.aborted)+'</span>':''}</div>${tbar}</div>`;
   }).join('')||'<div class="idle">idle — no requests in flight</div>';
@@ -230,7 +234,7 @@ function recentRows(list,limit){
     const served=(r.fallback||r.why)?`${esc(r.requested||r.model)} <span class="faint">→</span> <b>${esc(r.model)}</b>`:esc(r.model);
     const capbadge=r.capped?` <span class="chip bad" title="${r.cap_kind==='context'?'prompt filled the context window — no room left to reply':r.cap_kind==='output'?'hit the output cap ('+fmt(r.cap)+' tokens)':'stopped at length'}">capped: ${esc(r.cap_kind||'length')}</span>`:'';
     const vetobadge=r.vetoes?` <span class="chip warn" title="${esc((r.veto_reasons||[]).join(' | '))}">vetoed ×${r.vetoes}</span>`:'';
-    const fl=r.flags||[];const relbadge=(fl.includes('empty_reasoning')?` <span class="chip bad" title="the model reasoned for ${fmt((r.shape||{}).thinking||0)} characters and hit the output cap before writing an answer">reasoning ate budget</span>`:fl.includes('empty')?` <span class="chip bad" title="the reply carried no content and no tool call">empty reply</span>`:'')+(fl.includes('bad_json')?` <span class="chip warn" title="structured output was requested and the reply does not parse as JSON">bad JSON</span>`:'');
+    const fl=r.flags||[];const relbadge=(fl.includes('empty_reasoning')?` <span class="chip bad" title="the model reasoned for ${fmt((r.shape||{}).thinking||0)} characters and hit the output cap before writing an answer">reasoning ate budget</span>`:fl.includes('empty')?` <span class="chip bad" title="the reply carried no content and no tool call">empty reply</span>`:'')+(fl.includes('bad_json')?` <span class="chip warn" title="structured output was requested and the reply does not parse as JSON">bad JSON</span>`:'')+(fl.includes('prefill_timeout')?` <span class="chip bad" title="ran out of time while the model was still reading the prompt">prefill timeout</span>`:'')+(fl.includes('client_gone')?` <span class="chip warn" title="the client hung up before the first token">client left</span>`:'')+(fl.includes('context_exceeded')?` <span class="chip warn" title="the prompt exceeds the context window; refused, not cut">prompt refused</span>`:'')+(fl.includes('prompt_truncated')?` <span class="chip bad" title="the prompt exceeded the context window and Ollama kept about half of it">prompt truncated</span>`:'');
     const whybadge=r.why?` <span class="chip warn" title="the selected model lacks a capability this request needs (${esc(r.why)}) — the gateway rerouted it to a capable model">needs ${esc(r.why)}</span>`:'';
     const tok=(r.in!=null&&r.out!=null&&(r.in||r.out))?`${ktok(r.in)} <span class="faint">→</span> ${ktok(r.out)}`:`~${ktok(r.tokens)}`;
     const src=r.source?`<span class="srcchip" title="${esc(r.ua||'no user-agent')}${r.client?' — from '+esc(r.client):''}">${esc(r.source)}</span>`:'<span class="faint">—</span>';
@@ -267,7 +271,12 @@ function anomalies(r,p95){
   if(r.cap_kind)a.push(['capped: '+r.cap_kind,'bad',r.cap_kind==='context'?'prompt filled the context window':'hit the output cap']);
   if((r.queue_ms||0)>5000)a.push(['waited '+msf(r.queue_ms),'warn','queued behind the generation slot']);
   if(p95&&r.ms>p95*2&&r.status==='ok')a.push(['slow','warn','more than twice the p95 of this range']);
-  const fl=r.flags||[];if(fl.includes('empty_reasoning'))a.push(['reasoning ate budget','bad','']);else if(fl.includes('empty'))a.push(['empty reply','bad','']);
+  const fl=r.flags||[];
+  if(fl.includes('prefill_timeout'))a.push(['prefill timeout','bad','ran out of time while the model was still reading the prompt'+(r.error?': '+r.error:'')]);
+  if(fl.includes('client_gone'))a.push(['client left','warn','the client hung up before the first token'+(r.error?': '+r.error:'')]);
+  if(fl.includes('context_exceeded'))a.push(['prompt refused','warn','the prompt exceeds the context window; the client was told to compact it (HTTP 400, context_length_exceeded)']);
+  if(fl.includes('prompt_truncated'))a.push(['prompt truncated','bad','the prompt exceeded the context window and Ollama kept about half of it']);else if(fl.includes('prompt_exceeds_context'))a.push(['prompt > window','warn','the estimated prompt exceeds the context window']);
+  if(fl.includes('empty_reasoning'))a.push(['reasoning ate budget','bad','']);else if(fl.includes('empty'))a.push(['empty reply','bad','']);
   if(fl.includes('bad_json'))a.push(['bad JSON','warn','']);
   if(r.vetoes)a.push(['vetoed ×'+r.vetoes,'warn',(r.veto_reasons||[]).join(' | ')]);
   return a;}
@@ -1610,6 +1619,7 @@ agentci:{title:'agent-ci',
  }},
 overview:{title:'Overview',
  skel:()=>`<div id="ovattn"></div>
+   <div class="tiles" id="ovusage"></div>
    <div class="tiles" id="ovtiles"></div>
    <div id="ovrecs"></div>
    <div class="cols2">
@@ -1624,7 +1634,6 @@ overview:{title:'Overview',
      <div class="sec"><h3>Recent events <span class="cnt"><a class="obj" href="#/logs">all events</a></span></h3><div id="ovevents"></div></div>
    </div>
    <div class="sec"><h3>Active now <span class="cnt" id="ifn"></span></h3><div class="ifwrap" id="inflight"></div></div>
-   <div class="tiles" id="ovusage"></div>
    <div class="cols2">
      <div class="sec"><h3>Savings by model</h3><table id="ovsave"></table></div>
      <div class="sec"><h3>Reliability by model <span class="cnt" title="Of the generations that completed: how many carried no answer at all (empty), how many of those were reasoning that ran into the output cap before answering, how many stopped at a length cap, and how many replies failed the JSON schema the client asked for. Usable = replies that carried an answer and parsed.">?</span></h3><table id="ovrel"></table></div>
@@ -1636,7 +1645,7 @@ overview:{title:'Overview',
    const req=st.requests||{},lat=st.latency_ms||{},ttft=st.ttft_ms||{},qu=st.queue_ms||{},gen=st.gen_ms||{},rate=st.rate||{},tok=st.tokens||{};
    const inf=d.inflight||[],queued=inf.filter(r=>r.phase==='queued').length,running=inf.length-queued;
    const pv=(IN&&IN.range===rangeName()&&IN.previous&&(IN.previous.requests||{}).total)?IN.previous:null;
-   const gpus=d.gpu||[],vramUsed=gpus.reduce((a,x)=>a+(x.used||0),0),vramTot=gpus.reduce((a,x)=>a+(x.total||0),0);
+   const gpus=(d.gpu&&d.gpu.length)?(_lastGpus=d.gpu):(_lastGpus||[]),vramUsed=gpus.reduce((a,x)=>a+(x.used||0),0),vramTot=gpus.reduce((a,x)=>a+(x.total||0),0);
    const utilAvg=gpus.length?Math.round(gpus.reduce((a,x)=>a+(x.util||0),0)/gpus.length):null;
    const powerSum=gpus.reduce((a,x)=>a+(x.power||0),0);
    const errs=(req.failed||0)+(req.aborted||0)+(req.drop||0);
@@ -1647,7 +1656,7 @@ overview:{title:'Overview',
      kpi({label:'Requests',value:nf(req.total||0),sub:`${nf(req.ok||0)} ok · <span class="${errs?'s-bad':''}">${nf(errs)} failed</span> · ${nf(req.passthrough||0)} passthrough${pv?'<br>'+delta(req.total||0,(pv.requests||{}).total||0):''}`,title:rangeLabel()})+
      kpi({label:'Queue',value:nf(queued),unit:'waiting',state:queued>=6?'critical':queued>=3?'degraded':'',sub:`${nf(running)} running · p95 wait ${msf(qu.p95)}`})+
      kpi({label:'Models',value:nf((d.loaded||[]).length),unit:'loaded',sub:`${nf((d.installed||[]).length)} installed · serving ${esc(ct.override||[...new Set(Object.values(g.config.aliases||{}))].join(', '))}`})+
-     kpi({label:'GPU capacity',value:gpus.length?`${gib(vramUsed)}<span class="u">/ ${gib(vramTot)} GiB</span>`:null,sub:gpus.length?`${utilAvg}% util avg · ${Math.round(powerSum)} W · ${gpus.map(x=>linkGpu(x.index,x.index+': '+badge(x.state),true)).join(' ')}`:'no nvidia-smi',onclick:"location.hash='#/gpus'"})+
+     kpi({label:'GPU capacity',value:gpus.length?`${gib(vramUsed)}<span class="u">/ ${gib(vramTot)} GiB</span>`:null,sub:gpus.length?`${utilAvg}% util avg · ${Math.round(powerSum)} W${gpus.map(x=>`<span class="gpub">${linkGpu(x.index,x.index+': '+badge(x.state),true)}</span>`).join('')}`:'no nvidia-smi',onclick:"location.hash='#/gpus'"})+
      kpi({label:'Throughput',value:(rate.req_per_min||0).toFixed(rate.req_per_min>=10?0:1),unit:'req/min',sub:`${tok.out_per_s!=null?tok.out_per_s+' tok/s out · ':''}${kfmt(rate.in_per_min||0)} in/min`})+
      kpi({label:'Latency',value:lat.p50!=null?msf(lat.p50):null,unit:'p50',sub:`p95 ${msf(lat.p95)} · p99 ${msf(lat.p99)} · TTFT ${msf(ttft.p50)}${pv?'<br>'+delta(lat.p95,(pv.latency_ms||{}).p95,{lowerBetter:true,fmt:msf})+' p95':''}`})+
      kpi({label:'Errors',value:nf(errs),state:errs?'critical':'',sub:`${nf(req.failed||0)} failed · ${nf(req.aborted||0)} aborted · <span class="${req.fallback?'s-warn':''}">${nf(req.fallback||0)} fallback</span> · ${nf(req.capped||0)} capped${pv?'<br>'+delta(errs,((pv.requests||{}).failed||0)+((pv.requests||{}).aborted||0)+((pv.requests||{}).drop||0),{lowerBetter:true}):''}`});
@@ -1657,6 +1666,10 @@ overview:{title:'Overview',
      {k:'failed',v:nf(req.failed||0),cls:req.failed?'bad':''},{k:'aborted by watchdog',v:nf(req.aborted||0),cls:req.aborted?'bad':''},
      {k:'client dropped',v:nf(req.drop||0)},{k:'fallback',v:nf(req.fallback||0),cls:req.fallback?'warn':''},{k:'capped',v:nf(req.capped||0)},
      {k:'empty replies',v:nf(req.empty||0),cls:req.empty?'warn':''},{k:'passthrough',v:nf(req.passthrough||0)},
+     {k:'prefill timeouts',v:nf(req.prefill_timeout||0),cls:req.prefill_timeout?'bad':'',title:'ran out of time while the model was still reading the prompt'},
+     {k:'client left early',v:nf(req.client_gone||0),cls:req.client_gone?'warn':'',title:'the client hung up before the first token'},
+     {k:'refused (prompt too long)',v:nf(req.refused||0),cls:req.refused?'warn':'',title:'the prompt exceeds the context window: answered with HTTP 400 context_length_exceeded so the client compacts'},
+     {k:'prompts truncated',v:nf(req.truncated||0),cls:req.truncated?'bad':'',title:'the prompt exceeded the context window and Ollama kept about half of it'},
      {k:'tokens in',v:kfmt(tok.in||0)},{k:'tokens out',v:kfmt(tok.out||0)}]);
    $('ovlat').innerHTML=metricRows([
      {k:'total p50',v:msf(lat.p50)},{k:'total p95',v:msf(lat.p95)},{k:'total p99',v:msf(lat.p99)},{k:'total max',v:msf(lat.max)},
@@ -1730,7 +1743,7 @@ activity:{title:'Activity',
        <input class="inp" id="fq" placeholder="search id, model, source, task…" style="max-width:220px" oninput="atQueueFetch()" value="${esc(PQ.q||'')}">
        <select class="inp" id="fmodel" onchange="atFetch()"><option value="">any model</option></select>
        <select class="inp" id="fsource" onchange="atFetch()"><option value="">any source</option></select>
-       <select class="inp" id="fstatus" onchange="atFetch()"><option value="">any status</option><option>ok</option><option>FAILED</option><option>aborted</option><option>cancelled</option><option>drop</option></select>
+       <select class="inp" id="fstatus" onchange="atFetch()"><option value="">any status</option><option>ok</option><option>FAILED</option><option>aborted</option><option>cancelled</option><option>drop</option><option>refused</option></select>
        <select class="inp" id="froute" onchange="atFetch()"><option value="">any route</option><option>explicit</option><option>alias</option><option>override</option><option>capability</option><option>complexity</option><option>fallback</option></select>
        <select class="inp" id="fgpu" onchange="atRender()"><option value="">any GPU</option></select>
        <select class="inp" id="fkind" onchange="atFetch()"><option value="smart">generations</option><option value="passthrough">passthrough</option></select>
@@ -1902,9 +1915,13 @@ settings:{title:'Settings',
      <div><b>output cap</b><span class="mono">${c.num_predict_cap?`num_predict ≤ ${fmt(c.num_predict_cap)} <span class="dim">· agentic requests only</span>`:'off'}</span></div>
      <div><b>fallback chain</b><span class="mono">${c.fallback.map(esc).join(' → ')}</span></div>
      <div><b>aliases</b><span class="mono">${Object.entries(c.aliases).map(([k,v])=>`${esc(k)} <span class="faint">→</span> ${esc(v)}`).join('<br>')}</span></div>
+     <div><b>oversized prompts</b><span>${c.refuse_oversized?'refused with HTTP 400 <span class="mono">context_length_exceeded</span> <span class="dim">· never cut: the client is told to compact</span>':'left to Ollama <span class="s-warn">(cut silently)</span>'}</span></div>
+     <div><b>agentic keep-alive</b><span class="mono">${c.agentic_keep_alive?esc(c.agentic_keep_alive)+' <span class="dim">· an agentic task keeps its model and the prompt it has read loaded this long</span>':'left to Ollama'}</span></div>
+     <div><b>early headers</b><span class="mono">${c.timeouts.early_headers?`after ${c.timeouts.early_headers.hold_s}s of silence · keep-alive every ${c.timeouts.early_headers.heartbeat_s}s <span class="dim">· streaming only · ${c.timeouts.early_headers.hold_oversize_s}s when the prompt may not fit</span>`:'off'}</span></div>
      <div><b>complexity routing</b><span>${c.complexity_routing?'on':'off'}</span></div>
      <div><b>timeouts</b><span class="mono">stream ${c.timeouts.stream}s · non-stream ${c.timeouts.nonstream}s</span></div>
-     <div><b>watchdog</b><span class="mono">${c.timeouts.watchdog?`abort on stall ${c.timeouts.watchdog.stall}s · max ${c.timeouts.watchdog.max}s <span class="dim">· prevents stuck clients</span>`:'off'}</span></div>
+     <div><b>watchdog</b><span class="mono">${c.timeouts.watchdog?`abort on stall ${c.timeouts.watchdog.stall}s · max ${c.timeouts.watchdog.max}s of output <span class="dim">· prevents stuck clients</span>`:'off'}</span></div>
+     <div><b>first-token allowance</b><span class="mono">${(c.timeouts.prefill)?`max(${c.timeouts.stream}s, ${c.timeouts.prefill.load_s}s load + prompt tokens ÷ ${c.timeouts.prefill.floor_tok_s} tok/s) <span class="dim">· prompt tokens = estimate × learned ratio (${Object.entries(c.timeouts.prefill.ratios||{}).map(([k,v])=>esc(k)+' '+v).join(', ')||'default '+c.timeouts.prefill.ratio_default}) · no fallback above ${ktok(c.timeouts.prefill.no_fallback_above)} tokens · client-gone check ${c.timeouts.prefill.client_gone?'on':'off'}</span>`:'fixed'}</span></div>
      <div><b>autostart task</b><span>${esc(d.task.name)} — <span class="${d.task.status==='Running'?'s-ok':'s-warn'}">${esc(d.task.status)}</span></span></div>`;
    $('susage').innerHTML=`<div class="row" style="gap:20px;margin-bottom:10px">
        <span>saved <b class="s-ok">${usd(u.saved_usd)}</b> since ${esc(u.since||'')}</span>
@@ -1930,7 +1947,7 @@ function useDefault(){
 }
 function unload(m){
   if(!confirm('Unload '+m+' from VRAM?'))return;
-  post('unload',{model:m}).then(tick);
+  post('unload',{model:m}).then(async r=>{ if(!r.ok){const e=await r.json().catch(()=>({}));alert('Unload failed: '+(e.error||r.status));} tick(); });
 }
 function delModel(m){
   const t=prompt('DELETE '+m+' from disk permanently.\n\nType the model name to confirm:');

@@ -18,3 +18,7 @@ telemetry.db-shm
 lan-token.txt
 # which agent-ci projects this host proxies
 projects.json
+# runtime routing state and guard flag, not source
+backends.json
+disk-guard.tripped
+revert-both-gpu-backup/

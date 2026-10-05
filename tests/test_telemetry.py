@@ -59,8 +59,9 @@ def test_request_rows_and_stats(store):
     assert store.counts()["requests"] == 5
 
     s = store.stats(t0, t0 + 60, step=30)
-    assert s["requests"] == {"total": 4, "ok": 3, "failed": 1, "aborted": 0, "cancelled": 0, "drop": 0,
-                             "fallback": 1, "capped": 1, "empty": 1, "passthrough": 1}
+    assert s["requests"] == {"total": 4, "ok": 3, "failed": 1, "aborted": 0, "cancelled": 0, "drop": 0, "refused": 0,
+                             "fallback": 1, "capped": 1, "empty": 1, "prefill_timeout": 0, "client_gone": 0, "truncated": 0,
+                             "passthrough": 1}
     assert s["latency_ms"]["p50"] == 300 and s["latency_ms"]["max"] == 500
     assert s["ttft_ms"]["n"] == 2 and s["ttft_ms"]["p50"] == 40
     assert s["queue_ms"]["max"] == 200

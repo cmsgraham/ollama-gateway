@@ -78,6 +78,78 @@ memory (WSL2) and KV-cache usage (Ollama).
 
 Tests: `python3 -m pytest tests -q`.
 
+## Two GPUs, two backends (2026-09-28)
+Ollama in WSL puts every model on the same card, and the gateway allowed one generation at a time overall,
+so two experiments time-sliced one GPU while the other sat idle. Now the gateway takes several backends
+(`GATEWAY_UPSTREAMS`, comma-separated; the first is the primary for the shared model store) and holds one
+generation lock per backend. A request is routed by model: a pin in `backends.json`, else the backend where
+the model is already loaded, else where it was placed before, else the least-loaded backend; a model seen for
+the first time is placed automatically and the placement is remembered in `backends.json`, so pulling a new
+model needs no configuration. To pin by hand, add `"pins": {"qwen3:8b": "http://127.0.0.1:11436"}` to that
+file (read at start). `contrib/install-two-backends.sh` installs the second Ollama unit pinned to GPU 1, the
+GPU pin for the first, and the gateway drop-in, then restarts both. The dashboard status carries a `backends`
+list (up, loaded, VRAM, busy, pinned, placed).
+
+## The wait for the first token (2026-09-29)
+Ollama sends nothing, headers included, until the first token exists, so a cold model reading a long
+agentic prompt is silent for minutes (a 172k-token Cline task: ~4.5 min at 650-900 tok/s). The flat 180 s
+read timeout cut every such request at 50-74% of its prompt, fell back to a second cold model (which
+evicted the first and the prompt it had read), then to `qwen3:8b`, whose 40k window truncated the prompt
+for a client that had already left; the retry started cold again. What the gateway does now:
+
+- **Allowance sized from the prompt**: `max(READ_TIMEOUT_STREAM, PREFILL_LOAD_SECONDS + prompt tokens /
+  PREFILL_FLOOR_TOK_S)`. Prompt tokens = the character estimate x a ratio learned per source from what
+  Ollama counted (the highest of the last 20; seeded from `telemetry.db` at start; 2.0 until one is seen).
+  Non-streaming replies get `READ_TIMEOUT_NONSTREAM` plus the same need.
+- **The watchdog owns prefill**: the upstream connection is registered before the wait, so the watchdog
+  and the cancel button can end a request that is still reading. Stall and max now count from the first
+  token. The socket timeout is a backstop 15 s behind the allowance and drops back to 180 s once output flows.
+- **No fallback on a slow read**: a prompt above `PREFILL_NO_FALLBACK_TOKENS` that runs out of time ends
+  with a 504 (`prefill_timeout`); the model stays loaded and a retry resumes from what it has read. At or
+  below it, no first token means a wedged model and the chain is walked as before.
+- **Fallbacks must fit**: a model whose context cannot hold the prompt is left out of the chain
+  (`route.fallback_skipped`); a primary that cannot is served with a warning (`request.prompt_exceeds_context`).
+- **Truncation is named**: Ollama cuts a prompt that exceeds the window to about half of it, silently. The
+  record gets `prompt_truncated`, the event `request.prompt_truncated`, and the health state degrades.
+- **A client that hung up** while queued or in prefill is ended within one watchdog tick (`client_gone`,
+  status `drop`), instead of generating for nobody while the slot is held.
+- **Health**: `prefill_timeout` (1 = warning, 2 in 15 min = critical: a client retrying into the same
+  wall), `client_gone` (2 = warning), `prompt_truncated` (1 = warning). Tests: `tests/test_prefill.py`.
+
+## Refuse, keep alive, stay warm (2026-09-29, after research)
+The first-token allowance above makes a cold read survivable at the gateway; it does not stop the CLIENT
+from leaving (Cline and Node's undici wait 300 s for response headers) and it does not avoid the cold read.
+What production gateways and the servers themselves do, and what this gateway does now:
+
+- **Oversized prompts are refused, not cut** (`REFUSE_OVERSIZED_PROMPTS`). Every request carries
+  `truncate: false` unless the client set it. Ollama then answers 400 with the exact counts in ~0.3 s
+  (model loaded) and the gateway passes it on as HTTP 400 `context_length_exceeded` — the contract Cline,
+  Roo Code and OpenHands compact on. Status `refused`, flag `context_exceeded`, no fallback except to a model
+  with a LARGER window. `shift` is never sent: it is a launch flag of the runner and a change reloads the model.
+- **Early headers and keep-alives** (`EARLY_HEADERS`, streaming only). After `HEADERS_HOLD_SECONDS` (60) of
+  silence the gateway sends the response headers, then a keep-alive every `HEARTBEAT_SECONDS` (15): a blank
+  line on NDJSON, `: keep-alive` on SSE. Errors inside the hold keep their real status; later ones are
+  reported in-band (`{"error": ...}` line / `data: {"error": ...}`), because the status is committed.
+  A prompt that may not fit is held 240 s so its refusal stays a 400.
+- **Agentic tasks stay warm** (`AGENTIC_KEEP_ALIVE = "2h"`): sent as `keep_alive` on agentic requests.
+  A card holding a model kept warm on purpose is not an `idle_allocation` finding.
+- **Unload is confirmed**: Unload, Switch and Delete used the `ollama` command, which is not on the
+  service's PATH — it failed silently and the log said "unloaded". They now use `/api/generate` with
+  `keep_alive: 0` and check `/api/ps`; a failed unload answers 502.
+
+Measured on this box (2x RTX 3090, qwen3.8:27b Q6_K, 262k window, q8_0 KV):
+- reading speed 860-1,100 tok/s up to ~100k tokens, 650-900 at 170k; batch size 512 vs 2048 makes no difference;
+- `truncate: false` costs no reload; `shift: false` costs one (~45 s).
+
+### Trial: the prompt cache across an unload (llama-server run directly, not adopted)
+Ollama cannot keep the prompt cache across an unload (two PRs open, unreviewed). llama.cpp can:
+`--slot-save-path` + `POST /slots/0?action=save|restore`. Measured with 106k tokens: save 2.6-2.8 s,
+3.59 GiB, restore 3.1-3.6 s. **A state saved after a reply was generated restores "successfully" and is
+then re-read in full** (this model keeps recurrent state; checkpoints are not saved). **A state saved at
+the end of the prompt** (the same prompt again with `n_predict: 0`, then save) restores and the next turn
+reads 20 tokens in 1.1 s. To run the bundled runner outside Ollama it needs
+`GGML_BACKEND_PATH=<lib>/cuda_v13/libggml-cuda.so`, else it loads on the CPU without an error.
+
 ## Config
 All knobs are at the top of `gateway.py`: `CTX_BUCKETS`, `CTX_CAP`,
 `MODEL_ALIASES`, `FALLBACK_CHAIN`, timeouts, and the `ENABLE_COMPLEXITY_ROUTING`

@@ -28,6 +28,12 @@ FAILURE_WARN = 1
 FAILURE_CRIT = 3
 IDLE_ALLOC_RATIO = 0.9
 EMPTY_SHARE = 0.10
+#: requests that ran out of time while the model was still reading the prompt; two in
+#: a quarter of an hour is a client retrying into the same wall (the 2026-09-29 loop)
+PREFILL_TIMEOUT_WARN = 1
+PREFILL_TIMEOUT_CRIT = 2
+#: clients that hung up before the first token: their timeout is shorter than the read
+CLIENT_GONE_WARN = 2
 EMPTY_MIN_REQUESTS = 10
 CONTEXT_CAPPED = 3
 
@@ -60,12 +66,14 @@ def _finding(rule, severity, message, page, **numbers):
             "numbers": numbers}
 
 
-def health(stats15, gpus, inflight, gpu_summary15, backend_ok=True, stats1h=None):
+def health(stats15, gpus, inflight, gpu_summary15, backend_ok=True, stats1h=None, kept_warm_gpus=()):
     """{state, reasons[]} for the global header and the attention panel.
 
     stats15 / stats1h: telemetry.Store.stats() over the last 15 min / 1 h.
     gpus: live samples with throttle_reasons. inflight: inflight_snapshot().
-    gpu_summary15: telemetry.Store.gpu_summary() over the last 15 min."""
+    gpu_summary15: telemetry.Store.gpu_summary() over the last 15 min.
+    kept_warm_gpus: cards holding a model that is kept loaded on purpose for an active
+    agentic task; their idle allocation is the intended state, not a finding."""
     reasons = []
     if not backend_ok:
         reasons.append(_finding("backend_unavailable", "critical",
@@ -88,6 +96,34 @@ def health(stats15, gpus, inflight, gpu_summary15, backend_ok=True, stats1h=None
         reasons.append(_finding("capped_turns", "warning",
                                 f"{req['capped']} replies stopped at a length cap in the last 15 min",
                                 "activity", capped=req["capped"]))
+    pre = req.get("prefill_timeout") or 0
+    if pre >= PREFILL_TIMEOUT_WARN:
+        loop = pre >= PREFILL_TIMEOUT_CRIT
+        reasons.append(_finding(
+            "prefill_timeout", "critical" if loop else "warning",
+            (f"{pre} requests ran out of time while the model was still reading the prompt in the last 15 min"
+             + " — a client is retrying into the same wall") if loop else
+            "1 request ran out of time while the model was still reading the prompt in the last 15 min",
+            "activity", prefill_timeout=pre))
+    gone = req.get("client_gone") or 0
+    if gone >= CLIENT_GONE_WARN:
+        reasons.append(_finding(
+            "client_gone", "warning",
+            f"{gone} clients hung up before the first token in the last 15 min",
+            "activity", client_gone=gone))
+    big = req.get("refused") or 0
+    if big >= 1:
+        reasons.append(_finding(
+            "context_exceeded", "warning",
+            f"{big} request{'s were' if big > 1 else ' was'} refused in the last 15 min: the prompt exceeds "
+            f"the context window", "activity", refused=big))
+    cut = req.get("truncated") or 0
+    if cut >= 1:
+        reasons.append(_finding(
+            "prompt_truncated", "warning",
+            f"{cut} prompt{'s were' if cut > 1 else ' was'} longer than the context window and "
+            f"{'were' if cut > 1 else 'was'} cut by Ollama in the last 15 min: the model answered part of the question",
+            "activity", truncated=cut))
     queued = sum(1 for r in (inflight or []) if r.get("phase") == "queued")
     if queued >= QUEUE_CRIT:
         reasons.append(_finding("queue", "critical", f"{queued} requests waiting for the generation slot",
@@ -114,6 +150,7 @@ def health(stats15, gpus, inflight, gpu_summary15, backend_ok=True, stats1h=None
         s = summ.get(i) or {}
         ratio = s.get("idle_alloc_ratio")
         if (ratio is not None and ratio >= IDLE_ALLOC_RATIO and (g.get("total") or 0)
+                and i not in set(kept_warm_gpus or ())
                 and (g.get("used") or 0) / g["total"] >= GPU_ALLOC_FRACTION):
             reasons.append(_finding(
                 "idle_allocation", "warning",
@@ -257,6 +294,19 @@ def recommendations(findings):
                 rec = "open the failed requests on Activity; the route reason and error name the failing component"
             elif rule == "backend_unavailable":
                 rec = "restart ollama.service; every request will fail until it answers"
+            elif rule == "prefill_timeout":
+                rec = ("the prompt takes longer to read than its allowance: shorten the conversation in the "
+                       "client, or lower PREFILL_FLOOR_TOK_S if the GPUs read slower than it assumes; a "
+                       "retry resumes from what the model has already read while it stays loaded")
+            elif rule == "context_exceeded":
+                rec = ("the conversation no longer fits the window: the client was told so (HTTP 400, "
+                       "context_length_exceeded) and should compact it; if it does not, start a new task")
+            elif rule == "prompt_truncated":
+                rec = ("the conversation no longer fits the window: condense it or start a new task in the "
+                       "client; answers to a cut prompt are about a different question")
+            elif rule == "client_gone":
+                rec = ("the client's own request timeout is shorter than the model needs to read its prompt: "
+                       "raise it in the client, or keep the conversation shorter")
             elif rule == "queue":
                 rec = "requests are waiting for the single slot; cancel a runaway generation or stagger the clients"
         if rec:

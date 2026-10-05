@@ -24,8 +24,10 @@ Pure Python 3 stdlib — no pip, no venv.
 import os
 import re
 import json
+import select
 import signal
 import socket
+import http.client
 import sys
 import time
 from urllib.parse import urlparse, parse_qs
@@ -244,7 +246,7 @@ def chat_reply(model: str, snapshot: str, history: list, message: str,
     msgs.append({"role": "user", "content": message[:4000]})
     payload = json.dumps({"model": model, "messages": msgs, "stream": False,
                           "options": {"temperature": 0.2, "num_ctx": 32768}}).encode()
-    req = urllib.request.Request(UPSTREAM + "/api/chat", data=payload,
+    req = urllib.request.Request(backend_for(model) + "/api/chat", data=payload,
                                  headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         data = json.loads(r.read().decode(errors="replace"))
@@ -333,6 +335,14 @@ def agentci_project_states(ttl=5.0):
 COMPAT_PORTS = [11500]       # also answer on the old port(s) so any client still pointed at
                              # :11500 (e.g. Cline's Plan-mode config) keeps working with no change
 UPSTREAM = os.environ.get("GATEWAY_UPSTREAM", "http://127.0.0.1:11435")   # real Ollama (moved off :11434 to sit behind us)
+# Several Ollama instances, one per GPU (2026-09-28): GATEWAY_UPSTREAMS="http://127.0.0.1:11435,http://127.0.0.1:11436".
+# The first is the primary for everything that touches the SHARED model store (tags, pulls, deletes, show).
+# Generation is routed per model: a pin in backends.json, else the backend where the model is loaded right now,
+# else where it was placed before, else the least-loaded backend; a new model is placed the first time it is
+# asked for and the placement is remembered, so pulling a model needs no configuration.
+BACKENDS = [u.strip().rstrip("/") for u in os.environ.get("GATEWAY_UPSTREAMS", UPSTREAM).split(",") if u.strip()] or [UPSTREAM]
+UPSTREAM = BACKENDS[0]
+BACKENDS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "backends.json")
 
 CTX_BUCKETS = [4096, 8192, 16384, 32768, 65536]
 CTX_CAP = 65536          # agentic clients (Cline) pack huge prompts; don't truncate them
@@ -357,7 +367,7 @@ AGENTIC_CTX = 262144
 # ~60 tok/s, so every big Cline turn dies on the stall watchdog ("empty response" loop
 # observed 2026-08-31). A smaller pinned window keeps the KV cache affordable and the
 # model fast; fallback models keep their own entry or the default.
-AGENTIC_CTX_BY_MODEL = {"qwen3-coder:30b": 163840}   # ~30 GB, ~6 GB headroom; 262k = 35 GB
+AGENTIC_CTX_BY_MODEL = {}   # pooled 48GB (both 3090s): every model runs at full AGENTIC_CTX. Was {qwen3-coder:30b:163840} only because single-GPU could not fit 35GB; reverted 2026-09-29.
                                                      # = the stall death-loop. For a safe 262k
                                                      # halve the KV first: OLLAMA_KV_CACHE_TYPE=q4_0
 
@@ -411,6 +421,65 @@ STALL_EXTRA_PER_TOK = 500
 REQUEST_MAX_SECONDS = 420     # hard ceiling on any single request (generous for a big turn)
 WATCHDOG_TICK = 5             # how often the watchdog scans in-flight requests
 
+# Prefill allowance — how long a request may wait for its FIRST token (2026-09-29).
+# A cold model reads a 172k-token agentic prompt in ~4.5 min (650-900 tok/s measured on the
+# two 3090s at the pinned window), and Ollama sends nothing, not even headers, until the
+# first token exists. The flat 180 s socket timeout cut every such request at 50-74% of
+# its prompt, fell back to a second cold model (which evicted the first and its prompt
+# cache), then to qwen3:8b whose 40k window truncated the prompt for a client that had
+# already left — and the next retry started cold again. So the wait for the first token
+# is now sized from the prompt: load time + calibrated prompt tokens / a floor reading
+# speed, never below the old timeouts. The watchdog enforces it (and can now close a
+# request that is still in prefill); the socket timeout is only a backstop behind it.
+PREFILL_LOAD_SECONDS = 90     # a cold load of the pinned window, before reading starts
+PREFILL_FLOOR_TOK_S = 400     # slowest reading speed the allowance is sized for
+PREFILL_BACKSTOP_SECONDS = 15   # the socket timeout sits this far behind the watchdog
+# estimate_tokens() counts characters; agentic prompts (code, tool schemas, tool calls)
+# tokenize denser. The ratio actual/estimated is LEARNED per source from completed
+# requests (the highest of the last ESTIMATE_RATIO_KEEP); until one is seen the default
+# applies. It scales time allowances only — never the context window.
+ESTIMATE_RATIO_DEFAULT = 2.0
+ESTIMATE_RATIO_MAX = 3.0
+ESTIMATE_RATIO_KEEP = 20
+# A prompt above this that runs out of prefill time is SLOW READING, not a wedged model:
+# no fallback (a second cold model only evicts the first and its cache) — the request
+# ends with an honest 504 and the retry resumes from what the model has already read.
+# At or below it a timeout means the model is wedged, and the chain is walked as before.
+PREFILL_NO_FALLBACK_TOKENS = 32768
+# Prompts at or below this fit every model that can chat: their fallbacks are not looked up.
+FIT_CHECK_MIN_TOKENS = 8192
+# End a request whose client hung up while it was queued or in prefill, instead of
+# generating for nobody while everything else waits for the slot.
+ABORT_ON_CLIENT_GONE = True
+
+# ---- the standard answers to the same problem (2026-09-29, after research) ----------
+# 1. An oversized prompt is REFUSED, not cut. Ollama truncates by default (it first drops
+#    whole old messages, then keeps about half the window) and answers 200 as if nothing
+#    happened. With `truncate: false` it answers 400 with the exact counts in well under a
+#    second; the gateway passes that on in the contract every agent client understands
+#    (HTTP 400, code context_length_exceeded), so the client compacts the conversation.
+#    `shift` is never sent: it is a launch flag of the runner and a change reloads the model.
+REFUSE_OVERSIZED_PROMPTS = True
+# 2. Clients stop waiting for a response after a fixed time (Cline and Node's undici: 300 s
+#    to the response headers, 300 s between chunks) and Ollama sends nothing until the first
+#    token. So for a STREAMING request the gateway sends the response headers itself once
+#    the request has been silent for HEADERS_HOLD_SECONDS, then a keep-alive every
+#    HEARTBEAT_SECONDS until output flows: a blank line on the NDJSON stream (clients skip
+#    it), a comment line on the SSE stream (the SSE standard's own keep-alive). The hold
+#    exists because once headers are sent the status is committed to 200: an error that
+#    arrives inside the hold (unknown model, a refused prompt, a failed load) still gets
+#    its real HTTP status; one that arrives later is reported in-band, as Ollama and
+#    OpenRouter do. A prompt that may not fit is held longer, so its refusal stays a 400.
+EARLY_HEADERS = True
+HEADERS_HOLD_SECONDS = 60
+HEADERS_HOLD_OVERSIZE_SECONDS = 240
+HEARTBEAT_SECONDS = 15
+# 3. An agentic task keeps its model (and the prompt it has read) loaded this long after
+#    its last request, instead of OLLAMA_KEEP_ALIVE. Every slow first token in the week
+#    before this followed an idle gap longer than the 30 min keep-alive. Ollama still
+#    unloads it when another model needs the memory. None = leave it to Ollama.
+AGENTIC_KEEP_ALIVE = "2h"
+
 ENABLE_COMPLEXITY_ROUTING = False
 COMPLEXITY_SMALL_MODEL = "qwen3:8b"
 COMPLEXITY_TOKEN_THRESHOLD = 1200
@@ -425,6 +494,18 @@ NOTES_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "notes.jso
 TELEMETRY_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "telemetry.db")
 OLLAMA_MODELS_DIR = os.environ.get("OLLAMA_MODELS", os.path.expanduser("~/.ollama/models"))
 OLLAMA_UNIT = os.environ.get("OLLAMA_UNIT", "ollama.service")   # journal to follow for loads
+# One follower per Ollama unit (one unit per GPU): OLLAMA_UNITS="ollama.service,ollama-b.service". A unit pinned
+# with CUDA_VISIBLE_DEVICES logs its card as CUDA0, so OLLAMA_UNIT_GPUS="ollama.service=0,ollama-b.service=1"
+# says which physical GPU each unit's CUDA0 is; without it the journal index is taken as physical.
+OLLAMA_UNITS = [u.strip() for u in os.environ.get("OLLAMA_UNITS", OLLAMA_UNIT).split(",") if u.strip()] or [OLLAMA_UNIT]
+OLLAMA_UNIT_GPUS = {}
+for _kv in os.environ.get("OLLAMA_UNIT_GPUS", "").split(","):
+    if "=" in _kv:
+        _u, _g = _kv.split("=", 1)
+        try:
+            OLLAMA_UNIT_GPUS[_u.strip()] = int(_g)
+        except ValueError:
+            pass
 #: correlation headers agent-ci stamps on every call (GW-TEL-004)
 CORRELATION_HEADERS = {"X-AgentCI-Run": "run_id", "X-AgentCI-Task": "task_id",
                        "X-AgentCI-Stage": "stage", "X-AgentCI-Project": "project"}
@@ -437,7 +518,10 @@ GPU_HISTORY_LEN = 720
 LOG_MAX_BYTES = 2_000_000
 NOWIN = 0x08000000 if os.name == "nt" else 0
 
-_gen_lock = threading.Semaphore(1)
+_gen_locks = {u: threading.Semaphore(1) for u in BACKENDS}   # one generation at a time PER BACKEND (per GPU)
+_gen_lock = _gen_locks[BACKENDS[0]]                          # the primary's lock, for single-backend callers
+_place_lock = threading.Lock()
+_placement = {"pins": {}, "assigned": {}}                    # model -> backend url; pins are the operator's, assigned ours
 _log_lock = threading.Lock()
 _recent = deque(maxlen=60)      # ring buffer of routing decisions for the dashboard
 _recent_lock = threading.Lock()
@@ -733,6 +817,8 @@ def classify_source(ua: str, addr: str, path: str, has_tools: bool, requested: s
     the guess can always be checked rather than believed.
     """
     u = (ua or "").lower()
+    if "history-rag" in u:
+        return "history RAG"          # names itself; it uses the serving alias, so it must come first
     if "cline" in u or "vscode" in u or requested in MODEL_ALIASES:
         return "Cline"
     if "ollama" in u:
@@ -752,18 +838,25 @@ def classify_source(ua: str, addr: str, path: str, has_tools: bool, requested: s
     return (ua or "").split("/")[0][:24]
 
 
-def inflight_start(path, model, ptok, streaming, cap=0, source="", ua="", client="", ctx=0):
+def inflight_start(path, model, ptok, streaming, cap=0, source="", ua="", client="", ctx=0,
+                   tokens_cal=None, prefill_limit=None, sock=None):
     with _inflight_lock:
         _req_seq[0] += 1
         rid = _req_seq[0]
         now = time.monotonic()
         stall_limit = STALL_ABORT_SECONDS + (ptok // STALL_EXTRA_PER_TOK
                                              if STALL_EXTRA_PER_TOK else 0)
+        if tokens_cal is None:
+            tokens_cal = calibrated_tokens(ptok, source)
+        if prefill_limit is None:
+            prefill_limit = prefill_allowance(tokens_cal, streaming)
         _inflight[rid] = {"id": rid, "path": path, "model": model, "tokens": ptok,
                           "stream": streaming, "phase": "queued", "start": now,
                           "queued_at": now, "run_at": None, "wall": time.time(),
                           "last": now, "first_byte": None, "out": 0, "cap": cap,
                           "stall_limit": stall_limit, "ctx": ctx,
+                          "tokens_cal": tokens_cal, "prefill_limit": prefill_limit,
+                          "sock": sock,
                           "source": source, "ua": ua, "client": client}
     return rid
 
@@ -773,7 +866,9 @@ def close_upstream(resp):
     blocked in recv() until the next byte arrives; shutting the socket down makes
     that recv return at once, so the handler ends the client's response now."""
     try:
-        sock = resp.fp.raw._sock            # http.client -> socket.SocketIO -> socket
+        sock = getattr(resp, "sock", None)  # an HTTPConnection still waiting for its response
+        if sock is None:
+            sock = resp.fp.raw._sock        # http.client -> socket.SocketIO -> socket
         sock.shutdown(socket.SHUT_RDWR)
     except Exception:
         pass
@@ -792,6 +887,7 @@ def inflight_cancel(rid, who="operator"):
             return None
         r["aborted"] = f"cancelled by {who}"
         r["cancelled"] = True
+        r["abort_kind"] = "operator"
         resp = r.get("resp")
     if resp is not None:
         close_upstream(resp)
@@ -804,8 +900,16 @@ def final_status(rid):
     with _inflight_lock:
         r = _inflight.get(rid) or {}
         if r.get("aborted"):
-            return "cancelled" if r.get("cancelled") else "aborted"
+            return abort_status(r)
     return "ok"
+
+
+def abort_status(r):
+    """The status of a request the gateway ended: the operator cancelled it, its
+    client hung up (drop), or the watchdog aborted it."""
+    if r.get("cancelled"):
+        return "cancelled"
+    return "drop" if r.get("abort_kind") == "client" else "aborted"
 
 
 def _phase_ui(r):
@@ -884,28 +988,64 @@ def inflight_snapshot():
                         "ttfb_ms": int(ttfb * 1000) if ttfb is not None else None,
                         "out": r["out"], "tps": tps, "cap": r.get("cap", 0),
                         "aborted": r.get("aborted"),
+                        "tokens_cal": r.get("tokens_cal") or 0,
+                        "prefill_limit_s": r.get("prefill_limit") or 0,
+                        "early_headers": bool(r.get("early_headers")),
                         "source": r.get("source", ""), "ua": r.get("ua", ""),
                         "client": r.get("client", "")})
     out.sort(key=lambda x: x["elapsed_ms"], reverse=True)
     return out
 
 
-def inflight_attach(rid, resp):
-    """Register the upstream response so the watchdog can close it if the request wedges."""
+def inflight_attach(rid, resp, anchor=True):
+    """Register the upstream connection (while the model reads the prompt) or response
+    (once it answers) so the watchdog and the cancel button can close it."""
     with _inflight_lock:
         if rid in _inflight:
             r = _inflight[rid]
             r["resp"] = resp
-            # re-anchor the clocks: time spent QUEUED behind the generation mutex must
-            # not count toward the stall/max limits of THIS generation
-            r["start"] = r["last"] = time.monotonic()
+            if anchor:
+                # re-anchor the clocks: time spent QUEUED behind the generation mutex must
+                # not count toward the limits of THIS generation
+                r["start"] = r["last"] = time.monotonic()
+
+
+def watchdog_verdict(r, now):
+    """(kind, reason) when this in-flight row must be ended, else None. Pure: the
+    rules are tested without a server. Three clocks: the wait for the first token
+    (sized from the prompt), the silence after it (stall), and the writing time (max)."""
+    if r.get("aborted"):
+        return None
+    if r.get("first_byte") is None:
+        if ABORT_ON_CLIENT_GONE and client_gone(r.get("sock")):
+            where = "in prefill" if r.get("resp") is not None else "in the queue"
+            return ("client", f"client disconnected {where}, before the first token")
+        if r.get("resp") is None:
+            return None                      # queued: no generation to time yet
+        waited = now - r["start"]
+        lim = r.get("prefill_limit") or READ_TIMEOUT_STREAM
+        if waited > lim:
+            return ("prefill", f"no first token in {int(waited)}s (allowance {lim}s for "
+                               f"~{r.get('tokens_cal') or r.get('tokens') or 0} prompt tokens)")
+        return None
+    if r.get("resp") is None:
+        return None
+    writing = now - r["first_byte"]
+    if REQUEST_MAX_SECONDS and writing > REQUEST_MAX_SECONDS:
+        return ("max", f"exceeded {REQUEST_MAX_SECONDS}s of output")
+    stall = now - r["last"]
+    lim = r.get("stall_limit") or STALL_ABORT_SECONDS
+    if STALL_ABORT_SECONDS and stall > lim:
+        return ("stall", f"no output for {int(stall)}s (limit {lim}s)")
+    return None
 
 
 def watchdog():
-    """Abort a request that stalls (no new output for STALL_ABORT_SECONDS) or exceeds
-    REQUEST_MAX_SECONDS, by closing its upstream stream. The handler's read() then raises,
-    the stream to the client ends cleanly, and the client sees a finished-but-incomplete
-    response instead of hanging forever. Prevents the 'Cline stuck all night' failure mode."""
+    """End a request that waits too long for its first token, stalls, writes for longer
+    than REQUEST_MAX_SECONDS, or whose client hung up before the first token — by
+    closing its upstream connection. The handler's read then raises, the client gets a
+    clean end, and the generation slot is free again. Prevents the 'Cline stuck all
+    night' failure mode and, since 2026-09-29, generating for a client that has left."""
     while True:
         time.sleep(WATCHDOG_TICK)
         try:
@@ -913,30 +1053,26 @@ def watchdog():
             victims = []
             with _inflight_lock:
                 for r in _inflight.values():
-                    if r.get("aborted") or not r.get("resp"):
+                    verdict = watchdog_verdict(r, now)
+                    if not verdict:
                         continue
-                    elapsed = now - r["start"]
-                    stall = now - r["last"]
-                    reason = None
-                    lim = r.get("stall_limit") or STALL_ABORT_SECONDS
-                    if REQUEST_MAX_SECONDS and elapsed > REQUEST_MAX_SECONDS:
-                        reason = f"exceeded {REQUEST_MAX_SECONDS}s total"
-                    elif (STALL_ABORT_SECONDS and r["first_byte"] is not None
-                          and stall > lim):
-                        reason = f"no output for {int(stall)}s (limit {lim}s)"
-                    elif (STALL_ABORT_SECONDS and r["first_byte"] is None
-                          and elapsed > lim):
-                        reason = f"no first byte in {int(elapsed)}s (limit {lim}s)"
-                    if reason:
-                        r["aborted"] = reason
-                        victims.append((r["id"], r["model"], reason, int(elapsed), r["resp"]))
-            for rid, model, reason, elapsed, resp in victims:      # close outside the lock
-                close_upstream(resp)
-                _stats["errors"] += 1
-                log(f"[watchdog] aborted #{rid} {model} — {reason} (elapsed {elapsed}s)")
-                emit_event("request.aborted", f"watchdog aborted #{rid} {model}: {reason}",
+                    kind, reason = verdict
+                    r["aborted"] = reason
+                    r["abort_kind"] = kind
+                    victims.append((r["id"], r["model"], kind, reason,
+                                    int(now - r["start"]), r.get("resp"),
+                                    r.get("tokens_cal") or 0, r.get("prefill_limit") or 0))
+            for rid, model, kind, reason, elapsed, resp, tcal, plim in victims:   # close outside the lock
+                if resp is not None:
+                    close_upstream(resp)
+                if kind != "client":
+                    _stats["errors"] += 1
+                log(f"[watchdog] {'dropped' if kind == 'client' else 'aborted'} #{rid} {model} — {reason} (elapsed {elapsed}s)")
+                etype = {"client": "request.client_gone", "prefill": "request.prefill_timeout"}.get(kind, "request.aborted")
+                emit_event(etype, f"watchdog ended #{rid} {model}: {reason}",
                            severity="warning", entity_type="request", entity_id=rid,
-                           meta={"model": model, "reason": reason, "elapsed_s": elapsed},
+                           meta={"model": model, "reason": reason, "kind": kind, "elapsed_s": elapsed,
+                                 "prompt_tokens_calibrated": tcal, "prefill_allowance_s": plim},
                            correlation_id=rid)
         except Exception:
             pass
@@ -1101,6 +1237,228 @@ def estimate_tokens(body):
     if body.get("tools"):                       # tool schemas can be many KB
         chars += len(json.dumps(body["tools"]))
     return int(chars / CHARS_PER_TOKEN) + 1
+
+
+# ---- prefill allowance: calibrated prompt size -> seconds to the first token ----
+_est_ratios = {}                 # source -> deque of actual/estimated prompt tokens
+_est_lock = threading.Lock()
+
+
+def learn_estimate(source, estimated, actual):
+    """Remember how far the character estimate was from Ollama's own prompt count."""
+    if not estimated or not actual or estimated < 256:
+        return                   # tiny prompts are all template overhead: not a ratio
+    ratio = actual / float(estimated)
+    if ratio <= 0:
+        return
+    with _est_lock:
+        _est_ratios.setdefault(source or "?", deque(maxlen=ESTIMATE_RATIO_KEEP)).append(ratio)
+
+
+def estimate_ratio(source, pick="high"):
+    """actual/estimated prompt tokens for this source, within [1, MAX].
+    "high": the HIGHEST recent ratio (the default until a request of that source has
+    completed) — it sizes a time allowance, where too long costs nothing and too short
+    kills the request. "typical": the median (CTX_ESTIMATE_SAFETY until one is seen) —
+    it decides whether a prompt fits a context, where both errors cost something."""
+    with _est_lock:
+        seen = sorted(_est_ratios.get(source or "?") or ())
+    if pick == "typical":
+        ratio = seen[len(seen) // 2] if seen else CTX_ESTIMATE_SAFETY
+    else:
+        ratio = seen[-1] if seen else ESTIMATE_RATIO_DEFAULT
+    return min(max(ratio, 1.0), ESTIMATE_RATIO_MAX)
+
+
+def calibrated_tokens(ptok, source, pick="high"):
+    return int((ptok or 0) * estimate_ratio(source, pick)) + 1
+
+
+def prompt_truncated(estimated, counted, ctx):
+    """True when Ollama cut the prompt. It does so silently when the prompt exceeds the
+    window, keeping about half of it (measured 2026-09-29: prompt=271371 limit=131074 at
+    num_ctx=262144). The sign: it counted about half a window, and fewer tokens than
+    even the character estimate, which undercounts."""
+    if not estimated or not counted or not ctx:
+        return False
+    return abs(counted - ctx // 2) <= 64 and counted < estimated * 0.9
+
+
+def prefill_allowance(tokens_cal, streaming=True):
+    """Seconds a request may wait for its first token. Streaming: the old read timeout
+    or what the prompt needs, whichever is longer. Non-streaming replies arrive whole,
+    so their wait also contains the writing: the old timeout PLUS what the prompt needs."""
+    need = PREFILL_LOAD_SECONDS + (tokens_cal or 0) / float(PREFILL_FLOOR_TOK_S)
+    if streaming:
+        return int(max(READ_TIMEOUT_STREAM, need))
+    return int(READ_TIMEOUT_NONSTREAM + need)
+
+
+def fits_context(model, tokens_cal, window=None):
+    """False only when the model's declared context length is KNOWN and the prompt
+    plus a minimum reply cannot fit in it (or in the window we would set)."""
+    if (tokens_cal or 0) <= FIT_CHECK_MIN_TOKENS:
+        return True              # fits anything: no lookup on the request path
+    limit = (model_meta(model) or {}).get("ctx")
+    if window:
+        limit = min(limit, window) if limit else window
+    if not limit:
+        return True
+    return (tokens_cal or 0) + CTX_MIN_OUTPUT <= limit
+
+
+def seed_calibration():
+    """Learn the estimate ratios from the requests already on record, so the first
+    big prompt after a restart is sized from evidence instead of the default."""
+    try:
+        rows = tel().estimate_pairs(limit=400)
+    except Exception as e:
+        log(f"[prefill] no calibration from telemetry: {e!r}")
+        return
+    for source, est, actual in reversed(rows):          # oldest first
+        learn_estimate(source, est, actual)
+    with _est_lock:
+        seen = {k: round(max(v), 2) for k, v in _est_ratios.items() if v}
+    log(f"[prefill] estimate ratios from {len(rows)} requests: {seen or 'none yet'} "
+        f"(default {ESTIMATE_RATIO_DEFAULT})")
+
+
+def client_gone(sock):
+    """True when the client's side of the connection is closed. The request has been
+    read in full, so a readable socket that yields nothing is a hang-up."""
+    if sock is None:
+        return False
+    try:
+        readable, _, _ = select.select([sock], [], [], 0)
+        if not readable:
+            return False
+        return sock.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT) == b""
+    except (BlockingIOError, InterruptedError):
+        return False
+    except (OSError, ValueError):
+        return True
+
+
+_CTX_ERROR = re.compile(r"request \((\d+) tokens\) exceeds the available context size \((\d+) tokens\)")
+
+
+def context_error(detail):
+    """(prompt tokens, window) when the upstream refused a prompt that exceeds the context
+    window; (None, None) when it says so without the numbers; None for any other error."""
+    m = _CTX_ERROR.search(detail or "")
+    if m:
+        return int(m.group(1)), int(m.group(2))
+    if "exceed_context_size_error" in (detail or ""):
+        return None, None
+    return None
+
+
+def context_error_message(tokens, window):
+    """The refusal in the words agent clients match on (OpenAI's own sentence; Cline and
+    Roo Code look for `context length`, `maximum context`, `prompt is too long`)."""
+    if tokens and window:
+        return (f"This model's maximum context length is {window} tokens. However, your messages resulted "
+                f"in {tokens} tokens. The prompt is too long: please reduce the length of the messages.")
+    return ("This model's maximum context length was exceeded. The prompt is too long: "
+            "please reduce the length of the messages.")
+
+
+def duration_seconds(value):
+    """'2h', '30m', '45s', '1h30m' or a number of seconds -> seconds (None if unreadable)."""
+    if isinstance(value, (int, float)):
+        return float(value)
+    parts = re.findall(r"(\d+(?:\.\d+)?)([smh])", str(value or "").strip().lower())
+    if not parts or "".join(a + b for a, b in parts) != str(value).strip().lower():
+        return None
+    return sum(float(a) * {"s": 1, "m": 60, "h": 3600}[b] for a, b in parts)
+
+
+_kept_warm = {}                  # model -> wall time until which the gateway asked for it to stay
+_warm_lock = threading.Lock()
+
+
+def keep_warm(model):
+    secs = duration_seconds(AGENTIC_KEEP_ALIVE)
+    if secs and secs > 0:
+        with _warm_lock:
+            _kept_warm[model] = time.time() + secs
+
+
+def kept_warm_models():
+    now = time.time()
+    with _warm_lock:
+        for k in [k for k, until in _kept_warm.items() if until <= now]:
+            _kept_warm.pop(k, None)
+        return set(_kept_warm)
+
+
+class _EarlyHeaders:
+    """Sends the response headers, then keep-alives, for a streaming request that has been
+    silent for `hold` seconds (see EARLY_HEADERS). One lock orders its writes against the
+    handler's: after stop() returns, nothing more is written from here."""
+
+    def __init__(self, handler, rid, oai, hold, interval):
+        self.h, self.rid, self.oai = handler, rid, oai
+        self.hold, self.interval = hold, interval
+        self.committed = False
+        self.failed = False
+        self.beats = 0
+        self.lock = threading.Lock()
+        self._stop = threading.Event()
+        self.beat = b": keep-alive\n\n" if oai else b"\n"
+
+    def start(self):
+        threading.Thread(target=self._run, daemon=True).start()
+        return self
+
+    def _run(self):
+        if self._stop.wait(self.hold):
+            return
+        with self.lock:
+            if self._stop.is_set():
+                return
+            try:
+                self.h.send_response(200)
+                self.h.send_header("Content-Type", "text/event-stream" if self.oai else "application/x-ndjson")
+                self.h.send_header("Cache-Control", "no-cache")
+                self.h.send_header("X-Gateway-Early-Headers", "1")
+                self.h.send_header("Connection", "close")
+                self.h.end_headers()
+                self.h.wfile.write(self.beat)
+                self.h.wfile.flush()
+                self.committed = True
+                self.beats = 1
+            except Exception:
+                self.failed = True
+                return
+        inflight_update(self.rid, early_headers=True)
+        log(f"  #{self.rid} no output after {self.hold}s: response headers sent, keep-alive every {self.interval}s")
+        while not self._stop.wait(self.interval):
+            with self.lock:
+                if self._stop.is_set():
+                    return
+                try:
+                    self.h.wfile.write(self.beat)
+                    self.h.wfile.flush()
+                    self.beats += 1
+                except Exception:
+                    self.failed = True
+                    return
+
+    def stop(self):
+        """Ends the keep-alives. True when the headers have already been sent."""
+        self._stop.set()
+        with self.lock:
+            return self.committed
+
+
+def set_read_timeout(resp, seconds):
+    """After the first token the long prefill wait is over: a silent socket is a dead
+    one again (the watchdog's stall rule acts first; this is the backstop)."""
+    try:
+        resp.fp.raw._sock.settimeout(seconds)
+    except Exception:
+        pass
 
 
 REASONING_LOG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "reasoning.log")
@@ -1641,11 +1999,34 @@ class _OaiSSE:
                 self.w.flush()
 
 
-def open_upstream(path, payload, read_timeout):
-    req = urllib.request.Request(
-        UPSTREAM + path, data=payload,
-        headers={"Content-Type": "application/json"}, method="POST")
-    return urllib.request.urlopen(req, timeout=read_timeout)
+def open_upstream(path, payload, read_timeout, base=None, on_connect=None):
+    """POST to the backend and return its response. Ollama answers nothing, headers
+    included, until the first token exists — so the CONNECTION is handed to
+    `on_connect` before the wait begins: that is what lets the watchdog and the cancel
+    button end a request that is still reading its prompt."""
+    url = (base or UPSTREAM) + path
+    u = urlparse(url)
+    conn = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=CONNECT_TIMEOUT)
+    try:
+        conn.connect()
+        conn.sock.settimeout(read_timeout)
+        conn.request("POST", (u.path or "/") + (f"?{u.query}" if u.query else ""), body=payload,
+                     headers={"Content-Type": "application/json", "Connection": "close"})
+        if on_connect:
+            on_connect(conn)
+        resp = conn.getresponse()
+    except Exception:
+        try:
+            conn.close()
+        except Exception:
+            pass
+        raise
+    if conn.sock:                 # the response owns the socket from here on: it closes
+        conn.sock.close()         # for real when the response is closed (as urllib does)
+        conn.sock = None
+    if resp.status >= 400:
+        raise urllib.error.HTTPError(url, resp.status, resp.reason, resp.headers, resp)
+    return resp
 
 
 # --------------------------- dashboard data ----------------------------------
@@ -1676,6 +2057,135 @@ def upstream_json(path, timeout=5):
         return json.loads(r.read())
     except Exception as e:
         return {"error": str(e)}
+
+
+def backend_json(base, path, timeout=5):
+    try:
+        r = urllib.request.urlopen(base + path, timeout=timeout)
+        return json.loads(r.read())
+    except Exception as e:
+        return {"error": str(e)}
+
+
+def _load_placement():
+    try:
+        with open(BACKENDS_FILE, encoding="utf-8") as f:
+            d = json.load(f)
+        with _place_lock:
+            _placement["pins"] = {k: v.rstrip("/") for k, v in (d.get("pins") or {}).items() if v}
+            _placement["assigned"] = {k: v.rstrip("/") for k, v in (d.get("assigned") or {}).items() if v in BACKENDS}
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        print(f"[backends] {BACKENDS_FILE}: {e!r}", file=sys.stderr)
+
+
+def _save_placement():
+    try:
+        with _place_lock:
+            data = json.dumps({"backends": BACKENDS, "pins": _placement["pins"], "assigned": _placement["assigned"]}, indent=1)
+        tmp = BACKENDS_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(data)
+        os.replace(tmp, BACKENDS_FILE)
+    except Exception as e:
+        print(f"[backends] save: {e!r}", file=sys.stderr)
+
+
+def _backends():
+    """The live backend list. With one backend it is whatever UPSTREAM is right now (it may be reassigned)."""
+    return list(BACKENDS) if len(BACKENDS) > 1 else [UPSTREAM]
+
+
+def loaded_by_backend():
+    """{backend url: [ps rows]} for every backend, probed at most every 3 s. A dead backend maps to None."""
+    def probe():
+        out = {}
+        for u in _backends():
+            d = backend_json(u, "/api/ps", timeout=3)
+            out[u] = None if "error" in d else list(d.get("models") or [])
+        return out
+    return cached("loaded_by_backend", 3, probe)
+
+
+def backend_for(model):
+    """The backend that serves `model`. Single backend: the primary. Otherwise pin > loaded now > placed before >
+    least loaded (by resident VRAM, then by number of models, then order). First placement is logged and saved."""
+    if len(BACKENDS) == 1 or not model:
+        return UPSTREAM
+    with _place_lock:
+        pin = _placement["pins"].get(model)
+    if pin in BACKENDS:
+        return pin
+    loaded = loaded_by_backend()
+    for u in BACKENDS:
+        if any((m.get("name") or m.get("model")) == model for m in (loaded.get(u) or [])):
+            return u
+    with _place_lock:
+        prev = _placement["assigned"].get(model)
+    alive = [u for u in BACKENDS if loaded.get(u) is not None] or list(BACKENDS)
+    if prev in alive:
+        return prev
+    def load(u):
+        rows = loaded.get(u) or []
+        return (sum(int(m.get("size_vram") or 0) for m in rows), len(rows), BACKENDS.index(u))
+    chosen = min(alive, key=load)
+    with _place_lock:
+        _placement["assigned"][model] = chosen
+    _save_placement()
+    log(f"[route] {model} -> {chosen} (least loaded of {len(alive)} backends)")
+    try:
+        emit_event("model.placed", f"{model} placed on {chosen}", entity_type="model", entity_id=model,
+                   meta={"backend": chosen})
+    except Exception:
+        pass
+    return chosen
+
+
+def gen_lock_for(base):
+    return _gen_locks.get(base) or _gen_lock
+
+
+class _GenSlot:
+    """Holds ONE backend's generation lock at a time. `use(base)` moves to another backend's lock, so a
+    fallback model that lives on another GPU queues behind that GPU's generation, not the requested model's."""
+
+    def __init__(self, base):
+        self.base, self.lock = base, None
+
+    def __enter__(self):
+        self.use(self.base)
+        return self
+
+    def use(self, base):
+        lk = gen_lock_for(base)
+        if lk is self.lock:
+            return
+        if self.lock is not None:
+            self.lock.release()
+        lk.acquire()
+        self.lock, self.base = lk, base
+
+    def __exit__(self, *exc):
+        if self.lock is not None:
+            self.lock.release()
+            self.lock = None
+        return False
+
+
+def backends_status():
+    loaded = loaded_by_backend()
+    with _place_lock:
+        pins, assigned = dict(_placement["pins"]), dict(_placement["assigned"])
+    return [{"url": u, "primary": u == BACKENDS[0], "up": loaded.get(u) is not None,
+             "loaded": [(m.get("name") or m.get("model")) for m in (loaded.get(u) or [])],
+             "vram": sum(int(m.get("size_vram") or 0) for m in (loaded.get(u) or [])),
+             "busy": gen_lock_for(u)._value == 0,
+             "pinned": sorted(k for k, v in pins.items() if v == u),
+             "placed": sorted(k for k, v in assigned.items() if v == u)} for u in _backends()]
+
+
+_load_placement()
 
 
 GPU_QUERY = ("index,name,memory.total,memory.used,memory.free,utilization.gpu,temperature.gpu,"
@@ -1906,13 +2416,16 @@ def _oom_event(line, model, ts):
                meta={"line": line}, source="ollama")
 
 
-def journal_follower():
-    """Follow the Ollama service journal (GW-TEL-003): the only source on this host
-    of which GPU holds which model. Backfills from the last stored load (a week on
-    the first run — the journal is slow to scan, so the filter runs server-side),
-    then tails."""
+def journal_follower(unit=None):
+    """Follow one Ollama unit's journal (GW-TEL-003): the only source on this host of which GPU holds
+    which model. Backfills from the last stored load (a week on the first run — the journal is slow to
+    scan, so the filter runs server-side), then tails. One thread per unit in OLLAMA_UNITS; a pinned
+    unit's CUDA0 is mapped to its physical GPU through OLLAMA_UNIT_GPUS."""
+    unit = unit or OLLAMA_UNITS[0]
+    base = OLLAMA_UNIT_GPUS.get(unit)
+    gpu_map = (lambda g, _b=base: g + _b) if base is not None else None
     parser = telemetry.JournalParser(tel(), model_name_for_digest, on_event=_placement_event,
-                                     on_oom=_oom_event)
+                                     on_oom=_oom_event, gpu_map=gpu_map)
     try:
         latest = max((p["ts"] for p in tel().placements().values()), default=0.0)
     except Exception:
@@ -1920,10 +2433,10 @@ def journal_follower():
     since = f"@{int(latest) - 60}" if latest else f"-{JOURNAL_BACKFILL_DAYS}d"
     for args, follow in ((["--since", since, "-g", JOURNAL_GREP], False), (["-f", "-n", "0"], True)):
         try:
-            proc = subprocess.Popen([JOURNAL_CMD, "-u", OLLAMA_UNIT, "-o", "short-unix", *args],
+            proc = subprocess.Popen([JOURNAL_CMD, "-u", unit, "-o", "short-unix", *args],
                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
         except Exception as e:
-            log(f"[journal] cannot follow {OLLAMA_UNIT}: {e!r}")
+            log(f"[journal] cannot follow {unit}: {e!r}")
             return
         for line in proc.stdout:
             try:
@@ -1938,7 +2451,8 @@ def journal_follower():
         if not follow:
             proc.wait()
             n = len(tel().placements())
-            log(f"[journal] backfill from {since}: {n} placed model(s) known")
+            log(f"[journal] {unit}: backfill from {since}: {n} placed model(s) known"
+                + (f" (CUDA0 = GPU {base})" if base is not None else ""))
 
 
 def gpu_history_snapshot():
@@ -1963,16 +2477,17 @@ def _fmt_until(expires_at):
 
 
 def get_loaded():
-    d = upstream_json("/api/ps")
     out = []
-    for m in (d.get("models") or []):
-        out.append({
-            "name": m.get("name") or m.get("model"),
-            "size": m.get("size", 0),
-            "vram": m.get("size_vram", 0),
-            "ctx": (m.get("context_length") or m.get("details", {}).get("context_length") or ""),
-            "until": _fmt_until(m.get("expires_at")),
-        })
+    for u, rows in loaded_by_backend().items():
+        for m in (rows or []):
+            out.append({
+                "name": m.get("name") or m.get("model"),
+                "size": m.get("size", 0),
+                "vram": m.get("size_vram", 0),
+                "ctx": (m.get("context_length") or m.get("details", {}).get("context_length") or ""),
+                "until": _fmt_until(m.get("expires_at")),
+                "backend": u,
+            })
     return out
 
 
@@ -2196,24 +2711,54 @@ def get_task():
         return {"name": TASK_NAME, "status": "?"}
 
 
+def unload_model(model, timeout=60, confirm=15):
+    """Unload `model` now through the backend's own API (keep_alive 0) and CONFIRM it is
+    gone. The `ollama` command this used to call is not on the service's PATH: it failed
+    silently and the log still said "unloaded" (found 2026-09-29). True when the backend
+    no longer lists the model as loaded."""
+    base = backend_for(model)
+    try:
+        req = urllib.request.Request(
+            base + "/api/generate", data=json.dumps({"model": model, "keep_alive": 0}).encode(),
+            headers={"Content-Type": "application/json"}, method="POST")
+        urllib.request.urlopen(req, timeout=timeout).read()
+    except Exception as e:
+        log(f"[unload] {model}: the backend did not accept the request: {e!r}")
+    with _warm_lock:
+        _kept_warm.pop(model, None)
+    deadline = time.monotonic() + confirm
+    while True:
+        rows = backend_json(base, "/api/ps", timeout=3)
+        names = {(m.get("name") or m.get("model")) for m in (rows.get("models") or [])}
+        if "error" not in rows and model not in names:
+            with _cache_lock:
+                for k in ("loaded", "loaded_by_backend", "gpu"):
+                    _cache.pop(k, None)
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.5)
+
+
 def do_switch(model):
     """Unload every other model, then warm-load `model`. Holds the generation
     mutex so an in-flight generation finishes first and nothing runs mid-swap."""
     _switch_state.update({"model": model, "state": "waiting"})
-    with _gen_lock:
+    with gen_lock_for(backend_for(model)):
         try:
             _switch_state["state"] = "unloading"
             for m in get_loaded():
                 if m["name"] != model:
                     log(f"[switch] unloading {m['name']}")
-                    sh(["ollama", "stop", m["name"]], timeout=60)
+                    if not unload_model(m["name"]):
+                        log(f"[switch] WARNING: {m['name']} is still loaded")
             _switch_state["state"] = "loading"
             log(f"[switch] loading {model}")
             # empty-prompt generate = load into VRAM and return (keep_alive stays
             # whatever the Ollama server env dictates)
             payload = json.dumps({"model": model}).encode()
             urllib.request.urlopen(urllib.request.Request(
-                UPSTREAM + "/api/generate", data=payload,
+                backend_for(model) + "/api/generate", data=payload,
                 headers={"Content-Type": "application/json"}, method="POST"),
                 timeout=600).read()
             _switch_state["state"] = "ready"
@@ -2369,6 +2914,7 @@ def dash_data():
         "gpu_history": gpu_history_snapshot(),
         "gateway": {
             "port": LISTEN_PORT, "upstream": UPSTREAM,
+            "backends": backends_status(),
             "uptime_s": int(time.time() - _started),
             "stats": dict(_stats),
             "config": {
@@ -2377,7 +2923,17 @@ def dash_data():
                 "aliases": MODEL_ALIASES, "fallback": FALLBACK_CHAIN,
                 "complexity_routing": ENABLE_COMPLEXITY_ROUTING,
                 "timeouts": {"stream": READ_TIMEOUT_STREAM, "nonstream": READ_TIMEOUT_NONSTREAM,
-                             "watchdog": {"stall": STALL_ABORT_SECONDS, "max": REQUEST_MAX_SECONDS}},
+                             "watchdog": {"stall": STALL_ABORT_SECONDS, "max": REQUEST_MAX_SECONDS},
+                             "prefill": {"load_s": PREFILL_LOAD_SECONDS, "floor_tok_s": PREFILL_FLOOR_TOK_S,
+                                         "no_fallback_above": PREFILL_NO_FALLBACK_TOKENS,
+                                         "ratios": {k: round(max(v), 2) for k, v in dict(_est_ratios).items() if v},
+                                         "ratio_default": ESTIMATE_RATIO_DEFAULT,
+                                         "client_gone": ABORT_ON_CLIENT_GONE},
+                             "early_headers": ({"hold_s": HEADERS_HOLD_SECONDS,
+                                                "hold_oversize_s": HEADERS_HOLD_OVERSIZE_SECONDS,
+                                                "heartbeat_s": HEARTBEAT_SECONDS} if EARLY_HEADERS else None)},
+                "refuse_oversized": REFUSE_OVERSIZED_PROMPTS,
+                "agentic_keep_alive": AGENTIC_KEEP_ALIVE,
             },
         },
         "gpu": [dict(g, state=g.get("state") or health.gpu_state(g)) for g in (cached("gpu", 2, get_gpu) or [])],
@@ -2406,7 +2962,7 @@ def range_stats(name):
 def backend_ok():
     """Is Ollama answering? Probed at most every 5 s."""
     def probe():
-        return "error" not in (upstream_json("/api/ps", timeout=3) or {"error": 1})
+        return all(rows is not None for rows in loaded_by_backend().values())
     return cached("backend_ok", 5, probe)
 
 
@@ -2418,8 +2974,16 @@ def health_report():
     by_gpu = {x["gpu"]: x for x in summ}
     for g in gpus:
         g["state"] = health.gpu_state(g, (by_gpu.get(g["index"]) or {}).get("idle_alloc_ratio"))
+    # a card that holds a model the gateway asked to keep warm is idle on purpose
+    warm, warm_gpus = kept_warm_models(), set()
+    if warm:
+        loaded_now = {m["name"] for m in cached("loaded", 2, get_loaded)}
+        for pl in (cached("placements", 5, lambda: tel().placements()) or {}).values():
+            if pl.get("model") in warm and pl.get("model") in loaded_now:
+                warm_gpus |= {int(i) for i, v in (pl.get("gpus") or {}).items() if (v.get("model_mib") or 0) > 0}
     rep = health.health(range_stats("15m"), gpus, inflight_snapshot(), summ,
-                        backend_ok=backend_ok(), stats1h=range_stats("1h"))
+                        backend_ok=backend_ok(), stats1h=range_stats("1h"), kept_warm_gpus=warm_gpus)
+    rep["kept_warm"] = sorted(warm)
     rep["gpu_summary15"] = summ
     return rep
 
@@ -2802,13 +3366,15 @@ class Handler(BaseHTTPRequestHandler):
         model = body.get("model", "")
         installed = {m["name"] for m in get_installed()}
         if action == "unload" and model in installed:
-            sh(["ollama", "stop", model], timeout=15)
-            log(f"[dash] unloaded {model}")
-            emit_event("model.unloaded", f"{model} unloaded from the dashboard",
-                       entity_type="model", entity_id=model)
-            with _cache_lock:
-                _cache.pop("loaded", None); _cache.pop("gpu", None)
-            self._send_bytes(200, "application/json", b'{"ok":true}')
+            if unload_model(model):
+                log(f"[dash] unloaded {model}")
+                emit_event("model.unloaded", f"{model} unloaded from the dashboard",
+                           entity_type="model", entity_id=model)
+                self._send_bytes(200, "application/json", b'{"ok":true}')
+            else:
+                log(f"[dash] unload of {model} FAILED: the backend still lists it as loaded")
+                self._send_bytes(502, "application/json", json.dumps(
+                    {"ok": False, "error": f"{model} is still loaded: the backend did not unload it"}).encode())
         elif action == "switch" and model in installed:
             set_override(model)
             log(f"[dash] switch requested -> {model} (Cline tags now served by it)")
@@ -2841,7 +3407,7 @@ class Handler(BaseHTTPRequestHandler):
                 threading.Thread(target=do_pull, args=(model,), daemon=True).start()
                 self._send_bytes(200, "application/json", b'{"ok":true}')
         elif action == "delete" and model in installed:
-            sh(["ollama", "stop", model], timeout=30)
+            unload_model(model, timeout=30, confirm=10)
             try:
                 req = urllib.request.Request(UPSTREAM + "/api/delete",
                                              data=json.dumps({"model": model}).encode(),
@@ -3070,18 +3636,57 @@ class Handler(BaseHTTPRequestHandler):
         if ptok > BIG_CTX_WARN:
             tnote += " [BIG-CTX]"
 
-        # fallbacks must also be able to serve the request — skip incapable ones
-        chain = [m for m in build_chain(model) if m == model or supports(m, needs)]
-        read_timeout = READ_TIMEOUT_STREAM if streaming else READ_TIMEOUT_NONSTREAM
-        t0 = time.monotonic()
-        _stats["total"] += 1
         _ua = self.headers.get("User-Agent", "") or ""
         _client = (self.client_address[0] if self.client_address else "") or ""
         _src = classify_source(_ua, _client, self.path, bool(body.get("tools")), requested)
+        # the wait for the first token is sized from the prompt (see PREFILL_*)
+        ptok_cal = calibrated_tokens(ptok, _src)
+        allowance = prefill_allowance(ptok_cal, streaming)
+        read_timeout = allowance + PREFILL_BACKSTOP_SECONDS
+        if allowance > READ_TIMEOUT_STREAM and streaming:
+            tnote += f" first-token<={allowance}s(~{ptok_cal}tok)"
+        # fallbacks must also be able to serve the request — skip incapable ones, and
+        # ones whose context cannot hold the prompt: a truncated prompt answers a
+        # different question than the one that was asked
+        ptok_fit = calibrated_tokens(ptok, _src, "typical")
+        attempt_flags = set()      # what went wrong on the way, kept on the request's record
+        chain = []
+        for _m in build_chain(model):
+            if _m != model and not supports(_m, needs):
+                continue
+            _win = (AGENTIC_CTX_BY_MODEL.get(_m, AGENTIC_CTX) if agentic else None)
+            if not fits_context(_m, ptok_fit, _win):
+                _lim = min(x for x in ((model_meta(_m) or {}).get("ctx"), _win) if x)
+                if _m == model:
+                    attempt_flags.add("prompt_exceeds_context")
+                    log(f"[fit] WARNING: ~{ptok_fit} prompt tokens may exceed the {_lim} window of {_m} "
+                        f"— Ollama counts exactly and " + ("refuses" if REFUSE_OVERSIZED_PROMPTS else "truncates"))
+                    emit_event("request.prompt_exceeds_context",
+                               f"~{ptok_fit} prompt tokens exceed the {_lim} window of {_m}",
+                               severity="warning", entity_type="model", entity_id=_m,
+                               meta={"prompt_tokens": ptok_fit, "context": _lim,
+                                     "requested": requested})
+                else:
+                    log(f"[fit] fallback {_m} skipped: ~{ptok_fit} prompt tokens do not fit its {_lim} window")
+                    emit_event("route.fallback_skipped",
+                               f"{_m} left out of the chain: ~{ptok_fit} prompt tokens do not fit its {_lim} window",
+                               severity="info", entity_type="model", entity_id=_m,
+                               meta={"prompt_tokens": ptok_fit, "context": _lim,
+                                     "requested": requested})
+                    continue
+            chain.append(_m)
+        t0 = time.monotonic()
+        _stats["total"] += 1
         rid = inflight_start(self.path, model, ptok, streaming, eff_cap,
-                             source=_src, ua=_ua[:160], client=_client, ctx=ctx)
+                             source=_src, ua=_ua[:160], client=_client, ctx=ctx,
+                             tokens_cal=ptok_cal, prefill_limit=allowance, sock=self.connection)
         log(f"#{rid} {self.path} model={model}{note} ~{ptok}tok -> num_ctx={ctx} stream={streaming}{tnote}"
             + (f" task={corr['task_id']}/{corr['stage']}" if corr.get("task_id") else ""))
+        hb = None
+        if EARLY_HEADERS and streaming:
+            hb = _EarlyHeaders(self, rid, oai,
+                               HEADERS_HOLD_OVERSIZE_SECONDS if "prompt_exceeds_context" in attempt_flags
+                               else HEADERS_HOLD_SECONDS, HEARTBEAT_SECONDS).start()
         _wall0 = time.time()
         base_row = {"id": rid, "ts": _wall0, "path": self.path, "requested": requested,
                     "tokens": ptok, "stream": streaming, "why": why,
@@ -3092,9 +3697,31 @@ class Handler(BaseHTTPRequestHandler):
         # headers, fallback exhaustion, an encode error — leaks the tracker entry, which
         # then sits on the dashboard stuck at "connecting…" until the 30-min stale sweep.
         try:
-            with _gen_lock:
+            with _GenSlot(backend_for(model)) as slot:  # one generation at a time on THIS model's GPU
                 inflight_update(rid, phase="running", run_at=time.monotonic())
+                with _inflight_lock:
+                    _row = _inflight.get(rid) or {}
+                    _ab, _kind = _row.get("aborted"), _row.get("abort_kind")
+                if not _ab and ABORT_ON_CLIENT_GONE and client_gone(self.connection):
+                    _ab, _kind = "client disconnected in the queue, before the first token", "client"
+                    inflight_update(rid, aborted=_ab, abort_kind=_kind)
+                    log(f"  #{rid} client left while queued ({model})")
+                    emit_event("request.client_gone", f"#{rid} {model}: {_ab}", severity="warning",
+                               entity_type="request", entity_id=rid,
+                               meta={"model": model, "kind": "client"}, correlation_id=rid)
+                if _ab:
+                    # ended while it waited for the slot: nothing was generated for it
+                    status = abort_status({"cancelled": _row.get("cancelled"), "abort_kind": _kind})
+                    record({**base_row, "t": _now(), "ts_end": time.time(),
+                            "model": model, "in": 0, "out": 0, "ctx": ctx, "fallback": False,
+                            "route": route, "status": status, "error": _ab,
+                            "flags": ["client_gone"] if _kind == "client" else [],
+                            **inflight_timings(rid),
+                            "ms": int((time.monotonic() - t0) * 1000)})
+                    self._reply_error(hb, 499, oai, f"gateway: request {status}: {_ab}", "cancelled")
+                    return
                 for i, m in enumerate(chain):
+                    slot.use(backend_for(m))            # a fallback on another GPU queues there instead
                     payload = dict(body)
                     payload["model"] = m
                     opts = dict(payload.get("options") or {})
@@ -3106,6 +3733,11 @@ class Handler(BaseHTTPRequestHandler):
                         if cur is None or cur < 0 or cur > out_cap:
                             opts["num_predict"] = out_cap
                     payload["options"] = opts
+                    if REFUSE_OVERSIZED_PROMPTS and "truncate" not in payload:
+                        payload["truncate"] = False      # an oversized prompt is refused, not cut
+                    if agentic and AGENTIC_KEEP_ALIVE and "keep_alive" not in payload:
+                        payload["keep_alive"] = AGENTIC_KEEP_ALIVE
+                        keep_warm(m)
                     # a client-sent `think` that this model can't honor is a hard 400
                     # ("does not support thinking"). Unlike vision, nothing is lost by
                     # dropping it — the model simply answers without a thinking stream —
@@ -3123,41 +3755,117 @@ class Handler(BaseHTTPRequestHandler):
                     data = json.dumps(payload).encode()
                     inflight_update(rid, gen_start=time.monotonic(), first_byte=None)
                     try:
+                        # the connection is registered BEFORE the wait for the first
+                        # token, so the watchdog and the cancel button can end a prefill
                         resp = open_upstream("/api/chat" if oai else self.path,
-                                             data, read_timeout)
-                        inflight_attach(rid, resp)   # register for the watchdog before we block
+                                             data, read_timeout, base=backend_for(m),
+                                             on_connect=lambda c: inflight_attach(rid, c))
+                        inflight_attach(rid, resp, anchor=False)
                         first = resp.read(1)
                         if not first:
                             raise IOError("empty upstream response")
+                        if streaming:
+                            set_read_timeout(resp, READ_TIMEOUT_STREAM)
                     except Exception as e:
+                        last = (i == len(chain) - 1)
                         with _inflight_lock:
                             _row = _inflight.get(rid) or {}
                             _ab, _cancelled = _row.get("aborted"), _row.get("cancelled")
+                            _kind = _row.get("abort_kind")
+                        if not _ab and isinstance(e, (socket.timeout, TimeoutError)):
+                            # the socket backstop fired before the watchdog looked
+                            _ab = (f"no first token in {int(time.monotonic() - (_row.get('start') or t0))}s "
+                                   f"(allowance {allowance}s for ~{ptok_cal} prompt tokens)")
+                            _kind = "prefill"
+                            inflight_update(rid, aborted=_ab, abort_kind=_kind)
+                            emit_event("request.prefill_timeout", f"#{rid} {m}: {_ab}", severity="warning",
+                                       entity_type="request", entity_id=rid,
+                                       meta={"model": m, "kind": "prefill", "prompt_tokens_calibrated": ptok_cal,
+                                             "prefill_allowance_s": allowance}, correlation_id=rid)
+                        if _kind == "prefill":
+                            attempt_flags.add("prefill_timeout")
+                            if ptok_cal <= PREFILL_NO_FALLBACK_TOKENS and not last:
+                                # a SMALL prompt that gets no first token is a wedged
+                                # model, not slow reading: walk the chain
+                                log(f"  #{rid} attempt {m} gave no first token: {_ab} -> falling back")
+                                emit_event("route.attempt_failed", f"#{rid} {m}: {_ab}", severity="warning",
+                                           entity_type="model", entity_id=m,
+                                           meta={"detail": _ab, "last": False, "requested": requested},
+                                           correlation_id=rid)
+                                inflight_update(rid, aborted=None, abort_kind=None, resp=None)
+                                continue
                         if _ab:
-                            # an operator cancel or a watchdog abort during prefill is
-                            # not an upstream failure: no fallback, one honest record
-                            status = "cancelled" if _cancelled else "aborted"
+                            # an operator cancel, a client that left, or a big prompt that
+                            # ran out of prefill time is not an upstream failure: no
+                            # fallback (it would evict this model and the prompt it has
+                            # already read), one honest record
+                            status = abort_status({"cancelled": _cancelled, "abort_kind": _kind})
+                            if _kind == "client":
+                                attempt_flags.add("client_gone")
                             log(f"  #{rid} {status} before first byte ({m}): {_ab}")
                             record({**base_row, "t": _now(), "ts_end": time.time(),
                                     "model": m, "in": 0, "out": 0, "ctx": ctx,
                                     "fallback": m != model,
                                     "route": "fallback" if m != model else route,
-                                    "status": status, "error": _ab, **inflight_timings(rid),
+                                    "status": status, "error": _ab, "flags": sorted(attempt_flags),
+                                    **inflight_timings(rid),
                                     "ms": int((time.monotonic() - t0) * 1000)})
-                            err = {"error": {"message": f"gateway: request {status}: {_ab}",
-                                             "type": "cancelled"}} if oai else {"error": f"gateway: {status}: {_ab}"}
-                            self._send_bytes(499 if _cancelled else 504, "application/json",
-                                             json.dumps(err).encode())
+                            hint = (" — the model was still reading the prompt; retry to resume from what it "
+                                    "has read, or shorten the conversation") if _kind == "prefill" else ""
+                            self._reply_error(hb, 499 if (_cancelled or _kind == "client") else 504, oai,
+                                              f"gateway: request {status}: {_ab}{hint}",
+                                              "cancelled" if (_cancelled or _kind == "client") else "timeout")
                             return
                         # surface Ollama's actual error message (e.g. "model does not
                         # support images"), not just the bare status code
                         detail = ""
                         if isinstance(e, urllib.error.HTTPError):
                             try:
-                                detail = e.read(300).decode("utf-8", "replace").strip()
+                                detail = e.read(600).decode("utf-8", "replace").strip()
                             except Exception:
                                 pass
-                        last = (i == len(chain) - 1)
+                        too_big = context_error(detail) if getattr(e, "code", None) in (400, 413, 422) else None
+                        if too_big:
+                            # the prompt does not fit THIS window. Only a model with a larger
+                            # one can serve it; the same prompt to the same size is refused again
+                            n_tok, n_win = too_big
+                            if n_tok:
+                                learn_estimate(_src, ptok, n_tok)       # an exact count, for free
+                            need = (n_tok or ptok_fit) + CTX_MIN_OUTPUT
+                            larger = []
+                            for _m in chain[i + 1:]:
+                                _w = [x for x in ((model_meta(_m) or {}).get("ctx"),
+                                                  AGENTIC_CTX_BY_MODEL.get(_m, AGENTIC_CTX) if agentic else None) if x]
+                                if _w and min(_w) >= need and min(_w) > (n_win or 0):
+                                    larger.append(_m)
+                            chain[i + 1:] = larger
+                            if larger:
+                                log(f"  #{rid} {m} refused the prompt ({n_tok} tokens > {n_win}) -> {larger[0]} has the room")
+                                emit_event("route.attempt_failed", f"#{rid} {m}: prompt of {n_tok} tokens exceeds its {n_win} window",
+                                           severity="warning", entity_type="model", entity_id=m,
+                                           meta={"detail": detail, "last": False, "requested": requested},
+                                           correlation_id=rid)
+                                continue
+                            attempt_flags.add("context_exceeded")
+                            attempt_flags.discard("prompt_exceeds_context")
+                            msg = context_error_message(n_tok, n_win)
+                            log(f"  #{rid} [REFUSED] {m}: the prompt is {n_tok} tokens, the window {n_win}; "
+                                f"no model in the chain has more room")
+                            emit_event("request.context_exceeded",
+                                       f"#{rid} {m}: the prompt is {n_tok} tokens and the window {n_win}; refused, not cut",
+                                       severity="warning", entity_type="model", entity_id=m,
+                                       meta={"prompt_tokens": n_tok, "context": n_win, "estimated": ptok,
+                                             "requested": requested}, correlation_id=rid)
+                            record({**base_row, "t": _now(), "ts_end": time.time(),
+                                    "model": m, "in": n_tok or 0, "out": 0, "ctx": n_win or ctx,
+                                    "fallback": m != model,
+                                    "route": "fallback" if m != model else route,
+                                    "status": "refused", "error": msg, "flags": sorted(attempt_flags),
+                                    **inflight_timings(rid),
+                                    "ms": int((time.monotonic() - t0) * 1000)})
+                            self._reply_error(hb, 400, oai, msg, "invalid_request_error",
+                                              code="context_length_exceeded", param="messages")
+                            return
                         log(f"  #{rid} attempt {m} failed: {e!r}"
                             + (f" — {detail}" if detail else "")
                             + ("" if last else " -> falling back"))
@@ -3174,12 +3882,11 @@ class Handler(BaseHTTPRequestHandler):
                                     "fallback": m != model,
                                     "route": "fallback" if m != model else route,
                                     "status": "FAILED", "error": (detail or repr(e))[:300],
+                                    "flags": sorted(attempt_flags),
                                     **inflight_timings(rid),
                                     "ms": int((time.monotonic() - t0) * 1000)})
-                            msg = f"gateway: all models failed, last {m}: {e}"
-                            err = ({"error": {"message": msg, "type": "upstream_error"}}
-                                   if oai else {"error": msg})
-                            self._send_bytes(504, "application/json", json.dumps(err).encode())
+                            msg = f"gateway: all models failed, last {m}: {e}" + (f" — {detail[:300]}" if detail else "")
+                            self._reply_error(hb, 504, oai, msg, "upstream_error")
                         continue
 
                     fell_back = (m != model)
@@ -3190,15 +3897,17 @@ class Handler(BaseHTTPRequestHandler):
                                    severity="warning", entity_type="model", entity_id=m,
                                    meta={"wanted": model, "requested": requested},
                                    correlation_id=rid)
-                    self.send_response(200)
-                    if oai:
-                        self.send_header("Content-Type",
-                                         "text/event-stream" if streaming else "application/json")
-                    else:
-                        self.send_header("Content-Type",
-                                         resp.headers.get_content_type() or "application/x-ndjson")
-                    self.send_header("Connection", "close")
-                    self.end_headers()
+                    early = hb.stop() if hb else False
+                    if not early:
+                        self.send_response(200)
+                        if oai:
+                            self.send_header("Content-Type",
+                                             "text/event-stream" if streaming else "application/json")
+                        else:
+                            self.send_header("Content-Type",
+                                             resp.headers.get_content_type() or "application/x-ndjson")
+                        self.send_header("Connection", "close")
+                        self.end_headers()
                     inflight_update(rid, model=m, phase="starting")
                     buf = bytearray()          # always the RAW native bytes (accounting reads it)
                     vetoes = []
@@ -3251,7 +3960,7 @@ class Handler(BaseHTTPRequestHandler):
                             _row = _inflight.get(rid) or {}
                             ab, cancelled = _row.get("aborted"), _row.get("cancelled")
                         if ab:
-                            status = "cancelled" if cancelled else "aborted"
+                            status = abort_status(_row)
                             log(f"  #{rid} {status} mid-stream ({m}): {ab}")
                         else:
                             status = "drop"
@@ -3260,6 +3969,16 @@ class Handler(BaseHTTPRequestHandler):
                     shape = extract_reply_shape(buf)
                     flags = reply_flags(shape, done_reason, bool(payload.get("format")))
                     add_usage(m, tin, tout, flags)
+                    if prompt_truncated(ptok, tin, ctx):
+                        attempt_flags.add("prompt_truncated")
+                        log(f"  #{rid} [TRUNCATED] {m} read {tin} of at least {ptok} prompt tokens: the prompt "
+                            f"exceeded the {ctx} window and Ollama kept about half of it")
+                        emit_event("request.prompt_truncated",
+                                   f"#{rid} {m}: the prompt exceeded the {ctx} window; Ollama read {tin} tokens of it",
+                                   severity="warning", entity_type="model", entity_id=m,
+                                   meta={"ctx": ctx, "in": tin, "estimated": ptok}, correlation_id=rid)
+                    elif status == "ok" and tin and not (ctx and tin >= ctx - 64):
+                        learn_estimate(_src, ptok, tin)      # a truncated prompt teaches nothing
                     if "empty" in flags:
                         log(f"  #{rid} [EMPTY{':reasoning' if 'empty_reasoning' in flags else ''}] {m} produced no answer: "
                             f"content=0 thinking={shape[1]} chars out={tout} done={done_reason or '?'}")
@@ -3293,19 +4012,48 @@ class Handler(BaseHTTPRequestHandler):
                             "fallback": fell_back, "status": status,
                             "cap": eff_cap, "done_reason": done_reason, "capped": capped,
                             "shape": {"content": shape[0], "thinking": shape[1], "tool_calls": shape[2]},
-                            "flags": sorted(flags),
+                            "flags": sorted(set(flags) | attempt_flags),
+                            "early_headers": bool(hb and hb.committed), "keepalives": hb.beats if hb else 0,
                             "vetoes": len(vetoes),
                             "veto_reasons": [r["reason"] for ev in vetoes for r in ev["refused"]][:6],
                             "source": _src, "ua": _ua[:160], "client": _client,
                             "ms": int((time.monotonic() - t0) * 1000)})
                     return
         finally:
+            if hb:
+                hb.stop()
             inflight_end(rid)
+
+    def _reply_error(self, hb, status, oai, message, kind="upstream_error", code=None, param=None):
+        """An error for this request, in the form the moment allows: its real HTTP status
+        while the response has not started, else in-band on the stream that has (the status
+        is committed to 200 once headers are sent). Never raises: the client may be gone."""
+        early = hb.stop() if hb else False
+        if oai:
+            err = {"error": {"message": message, "type": kind}}
+            if code:
+                err["error"]["code"] = code
+            if param:
+                err["error"]["param"] = param
+        else:
+            err = {"error": (f"{code}: " if code else "") + message}
+        try:
+            if not early:
+                self._send_bytes(status, "application/json", json.dumps(err).encode())
+                return
+            if oai:
+                self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n")
+            else:
+                self.wfile.write(json.dumps(err).encode() + b"\n")
+            self.wfile.flush()
+        except Exception:
+            pass
+        self.close_connection = True
 
     def _refetch_nonstream(self, payload, rid, read_timeout):
         """Ask upstream again (used by the action policy), keeping the watchdog fed."""
         data = json.dumps({**payload, "stream": False}).encode()
-        resp = open_upstream("/api/chat", data, read_timeout)
+        resp = open_upstream("/api/chat", data, read_timeout, base=backend_for(payload.get("model") or ""))
         inflight_attach(rid, resp)
         raw = bytearray()
         while True:
@@ -3415,13 +4163,16 @@ def main():
     load_control()
     load_notes()
     tel()
+    seed_calibration()
     emit_event("gateway.started", f"gateway started on :{LISTEN_PORT} (pid {os.getpid()})",
                meta={"port": LISTEN_PORT, "upstream": UPSTREAM})
     threading.Thread(target=gpu_sampler, daemon=True).start()
     threading.Thread(target=watchdog, daemon=True).start()
-    threading.Thread(target=journal_follower, daemon=True).start()
+    for _unit in OLLAMA_UNITS:
+        threading.Thread(target=journal_follower, args=(_unit,), daemon=True).start()
     srv = ThreadingHTTPServer((LISTEN_HOST, LISTEN_PORT), Handler)
-    log(f"Ollama smart gateway + dashboard on http://{LISTEN_HOST}:{LISTEN_PORT}  ->  {UPSTREAM}")
+    log(f"Ollama smart gateway + dashboard on http://{LISTEN_HOST}:{LISTEN_PORT}  ->  {', '.join(BACKENDS)}"
+        + (f"  (placement in {os.path.basename(BACKENDS_FILE)})" if len(BACKENDS) > 1 else ""))
     # Also answer on legacy/compat ports so clients still pointed at an old port keep working.
     for p in COMPAT_PORTS:
         if p == LISTEN_PORT:
@@ -3433,6 +4184,13 @@ def main():
         except Exception as e:
             log(f"could not bind compat port :{p}: {e}")
     log(f"ctx buckets={CTX_BUCKETS} cap={CTX_CAP} fallback={FALLBACK_CHAIN} aliases={MODEL_ALIASES}")
+    log(f"first-token allowance = max({READ_TIMEOUT_STREAM}s, {PREFILL_LOAD_SECONDS}s load + calibrated prompt tokens / "
+        f"{PREFILL_FLOOR_TOK_S} tok/s); no fallback on a prefill timeout above {PREFILL_NO_FALLBACK_TOKENS} tokens; "
+        f"client-gone check {'on' if ABORT_ON_CLIENT_GONE else 'off'}")
+    log(f"oversized prompts are {'refused (HTTP 400 context_length_exceeded)' if REFUSE_OVERSIZED_PROMPTS else 'left to Ollama (truncated)'}; "
+        + (f"streaming requests get headers after {HEADERS_HOLD_SECONDS}s of silence and a keep-alive every {HEARTBEAT_SECONDS}s; "
+           if EARLY_HEADERS else "early headers off; ")
+        + f"agentic keep-alive {AGENTIC_KEEP_ALIVE or 'left to Ollama'}")
     if get_override():
         log(f"model override active: {get_override()}")
     def _stop(signum, _frame):
