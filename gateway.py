@@ -367,12 +367,9 @@ AGENTIC_CTX = 262144
 # ~60 tok/s, so every big Cline turn dies on the stall watchdog ("empty response" loop
 # observed 2026-08-31). A smaller pinned window keeps the KV cache affordable and the
 # model fast; fallback models keep their own entry or the default.
-AGENTIC_CTX_BY_MODEL = {    # pooled 48GB (both 3090s): a model runs at full AGENTIC_CTX unless it cannot fit
-    # qwen3.8:27b (65 layers x 4 kv heads x 256 dims): KV at 262144 is 32.5 GiB on top of 16.5 GiB of
-    # weights = 49 GiB, more than the two cards hold -> CPU spill and ~60 tok/s prefill. 163840 is the
-    # largest window that fits (20.3 + 16.5 = 36.8 GiB, like the 30b at full). agent-ci builder since 2026-10-05.
-    "qwen3.8:27b": 163840,
-}
+AGENTIC_CTX_BY_MODEL = {}   # pooled 48GB (both 3090s): every model runs at full AGENTIC_CTX. Was {qwen3-coder:30b:163840} only because single-GPU could not fit 35GB; reverted 2026-09-29.
+                            # qwen3.8:27b was pinned at 163840 for one hour on 2026-10-05 on a wrong estimate (65 attention
+                            # layers); the architecture is hybrid and measured 23.0 GB resident at 163840, ~26 GB at 262144.
                                                      # = the stall death-loop. For a safe 262k
                                                      # halve the KV first: OLLAMA_KV_CACHE_TYPE=q4_0
 
