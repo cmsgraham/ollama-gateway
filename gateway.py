@@ -40,6 +40,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import telemetry  # noqa: E402  (sibling module: the persisted request/GPU/event store)
 import health     # noqa: E402  (derived states: health, attention rules, GPU state)
+import gpupv      # noqa: E402  (the host GPU link: streamed nvidia-smi, kernel dxg lines, the verdict)
 from datetime import date, datetime, timedelta, timezone
 
 # ------------------------------ CONFIG ---------------------------------------
@@ -2280,14 +2281,139 @@ def parse_dmon(out):
     return res
 
 
+# The host GPU link (GW-GPU-030..036). Under WSL2 every nvidia-smi query crosses the
+# GPU paravirtualization bridge to the host driver. Until 2026-10-05 this gateway ran
+# two nvidia-smi processes every tick with a 6 s timeout and killed the late ones --
+# 941 aborted calls in the worst hour of the morning the host froze. Each kill left an
+# orphan packet on the host side (the kernel's "did not find packet to complete"), on a
+# bridge whose state is known to degrade with host uptime (microsoft/WSL#41701). Now one
+# nvidia-smi runs in streaming mode and is simply read; a late sample is latency, and
+# latency is the signal.
+_smi = None
+_dmon = None
+_dxg = gpupv.DxgWatch()
+KERNEL_JOURNAL_CMD = os.environ.get("KERNEL_JOURNAL_CMD", JOURNAL_CMD if "JOURNAL_CMD" in globals() else "journalctl")
+
+
+def _smi_key(line):
+    return _num(line.split(",")[0].strip())
+
+
+def _dmon_key(line):
+    parts = line.split()
+    return _num(parts[0]) if parts else None
+
+
+def _on_smi_restart(name, silent_s):
+    emit_event("gpu.sampler_restarted", f"{name} printed nothing for {silent_s:.0f} s and was restarted",
+               severity="warning", entity_type="gpu", source="nvidia-smi")
+
+
+def start_gpu_streams():
+    global _smi, _dmon
+    _smi = gpupv.SmiStream(["nvidia-smi", "--query-gpu=" + GPU_QUERY, "--format=csv,noheader,nounits",
+                            "-l", str(GPU_SAMPLE_EVERY)], parse_gpu_csv, _smi_key, interval=GPU_SAMPLE_EVERY,
+                           on_restart=_on_smi_restart, name="nvidia-smi query").start()
+    _dmon = gpupv.SmiStream(["nvidia-smi", "dmon", "-s", "t", "-d", str(GPU_SAMPLE_EVERY)], parse_dmon,
+                            _dmon_key, interval=GPU_SAMPLE_EVERY, on_restart=_on_smi_restart,
+                            name="nvidia-smi dmon").start()
+
+
 def get_gpu():
-    gpus = parse_gpu_csv(sh(["nvidia-smi", "--query-gpu=" + GPU_QUERY,
-                             "--format=csv,noheader,nounits"], timeout=6))
-    if gpus:
-        pcie = parse_dmon(sh(["nvidia-smi", "dmon", "-s", "t", "-c", "1"], timeout=6))
-        for g in gpus:
-            g["rx"], g["tx"] = pcie.get(g["index"], (None, None))
-    return gpus
+    """The latest streamed nvidia-smi sample: never a fresh process, never a kill.
+    Rows carry sample_age_s; the list is empty only before the first sample and once
+    the stream has been silent for gpupv.SMI_STALE_CRIT_S (the host is not answering)."""
+    if _smi is None:
+        return []
+    gpus, age = _smi.latest()
+    if not gpus or age is None or age >= gpupv.SMI_STALE_CRIT_S:
+        return []
+    pcie, page = _dmon.latest() if _dmon is not None else (None, None)
+    pcie = pcie if (pcie and page is not None and page < gpupv.SMI_STALE_CRIT_S) else {}
+    out = []
+    for g in gpus:
+        g = dict(g)
+        g["rx"], g["tx"] = pcie.get(g["index"], (None, None))
+        g["sample_age_s"] = round(age, 1)
+        out.append(g)
+    return out
+
+
+def gpu_pv_snapshot():
+    """The host GPU link verdict with its numbers (GW-GPU-031)."""
+    d = _dxg.snapshot()
+    age = lat = worst = None
+    if _smi is not None:
+        _, age = _smi.latest()
+        lat, worst = _smi.latency(), _smi.worst_latency()
+    state, reasons = gpupv.pv_state(d["per_min_15m"], d["warnings_15m"], age, lat, since_boot=d["since_boot"])
+    return {"state": state, "reasons": reasons, "dxg": d,
+            "smi_age_s": None if age is None else round(age, 1),
+            "smi_latency_s": None if lat is None else round(lat, 2),
+            "smi_worst_latency_s": None if worst is None else round(worst, 2),
+            "smi_restarts": _smi.restarts if _smi is not None else 0,
+            "boot_at": _dxg.boot_at,
+            "thresholds": {"warn_per_min": gpupv.DXG_WARN_PER_MIN, "crit_per_min": gpupv.DXG_CRIT_PER_MIN,
+                           "latency_warn_s": gpupv.SMI_LATENCY_WARN_S, "stale_s": gpupv.SMI_STALE_CRIT_S}}
+
+
+def pv_tick():
+    """Once per sampler tick: the verdict's transitions become events, and once a
+    minute the numbers are persisted (GW-GPU-033) so the chart survives restarts
+    and a driver update can be judged over 48 h of uptime."""
+    pv = gpu_pv_snapshot()
+    prev = _watch.get("pv")
+    if prev is not None and prev != pv["state"]:
+        if pv["state"] == "ok":
+            emit_event("gpu.pv_recovered", "GPU-PV link back to normal: no dxg errors over 15 min and nvidia-smi "
+                       "on time", entity_type="gpu", source="kernel")
+        else:
+            msgs = "; ".join(r["message"] for r in pv["reasons"][:3])
+            emit_event("gpu.pv_degraded", f"GPU-PV link {pv['state']}: {msgs}",
+                       severity="critical" if pv["state"] == "critical" else "warning",
+                       entity_type="gpu", source="kernel", meta={"reasons": pv["reasons"]})
+    _watch["pv"] = pv["state"]
+    minute = int(time.time() // 60)
+    if _watch.get("pv_min") != minute:
+        _watch["pv_min"] = minute
+        try:
+            tel().add_pv_sample(minute * 60, _dxg.count(1), _dxg.count(1, ("warning",)),
+                                pv["smi_age_s"], pv["smi_latency_s"], pv["state"])
+        except Exception as e:
+            print(f"[telemetry] pv sample not stored: {e!r}", file=sys.stderr)
+    return pv
+
+
+def dxg_follower():
+    """Follow the kernel journal for the host GPU link's own account (GW-GPU-032):
+    `misc dxg` lines and dxgkrnl WARNING traces. A backfill since boot gives the
+    since-boot count; then a tail. Read-only, never retried in a tight loop."""
+    try:
+        with open("/proc/uptime") as f:
+            _dxg.boot_at = time.time() - float(f.read().split()[0])
+    except Exception:
+        pass
+    base = [KERNEL_JOURNAL_CMD, "-k", "-o", "short-unix"]
+    for args, follow in ((["-b", "-g", "misc dxg|dxgkrnl"], False), (["-f", "-n", "0"], True)):
+        while True:
+            try:
+                proc = subprocess.Popen(base + args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+            except Exception as e:
+                log(f"[dxg] cannot read the kernel journal: {e!r}")
+                return
+            for line in proc.stdout:
+                ts_s, _, msg = line.partition(" ")
+                try:
+                    ts = float(ts_s)
+                except ValueError:
+                    continue
+                _dxg.feed(msg, ts)
+            proc.wait()
+            if not follow:
+                snap = _dxg.snapshot()
+                log(f"[dxg] {snap['since_boot']} GPU-PV kernel line(s) since boot, {snap['count_15m']} in the last 15 min")
+                break
+            time.sleep(30)      # the tail ended (journal rotated, or journalctl died): resume
 
 
 _watch = {"loaded": None, "gpu": {}, "gpus_seen": None, "backend": None}
@@ -2316,8 +2442,11 @@ def watch_gpus(gpus):
     seen = _watch["gpus_seen"]
     have = bool(gpus)
     if seen is not None and seen and not have:
-        emit_event("gpu.unavailable", "nvidia-smi returned no GPU", severity="critical",
-                   entity_type="gpu", source="nvidia-smi")
+        age = _smi.latest()[1] if _smi is not None else None
+        emit_event("gpu.unavailable",
+                   (f"no nvidia-smi sample for {age:.0f} s: the host GPU driver is not answering the guest"
+                    if age is not None else "nvidia-smi has produced no sample"),
+                   severity="critical", entity_type="gpu", source="nvidia-smi")
     elif seen is not None and not seen and have:
         emit_event("gpu.recovered", f"nvidia-smi reports {len(gpus)} GPU(s) again", entity_type="gpu",
                    source="nvidia-smi")
@@ -2384,6 +2513,10 @@ def gpu_sampler():
             _watch["backend"] = ok
         except Exception as e:
             print(f"[watch] {e!r}", file=sys.stderr)
+        try:
+            pv_tick()
+        except Exception as e:
+            print(f"[watch] gpu-pv: {e!r}", file=sys.stderr)
         try:
             gpus = get_gpu()
             watch_gpus(gpus)
@@ -2948,6 +3081,7 @@ def dash_data():
         "pull": dict(_pull_state),
         "notes": dict(_notes),
         "gpu_history": gpu_history_snapshot(),
+        "gpu_pv": cached("gpu_pv", 2, gpu_pv_snapshot),
         "gateway": {
             "port": LISTEN_PORT, "upstream": UPSTREAM,
             "backends": backends_status(),
@@ -3017,9 +3151,11 @@ def health_report():
         for pl in (cached("placements", 5, lambda: tel().placements()) or {}).values():
             if pl.get("model") in warm and pl.get("model") in loaded_now:
                 warm_gpus |= {int(i) for i, v in (pl.get("gpus") or {}).items() if (v.get("model_mib") or 0) > 0}
+    pv = cached("gpu_pv", 2, gpu_pv_snapshot)
     rep = health.health(range_stats("15m"), gpus, inflight_snapshot(), summ,
-                        backend_ok=backend_ok(), stats1h=range_stats("1h"), kept_warm_gpus=warm_gpus)
+                        backend_ok=backend_ok(), stats1h=range_stats("1h"), kept_warm_gpus=warm_gpus, pv=pv)
     rep["kept_warm"] = sorted(warm)
+    rep["gpu_pv"] = pv
     rep["gpu_summary15"] = summ
     return rep
 
@@ -3077,6 +3213,7 @@ def gpu_console(name, since, until, step):
         sm["tokens_per_wh"] = round(gi["tout"] / sm["energy_wh"], 1) if (gi and sm.get("energy_wh")) else None
     return {"range": name, "since": since, "until": until, "step": step,
             "series": series, "summary": summary, "insights": insights,
+            "pv_series": tel().pv_series(since, until, step), "pv_summary": tel().pv_summary(since, until),
             "per_gpu": {str(k): v for k, v in gpus.items()},
             "unavailable": {"process_mapping": "WSL2 hides process names and per-process memory from nvidia-smi",
                             "kv_cache_usage": "Ollama exposes the KV cache allocation at load, not its use"}}
@@ -4202,6 +4339,8 @@ def main():
     seed_calibration()
     emit_event("gateway.started", f"gateway started on :{LISTEN_PORT} (pid {os.getpid()})",
                meta={"port": LISTEN_PORT, "upstream": UPSTREAM})
+    start_gpu_streams()
+    threading.Thread(target=dxg_follower, daemon=True).start()
     threading.Thread(target=gpu_sampler, daemon=True).start()
     threading.Thread(target=watchdog, daemon=True).start()
     for _unit in OLLAMA_UNITS:

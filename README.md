@@ -150,6 +150,44 @@ the end of the prompt** (the same prompt again with `n_predict: 0`, then save) r
 reads 20 tokens in 1.1 s. To run the bundled runner outside Ollama it needs
 `GGML_BACKEND_PATH=<lib>/cuda_v13/libggml-cuda.so`, else it loads on the CPU without an error.
 
+## The host GPU link (2026-10-05, after the host froze)
+
+Under WSL2 every CUDA call and every nvidia-smi query crosses the GPU
+paravirtualization bridge (guest dxgkrnl → vmbus → host dxgkrnl → the NVIDIA
+driver). That host-side state degrades with host uptime
+([microsoft/WSL#41701](https://github.com/microsoft/WSL/issues/41701)); on
+2026-10-05 the Windows host froze after 4.5 h of the guest kernel saying so
+(`misc dxg: ... wait_for_completion failed`, nvidia-smi late, then absent).
+The gateway had made it worse: two nvidia-smi processes every 5 s with a 6 s
+timeout, the late ones killed — 941 aborted calls in the worst hour, each one
+an orphan packet on the host side.
+
+- `gpupv.py`: ONE `nvidia-smi -l 5` stream and one `dmon` stream, read as they
+  print; nothing is killed for being late (5 min of total silence restarts the
+  process, as the event `gpu.sampler_restarted`). The kernel journal is followed
+  for `misc dxg` lines and dxgkrnl WARNING traces. `pv_state()` turns dxg
+  errors/min over 15 min, sample lateness and age, and WARNING count into a
+  verdict with its numbers.
+- Where it shows: health rules `gpu_pv_errors` / `gpu_pv_latency` /
+  `gpu_pv_stale` / `gpu_pv_warning` (Overview attention panel, with the
+  recommendation); the GPUs page tile "Host GPU link" and the section with the
+  per-bucket chart; events `gpu.pv_degraded` / `gpu.pv_recovered`; the per-minute
+  table `pv_samples` (`/_dash/gpu` → `pv_series`, `pv_summary`) so a driver or
+  WSL update can be judged over 48 h of uptime; `/_dash/data` → `gpu_pv`.
+- The reset: `contrib/windows/gpu-pv-reset.ps1`, registered by
+  `contrib/windows/register-gpu-pv-reset.ps1` as the elevated on-demand task
+  "agent-ci GPU-PV reset" (`wsl --shutdown`, `pnputil /restart-device` on every
+  started NVIDIA GPU, restart the distro). agent-ci's watchdog starts it with
+  `schtasks /run` when the health names a `gpu_pv_*` rule and nothing is running
+  (it stops the loop at the task boundary first). A dry run logs every step
+  without touching anything: create `%USERPROFILE%\gpu-pv-reset.dryrun`.
+- Ollama headroom (`contrib/ollama-gpu-headroom.conf`): `OLLAMA_GPU_OVERHEAD`
+  = 1 GiB per card, so no load plans into the last GiB where WDDM starts paging
+  VRAM to system memory (the edge the upstream crash reports describe). Same
+  models, same windows: the 27b at 262144 still places 66/66 layers on GPU.
+
+Analysis and the update experiment: `~/agent-ci/docs/research/2026-10-05-gpu-pv-freeze.md`.
+
 ## Config
 All knobs are at the top of `gateway.py`: `CTX_BUCKETS`, `CTX_CAP`,
 `MODEL_ALIASES`, `FALLBACK_CHAIN`, timeouts, and the `ENABLE_COMPLEXITY_ROUTING`

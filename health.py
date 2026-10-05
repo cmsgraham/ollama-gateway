@@ -66,7 +66,8 @@ def _finding(rule, severity, message, page, **numbers):
             "numbers": numbers}
 
 
-def health(stats15, gpus, inflight, gpu_summary15, backend_ok=True, stats1h=None, kept_warm_gpus=()):
+def health(stats15, gpus, inflight, gpu_summary15, backend_ok=True, stats1h=None, kept_warm_gpus=(),
+           pv=None):
     """{state, reasons[]} for the global header and the attention panel.
 
     stats15 / stats1h: telemetry.Store.stats() over the last 15 min / 1 h.
@@ -164,6 +165,10 @@ def health(stats15, gpus, inflight, gpu_summary15, backend_ok=True, stats1h=None
             reasons.append(_finding("empty_replies", "warning",
                                     f"{share:.0%} of replies in the last hour carried no answer",
                                     "overview", empty=req1h["empty"], total=req1h["total"]))
+    # the host GPU link (gpupv.pv_state): verdicts with their numbers, passed through
+    # so the attention panel names the rate and the GPU page shows the chart
+    for r in (pv or {}).get("reasons") or []:
+        reasons.append(_finding(r["rule"], r["severity"], r["message"], "gpus", **(r.get("numbers") or {})))
     sev = {"critical": 2, "warning": 1}
     worst = max((sev[r["severity"]] for r in reasons), default=0)
     state = ("healthy", "degraded", "critical")[worst]
@@ -278,6 +283,10 @@ def recommendations(findings):
             rule = f.get("rule")
             if rule == "idle_allocation":
                 rec = "unload the idle model or lower its keep-alive so the VRAM serves something"
+            elif rule in ("gpu_pv_errors", "gpu_pv_latency", "gpu_pv_stale", "gpu_pv_warning"):
+                rec = ("the degradation lives in the host GPU driver and survives wsl --shutdown; at the next "
+                       "task boundary run the host GPU reset (wsl --shutdown, pnputil /restart-device on both "
+                       "GPUs, restart the distro) — microsoft/WSL#41701; the 2026-10-05 freeze followed 4.5 h of this")
             elif rule == "capped_turns":
                 rec = "raise the output cap for this client or ask it for shorter turns; each capped reply is a truncated answer"
             elif rule == "empty_replies":

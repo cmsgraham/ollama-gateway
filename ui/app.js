@@ -391,6 +391,7 @@ function gpuRender(){
     return `<div class="gpucard${PQ.g===String(i)?' hilite':''}" id="gpu-${i}"><div class="gpuh"><b>GPU ${i}</b> ${badge(x.state)} <span class="dim">${esc((x.name||'').replace('NVIDIA GeForce ',''))}</span>
         <span class="faint">${s.samples?`${nf(s.samples)} samples · active ${Math.round((s.active_ratio||0)*100)}% · idle-allocated ${Math.round((s.idle_alloc_ratio||0)*100)}% of ${esc(rangeLabel())}`:''}</span></div>
       <div class="gpugrid"><div>${facts}<div style="margin-top:10px">${models}</div></div><div>${tr}</div></div></div>`;}).join('');
+  pvRender(d.gpu_pv,G);
   $('geff').innerHTML=table([
     {h:'GPU',f:s=>linkGpu(s.gpu)},{h:'Samples',num:1,dim:1,f:s=>nf(s.samples)},
     {h:'Active time',num:1,f:s=>s.active_ratio!=null?Math.round(s.active_ratio*100)+'%':'—'},
@@ -1787,6 +1788,8 @@ activity:{title:'Activity',
 gpus:{title:'GPUs',
  skel:()=>`<div class="tiles" id="gtiles"></div>
    <div id="ginsights"></div>
+   <div class="sec"><h3>Host GPU link (GPU-PV) <span class="cnt" id="gpvrng"></span></h3><div id="gpv"></div>
+     <div class="note">Under WSL2 every CUDA call and every nvidia-smi query crosses the GPU paravirtualization bridge to the Windows driver. The kernel logs each failed crossing as a <span class="mono">misc dxg</span> line; the gateway counts them from the kernel journal and measures how late its streamed nvidia-smi samples arrive. Both rise for hours before the host driver stops answering (the 2026-10-05 freeze). The state lives in the host driver and survives <span class="mono">wsl --shutdown</span>; a GPU device restart or a reboot clears it (microsoft/WSL#41701).</div></div>
    <div id="gcards"></div>
    <div class="sec"><h3>Efficiency <span class="cnt" id="grng"></span></h3><div id="geff"></div>
      <div class="note">Active-time ratio = samples with compute ≥ 5% over all samples in the range. Idle-allocated = samples with compute &lt; 5% while more than 30% of VRAM was held. VRAM-hours = average VRAM held × hours. GPU-seconds per request = generation seconds attributed to this card ÷ completed requests of the models placed on it (a split model charges both cards). Energy = average draw × hours.</div></div>
@@ -1802,7 +1805,8 @@ gpus:{title:'GPUs',
      kpi({label:'VRAM',value:`${gib(vramUsed)}<span class="u">/ ${gib(vramTot)} GiB</span>`,sub:`${pctf(vramUsed,vramTot)} allocated`})+
      kpi({label:'Compute',value:Math.round(gpus.reduce((a,x)=>a+(x.util||0),0)/gpus.length),unit:'% avg',sub:gpus.map(x=>`${x.index}: ${x.util==null?'—':x.util+'%'}`).join(' · ')})+
      kpi({label:'Power',value:Math.round(gpus.reduce((a,x)=>a+(x.power||0),0)),unit:'W',sub:`limit ${Math.round(gpus.reduce((a,x)=>a+(x.plimit||0),0))} W`})+
-     kpi({label:'Hottest',value:Math.max(...gpus.map(x=>x.temp||0)),unit:'°C',state:Math.max(...gpus.map(x=>x.temp||0))>=88?'critical':Math.max(...gpus.map(x=>x.temp||0))>=80?'degraded':'',sub:`warn ${80}° · critical ${88}°`});
+     kpi({label:'Hottest',value:Math.max(...gpus.map(x=>x.temp||0)),unit:'°C',state:Math.max(...gpus.map(x=>x.temp||0))>=88?'critical':Math.max(...gpus.map(x=>x.temp||0))>=80?'degraded':'',sub:`warn ${80}° · critical ${88}°`})+
+     pvTile(d.gpu_pv);
    if(!_gpuSig||_gpuSig!==rangeName()+'|'+Math.floor(Date.now()/10000)){_gpuSig=rangeName()+'|'+Math.floor(Date.now()/10000);gpuFetch();}
    else gpuRender();
  }},
@@ -2227,3 +2231,34 @@ setInterval(()=>{ if(page==='agentci') acMxTick(); }, 1000);
 
 /* chat link: Open WebUI on the same host */
 (function(){var a=document.getElementById("chatlink");if(a){a.href=location.protocol+"//"+location.hostname+":8080/";}})();
+
+
+/* ---------- host GPU link (GPU-PV): tile + section on the GPUs page ---------- */
+function pvTile(pv){
+  if(!pv)return kpi({label:'Host GPU link',value:null,sub:'no kernel journal'});
+  const st=pv.state==='ok'?'healthy':pv.state;
+  const r=pv.dxg||{};
+  return kpi({label:'Host GPU link',value:(r.per_min_15m==null?'—':r.per_min_15m.toFixed(1)),unit:'dxg err/min',state:pv.state==='ok'?'':st,
+    sub:`${badge(st)} ${nf(r.since_boot||0)} since boot · nvidia-smi ${pv.smi_latency_s==null?'—':pv.smi_latency_s.toFixed(1)+' s late'}${pv.smi_age_s!=null&&pv.smi_age_s>=30?` · last sample ${Math.round(pv.smi_age_s)} s ago`:''}`,
+    title:'misc dxg kernel lines per minute over 15 min (warn ≥ '+(pv.thresholds?pv.thresholds.warn_per_min:2)+', critical ≥ '+(pv.thresholds?pv.thresholds.crit_per_min:20)+')',onclick:"document.getElementById('gpv').scrollIntoView({behavior:'smooth'})"});}
+function pvRender(pv,G){
+  const el=$('gpv');if(!el)return;
+  $('gpvrng').textContent=rangeLabel();
+  if(!pv){el.innerHTML=emptyState('the gateway is not following the kernel journal');return;}
+  const ser=(G&&G.pv_series)||[],summ=(G&&G.pv_summary)||{};
+  const wide=(G&&G.step||60)>=3600;const ft=t=>wide?dayhh(t):hhmm(t);
+  const r=pv.dxg||{},kinds=r.kinds_24h||{};
+  const facts=metricRows([
+    {k:'state now',v:badge(pv.state==='ok'?'healthy':pv.state)},
+    {k:'dxg errors / min',v:r.per_min_15m==null?'—':r.per_min_15m.toFixed(1),u:` over 15 min · ${r.per_min_60m==null?'—':r.per_min_60m.toFixed(1)} over 60 min`,cls:pv.state==='critical'?'bad':pv.state==='degraded'?'warn':''},
+    {k:'since boot',v:nf(r.since_boot||0),u:pv.boot_at?` · up ${fmtDurS(Date.now()/1000-pv.boot_at)}`:'',title:'the upstream report measured the degradation growing with HOST uptime; the guest count restarts with the VM'},
+    {k:'kernel WARNINGs',v:nf(r.warnings_15m||0),u:' in 15 min',cls:(r.warnings_15m||0)>0?'bad':'',title:'a dxgkrnl WARNING trace is the guest driver hitting a bug path'},
+    {k:'nvidia-smi lateness',v:pv.smi_latency_s==null?'—':pv.smi_latency_s.toFixed(1),u:` s median · worst ${pv.smi_worst_latency_s==null?'—':pv.smi_worst_latency_s.toFixed(1)} s`,cls:(pv.smi_latency_s||0)>=5?'warn':''},
+    {k:'last sample',v:pv.smi_age_s==null?'none yet':Math.round(pv.smi_age_s),u:pv.smi_age_s==null?'':' s ago',cls:(pv.smi_age_s||0)>=60?'bad':''},
+    {k:'sampler restarts',v:nf(pv.smi_restarts||0),title:'the only time the gateway ends an nvidia-smi process: after 5 min of total silence'},
+    {k:'kinds (24 h)',v:Object.keys(kinds).length?Object.entries(kinds).sort((a,b)=>b[1]-a[1]).map(([k,v])=>`${k} ${nf(v)}`).join(' · '):'none',title:'timeout = a wait on the host ended by a signal; orphan = the host answered after the waiter was gone; nvml = an aborted nvidia-smi query; alloc = an allocation the host refused'}]);
+  const cols=ser.map(b=>({v:b.dxg||0,lab:ft(b.t),title:ft(b.t),rows:[[nf(b.dxg||0),'dxg lines'],[nf(b.warn||0),'kernel WARNINGs'],[b.smi_latency==null?'—':b.smi_latency.toFixed(1)+' s','worst nvidia-smi lateness']]}));
+  const chart=cols.length?bars(cols,{id:'pvbars',title:`dxg kernel lines per bucket · ${nf(summ.dxg||0)} in ${escC(rangeLabel())}${(summ.warn||0)?` · ${nf(summ.warn)} WARNING${summ.warn>1?'s':''}`:''}${(summ.critical_min||0)?` · ${nf(summ.critical_min)} min critical`:(summ.degraded_min||0)?` · ${nf(summ.degraded_min)} min degraded`:''}`,height:72,fmt:nf}):emptyState('no link samples in this range yet (one per minute while the gateway runs)');
+  const reasons=(pv.reasons||[]).map(x=>`<div class="insight"><span>${sevBadge(x.severity)}</span><span>${esc(x.message)}</span><span class="mono faint">${esc(Object.entries(x.numbers||{}).map(([k,v])=>k+'='+v).join(' '))}</span></div>`).join('');
+  el.innerHTML=`<div class="gpugrid"><div>${facts}</div><div>${chart}</div></div>${reasons?`<div class="attn st-${pv.state==='critical'?'bad':'warn'}" style="margin-top:10px">${reasons}</div>`:''}`;}
+function fmtDurS(s){s=Math.max(0,Math.round(s));const d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.floor(s%3600/60);return d?`${d} d ${h} h`:h?`${h} h ${m} min`:`${m} min`;}

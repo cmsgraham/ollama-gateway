@@ -51,6 +51,9 @@ CREATE TABLE IF NOT EXISTS placements(
   ts REAL NOT NULL, model TEXT, digest TEXT NOT NULL, gpu INTEGER NOT NULL,
   model_mib REAL, kv_mib REAL, compute_mib REAL);
 CREATE INDEX IF NOT EXISTS placements_model ON placements(model, ts);
+
+CREATE TABLE IF NOT EXISTS pv_samples(
+  t INTEGER PRIMARY KEY, dxg INTEGER, warn INTEGER, smi_age REAL, smi_latency REAL, state TEXT);
 """
 
 RANGES = {"15m": 900, "1h": 3600, "6h": 21600, "24h": 86400, "7d": 604800}
@@ -501,6 +504,38 @@ class Store:
             self._db.commit()
         self._maybe_prune()
 
+    # ------------------------------------------------------------ GPU-PV link
+    def add_pv_sample(self, t, dxg, warn, smi_age, smi_latency, state):
+        """One minute of the host GPU link (GW-GPU-033): dxg kernel lines, dxgkrnl
+        WARNING traces, nvidia-smi sample age and median lateness, the verdict."""
+        with self._lock:
+            self._db.execute(
+                "INSERT OR REPLACE INTO pv_samples(t,dxg,warn,smi_age,smi_latency,state) VALUES(?,?,?,?,?,?)",
+                (int(t), int(dxg or 0), int(warn or 0), smi_age, smi_latency, state))
+            self._db.commit()
+        self._maybe_prune()
+
+    def pv_series(self, since, until=None, step=60):
+        """Buckets of `step` seconds: dxg lines and warnings summed, the worst
+        sample age and lateness, oldest first."""
+        until = until or time.time()
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT (t / ?) * ? AS t, SUM(dxg) dxg, SUM(warn) warn, MAX(smi_age) smi_age, "
+                "MAX(smi_latency) smi_latency, COUNT(*) n FROM pv_samples WHERE t >= ? AND t < ? "
+                "GROUP BY 1 ORDER BY 1", (int(step), int(step), int(since), int(until))).fetchall()
+        return [dict(r) for r in rows]
+
+    def pv_summary(self, since, until=None):
+        until = until or time.time()
+        with self._lock:
+            r = self._db.execute(
+                "SELECT COALESCE(SUM(dxg),0) dxg, COALESCE(SUM(warn),0) warn, MAX(smi_age) smi_age, "
+                "MAX(smi_latency) smi_latency, COUNT(*) minutes, "
+                "COALESCE(SUM(state='degraded'),0) degraded_min, COALESCE(SUM(state='critical'),0) critical_min "
+                "FROM pv_samples WHERE t >= ? AND t < ?", (int(since), int(until))).fetchone()
+        return dict(r) if r else {}
+
     def gpu_series(self, since, until=None, step=60):
         """Per GPU: averaged buckets of `step` seconds (max for memory, so a
         short spike is not smoothed away), oldest first."""
@@ -718,6 +753,7 @@ class Store:
         self._last_prune = now
         with self._lock:
             self._db.execute("DELETE FROM gpu_samples WHERE t < ?", (int(now - GPU_KEEP_SECONDS),))
+            self._db.execute("DELETE FROM pv_samples WHERE t < ?", (int(now - GPU_KEEP_SECONDS),))
             self._db.execute("DELETE FROM requests WHERE ts < ?", (now - REQUEST_KEEP_SECONDS,))
             self._db.execute("DELETE FROM events WHERE ts < ?", (now - EVENT_KEEP_SECONDS,))
             self._db.commit()
