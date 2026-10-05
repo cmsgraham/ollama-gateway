@@ -367,7 +367,12 @@ AGENTIC_CTX = 262144
 # ~60 tok/s, so every big Cline turn dies on the stall watchdog ("empty response" loop
 # observed 2026-08-31). A smaller pinned window keeps the KV cache affordable and the
 # model fast; fallback models keep their own entry or the default.
-AGENTIC_CTX_BY_MODEL = {}   # pooled 48GB (both 3090s): every model runs at full AGENTIC_CTX. Was {qwen3-coder:30b:163840} only because single-GPU could not fit 35GB; reverted 2026-09-29.
+AGENTIC_CTX_BY_MODEL = {    # pooled 48GB (both 3090s): a model runs at full AGENTIC_CTX unless it cannot fit
+    # qwen3.8:27b (65 layers x 4 kv heads x 256 dims): KV at 262144 is 32.5 GiB on top of 16.5 GiB of
+    # weights = 49 GiB, more than the two cards hold -> CPU spill and ~60 tok/s prefill. 163840 is the
+    # largest window that fits (20.3 + 16.5 = 36.8 GiB, like the 30b at full). agent-ci builder since 2026-10-05.
+    "qwen3.8:27b": 163840,
+}
                                                      # = the stall death-loop. For a safe 262k
                                                      # halve the KV first: OLLAMA_KV_CACHE_TYPE=q4_0
 
@@ -1629,6 +1634,35 @@ _INSTALL_NAMED = re.compile(
     r"npm\s+(install|i|add)|pnpm\s+add|yarn\s+add|cargo\s+add|go\s+get|apt(-get)?\s+install|brew\s+install)\s+(?P<rest>[^;&|]*)")
 _INSTALL_DECLARED = re.compile(r"(^|\s)(-r\s|-e\s|--requirement|-\-editable|\.\s*$|\./|requirements|pyproject)")
 _PY_DEP_FILES = ("requirements.txt", "requirements-dev.txt", "requirements/base.txt", "pyproject.toml", "setup.py", "Pipfile")
+# a worktree with its own interpreter is exercised through it. fxplat TASK-2.4 (2026-10-05): the builder
+# ran the system `python`, which imported the package from ANOTHER task's worktree, then tried to pip
+# install into the system, gave up on testing and declared the task done. Bare python/pytest/pip/ruff
+# at a command position are refused when <workspace>/.venv/bin/python exists; `.venv/bin/python -m x`,
+# `uv run x`, `python -m venv` and a command that activates the venv first are all fine.
+_BARE_INTERP = re.compile(r"(^|[\s;&|(])(?P<exe>python[0-9.]*|pytest|pip[0-9.]*|ruff|mypy|coverage)(?=\s|$)")
+_INTERP_OK_BEFORE = ("-m", "uv", "run", "exec", "which", "command -v", "type", "poetry")
+
+
+def _system_interpreter_use(cmd, ws):
+    """The bare interpreter/tool a command would run from PATH while the workspace has a venv, or None."""
+    if not ws:
+        return None
+    try:
+        if not os.path.exists(os.path.join(ws, ".venv", "bin", "python")):
+            return None
+    except OSError:
+        return None
+    if ".venv/bin/activate" in cmd:
+        return None
+    for m in _BARE_INTERP.finditer(cmd):
+        before = cmd[:m.start()].rstrip()
+        if before.endswith(_INTERP_OK_BEFORE):
+            continue
+        after = cmd[m.end():].lstrip()
+        if m.group("exe").startswith("python") and after.startswith("-m venv"):
+            continue
+        return m.group("exe")
+    return None
 _NODE_DEP_FILES = ("package.json",)
 
 
@@ -1769,6 +1803,11 @@ def evaluate_action(policy, name, args):
                     return (f"'{cmd[:80]}' installs {', '.join(stray)}, not declared by the task "
                             f"(allowed: {', '.join(sorted(allowed))}); {_install_advice(cmd, stray, ws)}")
                 return f"'{cmd[:80]}' installs an undeclared package; {_install_advice(cmd, pkgs, ws)}"
+        exe = _system_interpreter_use(cmd, ws)
+        if exe:
+            return (f"'{cmd[:80]}' runs the system {exe}, but this worktree has its own interpreter: use "
+                    f".venv/bin/python (`.venv/bin/python -m pytest ...`, `.venv/bin/python -m pip ...`, "
+                    f"`.venv/bin/ruff ...`) so the code under test is THIS worktree's")
         mutating = bool(_MUTATING.search(cmd))
         if mutating:
             for p in protected:

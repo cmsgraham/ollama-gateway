@@ -197,3 +197,45 @@ def test_policy_store_and_snapshot(gw):
     snap = gw.policy_snapshot()
     assert snap["active"]["task"] == "TASK-1" and isinstance(snap["events"], list)
     gw.set_policy(None)
+
+
+# ---------------------------------------------------------------- interpreter rule
+
+def _venv_ws(tmp_path):
+    ws = tmp_path / "wt"
+    (ws / ".venv" / "bin").mkdir(parents=True)
+    (ws / ".venv" / "bin" / "python").write_text("")
+    return str(ws)
+
+
+@pytest.mark.parametrize("cmd", [
+    "cd {ws} && python -m pytest tests -q",
+    "pytest tests/test_x.py",
+    "pip install -r requirements-dev.txt",
+    "ruff check src",
+    "cd {ws} && python3 -c 'import fxplat'",
+])
+def test_bare_interpreter_is_refused_when_the_worktree_has_a_venv(gw, tmp_path, cmd):
+    ws = _venv_ws(tmp_path)
+    r = gw.evaluate_action({"workspace": ws}, "terminal", {"command": cmd.format(ws=ws)})
+    assert r and "own interpreter" in r and ".venv/bin/python" in r
+
+
+@pytest.mark.parametrize("cmd", [
+    ".venv/bin/python -m pytest tests -q",
+    "cd {ws} && .venv/bin/python -m pip install -r requirements-dev.txt",
+    ".venv/bin/ruff check src tests",
+    "uv run pytest",
+    "python3 -m venv .venv",
+    "source .venv/bin/activate && python -m pytest",
+    "which python",
+    "ls tests",
+])
+def test_venv_and_tool_runner_commands_are_allowed(gw, tmp_path, cmd):
+    ws = _venv_ws(tmp_path)
+    assert gw.evaluate_action({"workspace": ws}, "terminal", {"command": cmd.format(ws=ws)}) is None
+
+
+def test_no_venv_means_no_interpreter_rule(gw, tmp_path):
+    ws = str(tmp_path / "plain"); os.makedirs(ws)
+    assert gw.evaluate_action({"workspace": ws}, "terminal", {"command": "python -m pytest"}) is None
