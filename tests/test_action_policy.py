@@ -239,3 +239,19 @@ def test_venv_and_tool_runner_commands_are_allowed(gw, tmp_path, cmd):
 def test_no_venv_means_no_interpreter_rule(gw, tmp_path):
     ws = str(tmp_path / "plain"); os.makedirs(ws)
     assert gw.evaluate_action({"workspace": ws}, "terminal", {"command": "python -m pytest"}) is None
+
+
+# ---------------------------------------------------------------- heredocs (2026-10-06)
+def test_a_protected_path_read_inside_a_heredoc_body_is_not_a_write(gw):
+    # fxplat TASK-2.14: a smoke script written to /tmp imports a protected helper
+    cmd = ("cat > /tmp/smoke.py <<'EOF'\nimport importlib.util\n"
+           "s = importlib.util.spec_from_file_location('m', 'tasks/helper.py')\nEOF\n"
+           ".venv/bin/python /tmp/smoke.py")
+    assert ev(gw, "terminal", command=cmd) is None
+
+
+def test_a_heredoc_whose_target_is_protected_is_still_refused(gw):
+    r = ev(gw, "terminal", command="cat > tasks/TASK-1.yaml <<EOF\nid: x\nEOF")
+    assert r and "protected" in r
+    r = ev(gw, "terminal", command="cat <<'EOF' > config.yaml\na: 1\nEOF")
+    assert r and "protected" in r

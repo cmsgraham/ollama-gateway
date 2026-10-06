@@ -1616,6 +1616,27 @@ _MUTATING = re.compile(
     r"(^|[\s;&|(`])(rm|rmdir|mv|cp|sed\s+-i|tee|truncate|dd|chmod|chown|ln|touch|mkdir|patch|"
     r"git\s+(checkout|reset|clean|restore|rm|mv|stash|rebase|push|commit|apply|filter-branch)|"
     r"perl\s+-[pi]|>>?)(?=[\s;&|)]|$)")
+_HEREDOC = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
+
+
+def _strip_heredoc_bodies(cmd: str) -> str:
+    """`cmd` with every heredoc body removed (the opening line and the terminator kept)."""
+    lines = cmd.split("\n")
+    out, i = [], 0
+    while i < len(lines):
+        line = lines[i]
+        out.append(line)
+        tags = [m.group(2) for m in _HEREDOC.finditer(line)]
+        i += 1
+        for tag in tags:
+            while i < len(lines) and lines[i].strip() != tag:
+                i += 1
+            if i < len(lines):
+                out.append(lines[i])
+                i += 1
+    return "\n".join(out)
+
+
 _FORBIDDEN = [
     (re.compile(r"(^|[\s;&|(])sudo\s"), "sudo is never available to a builder"),
     (re.compile(r"(^|[\s;&|(])git\s+push\b"), "git push is not a builder action (the supervisor merges)"),
@@ -1806,6 +1827,12 @@ def evaluate_action(policy, name, args):
             return (f"'{cmd[:80]}' runs the system {exe}, but this worktree has its own interpreter: use "
                     f".venv/bin/python (`.venv/bin/python -m pytest ...`, `.venv/bin/python -m pip ...`, "
                     f"`.venv/bin/ruff ...`) so the code under test is THIS worktree's")
+        # a heredoc's BODY is data (the text of a script being written), not shell: a
+        # protected path read inside it is not a write. Only the redirect target, which
+        # sits outside the body, can be one (fxplat TASK-2.14, 2026-10-06: `cat >
+        # /tmp/smoke.py <<'EOF'` loading tests/leakage/_market.py was refused 3 times
+        # and the attempt ended before its test file was written).
+        cmd = _strip_heredoc_bodies(cmd)
         mutating = bool(_MUTATING.search(cmd))
         if mutating:
             for p in protected:
