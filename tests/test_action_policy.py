@@ -255,3 +255,44 @@ def test_a_heredoc_whose_target_is_protected_is_still_refused(gw):
     assert r and "protected" in r
     r = ev(gw, "terminal", command="cat <<'EOF' > config.yaml\na: 1\nEOF")
     assert r and "protected" in r
+
+
+# --- an exact owned file is the task's declared exception inside a protected dir ---------
+# (fxplat TASK-3.112, 2026-10-16: tests/pipeline/test_run_criteria_b5.py was owned under a
+# protected tests/pipeline/; every edit the spec required was refused)
+
+def _exc_policy():
+    return policy(owned_paths=["src/fxplat/publish/verdict.py", "tests/pipeline/test_b5.py"],
+                  protected_paths=["tests/pipeline/", "src/fxplat/publish/schema.py"])
+
+
+def test_editor_may_change_exact_owned_file_in_protected_dir(gw):
+    args = {"command": "str_replace", "path": f"{WS}/tests/pipeline/test_b5.py"}
+    assert gw.evaluate_action(_exc_policy(), "file_editor", args) is None
+
+
+def test_editor_still_refuses_other_files_in_protected_dir(gw):
+    args = {"command": "str_replace", "path": f"{WS}/tests/pipeline/test_other.py"}
+    assert "is protected" in gw.evaluate_action(_exc_policy(), "file_editor", args)
+
+
+def test_editor_refuses_exactly_protected_file_even_if_owned(gw):
+    pol = _exc_policy()
+    pol["owned_paths"].append("src/fxplat/publish/schema.py")
+    args = {"command": "str_replace", "path": f"{WS}/src/fxplat/publish/schema.py"}
+    assert "is protected" in gw.evaluate_action(pol, "file_editor", args)
+
+
+def test_owned_directory_does_not_open_protected_dir(gw):
+    pol = policy(owned_paths=["tests/pipeline/"], protected_paths=["tests/pipeline/"])
+    args = {"command": "create", "path": f"{WS}/tests/pipeline/test_new.py"}
+    assert "is protected" in gw.evaluate_action(pol, "file_editor", args)
+
+
+def test_terminal_write_to_owned_exception_allowed_others_refused(gw):
+    ok = "sed -i 's/a/b/' tests/pipeline/test_b5.py"
+    assert gw.evaluate_action(_exc_policy(), "terminal", {"command": ok}) is None
+    bad = "sed -i 's/a/b/' tests/pipeline/test_b5.py tests/pipeline/test_other.py"
+    assert "protected" in gw.evaluate_action(_exc_policy(), "terminal", {"command": bad})
+    whole = "rm -rf tests/pipeline"
+    assert "protected" in gw.evaluate_action(_exc_policy(), "terminal", {"command": whole})

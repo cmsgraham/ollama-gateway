@@ -1776,6 +1776,19 @@ def _rel_under_any(rel, paths):
     return None
 
 
+def _owned_files(owned):
+    """Exact files a task owns. One named inside a protected directory is the task's declared
+    exception (agent-ci protected_violations, fxplat TASK-3.112 2026-10-16); an owned
+    directory never opens a protected one."""
+    return {(o or "").strip() for o in owned or [] if o and not str(o).endswith("/")}
+
+
+def _only_owned_under(cmd, protected_dir, owned_files):
+    """True when every mention of protected_dir in cmd is one of the task's owned files."""
+    hits = re.findall(r"(?:^|[\s/'\"=])(?:\./)?(" + re.escape(protected_dir) + r"(?:/[\w.@-]+)*)", cmd)
+    return bool(hits) and all(h in owned_files and h != protected_dir for h in hits)
+
+
 def evaluate_action(policy, name, args):
     """A refusal reason for one proposed tool call, or None when it may run."""
     args = args if isinstance(args, dict) else {}
@@ -1793,6 +1806,8 @@ def evaluate_action(policy, name, args):
             return f"{cmd} on {path} is outside the task workspace {ws}; all work stays inside it"
         rel = os.path.relpath(path, ws) if ws else path
         hit = _rel_under_any(rel, protected)
+        if hit and hit != rel and rel in _owned_files(owned):
+            hit = None                                    # the task's declared exception
         if hit:
             return (f"{rel} is protected ({hit}): it defines or guards the task and may not be "
                     f"changed by the attempt; say so in your report instead")
@@ -1835,9 +1850,12 @@ def evaluate_action(policy, name, args):
         cmd = _strip_heredoc_bodies(cmd)
         mutating = bool(_MUTATING.search(cmd))
         if mutating:
+            owned_files = _owned_files(owned)
             for p in protected:
                 p = (p or "").strip().rstrip("/")
                 if p and re.search(r"(^|[\s/'\"=])" + re.escape(p) + r"(/|\b)", cmd):
+                    if _only_owned_under(cmd, p, owned_files):
+                        continue                          # names only the task's declared exception(s)
                     return f"'{cmd[:80]}' modifies protected path {p}"
             if ws:
                 for ap in re.findall(r"(?<![\w.-])(/[\w./@-]+)", cmd):
@@ -2411,15 +2429,30 @@ def pv_tick():
     return pv
 
 
+def distro_boot_at():
+    """When this distro booted: the later of the VM boot and PID 1's start.
+
+    WSL distros share one VM, so /proc/uptime can be the VM's (Docker Desktop
+    started it 16 min before Ubuntu on 2026-10-05 19:24); the driver probes
+    when this distro's init starts. None when neither can be read."""
+    try:
+        with open("/proc/uptime") as f:
+            vm_boot = time.time() - float(f.read().split()[0])
+    except Exception:
+        return None
+    try:
+        with open("/proc/1/stat") as f:
+            ticks = int(f.read().rsplit(")", 1)[1].split()[19])   # field 22: starttime
+        return max(vm_boot, vm_boot + ticks / os.sysconf("SC_CLK_TCK"))
+    except Exception:
+        return vm_boot
+
+
 def dxg_follower():
     """Follow the kernel journal for the host GPU link's own account (GW-GPU-032):
     `misc dxg` lines and dxgkrnl WARNING traces. A backfill since boot gives the
     since-boot count; then a tail. Read-only, never retried in a tight loop."""
-    try:
-        with open("/proc/uptime") as f:
-            _dxg.boot_at = time.time() - float(f.read().split()[0])
-    except Exception:
-        pass
+    _dxg.boot_at = distro_boot_at()
     base = [KERNEL_JOURNAL_CMD, "-k", "-o", "short-unix"]
     for args, follow in ((["-b", "-g", "misc dxg|dxgkrnl"], False), (["-f", "-n", "0"], True)):
         while True:
