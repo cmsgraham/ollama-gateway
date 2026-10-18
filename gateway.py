@@ -24,6 +24,8 @@ Pure Python 3 stdlib — no pip, no venv.
 import os
 import re
 import json
+import fnmatch
+import shlex
 import select
 import signal
 import socket
@@ -1611,11 +1613,6 @@ _policy_lock = threading.Lock()
 _policy_events = deque(maxlen=300)
 POLICY_MAX_VETOES_DEFAULT = 2
 
-# shell tokens that change something (a protected path mentioned next to one is a write)
-_MUTATING = re.compile(
-    r"(^|[\s;&|(`])(rm|rmdir|mv|cp|sed\s+-i|tee|truncate|dd|chmod|chown|ln|touch|mkdir|patch|"
-    r"git\s+(checkout|reset|clean|restore|rm|mv|stash|rebase|push|commit|apply|filter-branch)|"
-    r"perl\s+-[pi]|>>?)(?=[\s;&|)]|$)")
 _HEREDOC = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
 
 
@@ -1655,11 +1652,99 @@ _INSTALL_DECLARED = re.compile(r"(^|\s)(-r\s|-e\s|--requirement|-\-editable|\.\s
 _PY_DEP_FILES = ("requirements.txt", "requirements-dev.txt", "requirements/base.txt", "pyproject.toml", "setup.py", "Pipfile")
 # a worktree with its own interpreter is exercised through it. fxplat TASK-2.4 (2026-10-05): the builder
 # ran the system `python`, which imported the package from ANOTHER task's worktree, then tried to pip
-# install into the system, gave up on testing and declared the task done. Bare python/pytest/pip/ruff
-# at a command position are refused when <workspace>/.venv/bin/python exists; `.venv/bin/python -m x`,
-# `uv run x`, `python -m venv` and a command that activates the venv first are all fine.
-_BARE_INTERP = re.compile(r"(^|[\s;&|(])(?P<exe>python[0-9.]*|pytest|pip[0-9.]*|ruff|mypy|coverage)(?=\s|$)")
-_INTERP_OK_BEFORE = ("-m", "uv", "run", "exec", "which", "command -v", "type", "poetry")
+# install into the system, gave up on testing and declared the task done. A bare python/pytest/pip/ruff/
+# mypy/coverage as the COMMAND WORD of a shell segment is refused when <workspace>/.venv/bin/python
+# exists; `.venv/bin/python -m x`, `uv run x`, `python -m venv`, `python --version` and a command that
+# activates the venv first are all fine.
+#
+# Every terminal rule judges a SKELETON of the command (2026-10-18 gap analysis: 97 of 126 recorded
+# refusals were still refused by the old rules, ~45 of them false): heredoc bodies are dropped and the
+# contents of quoted strings blanked (a quoted single bare path survives), so `grep -n ruff x`,
+# `echo "=== ruff ==="`, `.venv/bin/python -c "import pytest"` or a sed script `s/frame\[...` are no
+# longer read as a system ruff, a system pytest or a write to /frame.
+_BARE_EXE = re.compile(r"^(python[0-9.]*|pytest|pip[0-9.]*|ruff|mypy|coverage)$")
+# words that run the NEXT word as the command (their options skipped; `nice -n N`, `timeout N` ...)
+_CMD_PREFIX = {"time", "nice", "env", "xargs", "timeout", "nohup", "stdbuf", "command", "builtin",
+               "!", "{", "}", "if", "then", "elif", "else", "while", "until", "do"}
+_CMD_PREFIX_OPT_ARG = {"nice": {"-n"}, "xargs": {"-n", "-I", "-P", "-d", "-L", "-s", "-a"},
+                       "timeout": {"-s", "-k"}, "env": {"-u"}}
+# shell segment separators: && || |& ; | newline, a lone & (not 2>&1 / &>), $( ` ( )
+_SEGMENT_SEP = re.compile(r"&&|\|\||\|&|[;|\n]|(?<![<>])&(?!>)|\$\(|`|(?<![\w$])\(|\)")
+_BARE_TOKEN = re.compile(r"^[\w./@:+%-]*$")
+_REDIRECT = re.compile(r"(?:(?<=[\s\w])|^)(?:\d*|&)>>?\|?\s*(?!&)([^\s;&|<>()]+)")
+_SHELL_C = re.compile(r"(?:^|[\s;&|(])(?:ba|z|da)?sh\s+-[a-z]*c\s+(['\"])(.*?)(?<!\\)\1", re.S)
+_SAFE_WRITE = ("/tmp", "/dev", "/proc", "/usr", "/bin", "/etc/", "/var/", "/opt", "/mnt/wsl")
+# commands whose write targets can be read from their arguments
+_WRITERS = {"cp", "mv", "install", "rsync", "ln", "rm", "rmdir", "touch", "truncate", "mkdir", "tee",
+            "shred", "unlink", "chmod", "chown", "dd", "sed", "perl", "git"}
+# writers for which a target that CONTAINS a protected path is a hit (rm -rf tests when tests/x is protected)
+_RECURSIVE_WRITERS = {"rm", "rmdir", "shred", "chmod", "chown", "git"}
+
+
+def _blank_quotes(cmd: str) -> str:
+    """Quoted strings keep their quotes; their CONTENT is blanked unless it is a single bare word
+    or path (`"tests/x.py"` stays, `'s/a/b/'` and `"import pytest"` become spaces)."""
+    out, i, n = [], 0, len(cmd)
+    while i < n:
+        c = cmd[i]
+        if c == "\\" and i + 1 < n:
+            out.append(cmd[i:i + 2])
+            i += 2
+            continue
+        if c in "'\"":
+            j = i + 1
+            while j < n and cmd[j] != c:
+                j += 2 if (c == '"' and cmd[j] == "\\") else 1
+            body = cmd[i + 1:j]
+            keep = bool(_BARE_TOKEN.match(body)) and not re.search(r"(^|[^\w.])s/|/g?$", body)
+            out.append(c + (body if keep else " " * len(body)) + (c if j < n else ""))
+            i = j + 1
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+def _command_skeleton(cmd: str) -> str:
+    """What the shell runs, without the data it carries: heredoc bodies dropped, quoted text blanked."""
+    return _blank_quotes(_strip_heredoc_bodies(cmd))
+
+
+def _shell_segments(skel: str):
+    """[(tokens, redirect_targets)] for each simple command in a skeleton."""
+    out = []
+    for part in _SEGMENT_SEP.split(skel):
+        targets = [t for t in _REDIRECT.findall(part) if t not in ("/dev/null", "/dev/stderr", "/dev/stdout")]
+        rest = _REDIRECT.sub(" ", part)
+        try:
+            toks = shlex.split(rest, posix=True)
+        except ValueError:
+            toks = rest.split()
+        if toks or targets:
+            out.append((toks, targets))
+    return out
+
+
+def _verb_index(toks):
+    """Index of the command word in a segment's tokens (len(toks) when there is none)."""
+    i = 0
+    while i < len(toks):
+        t = toks[i]
+        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", t):
+            i += 1
+            continue
+        if t in _CMD_PREFIX:
+            opts = _CMD_PREFIX_OPT_ARG.get(t, set())
+            i += 1
+            while i < len(toks) and toks[i].startswith("-"):
+                i += 2 if toks[i] in opts else 1
+            if t == "timeout" and i < len(toks) and re.match(r"^\d", toks[i]):
+                i += 1
+            if t == "command" and i < len(toks) and toks[i - 1] == "-v":
+                return len(toks)                          # `command -v python` looks a name up
+            continue
+        return i
+    return i
 
 
 def _system_interpreter_use(cmd, ws):
@@ -1673,14 +1758,97 @@ def _system_interpreter_use(cmd, ws):
         return None
     if ".venv/bin/activate" in cmd:
         return None
-    for m in _BARE_INTERP.finditer(cmd):
-        before = cmd[:m.start()].rstrip()
-        if before.endswith(_INTERP_OK_BEFORE):
+    for toks, _ in _shell_segments(_command_skeleton(cmd)):
+        i = _verb_index(toks)
+        if i >= len(toks) or not _BARE_EXE.match(toks[i]):
             continue
-        after = cmd[m.end():].lstrip()
-        if m.group("exe").startswith("python") and after.startswith("-m venv"):
+        exe, rest = toks[i], toks[i + 1:]
+        if exe.startswith("python") and rest[:2] == ["-m", "venv"]:
             continue
-        return m.group("exe")
+        if rest and all(r in ("--version", "-V", "-VV") for r in rest):
+            continue                                      # prints a version, runs no code
+        return exe
+    return None
+
+
+def _write_targets(toks, redirects):
+    """[(path, recursive)] a segment writes, or None when it cannot tell (an unknown writer: the
+    caller falls back to the old whole-segment rule)."""
+    out = [(t, False) for t in redirects]
+    i = _verb_index(toks)
+    if i >= len(toks):
+        return out
+    v, args = toks[i].rsplit("/", 1)[-1], toks[i + 1:]
+    plain = [a for a in args if not a.startswith("-")]
+    rec = v in _RECURSIVE_WRITERS
+    if v in ("cp", "mv", "install", "rsync", "ln"):
+        if "-t" in args:
+            k = args.index("-t")
+            return out + [(a, False) for a in args[k + 1:k + 2]]
+        tgt = next((a.split("=", 1)[1] for a in args if a.startswith("--target-directory=")), None)
+        if tgt:
+            return out + [(tgt, False)]
+        return out + ([(plain[-1], False)] if len(plain) >= 2 else [])
+    if v in ("rm", "rmdir", "touch", "truncate", "mkdir", "tee", "shred", "unlink"):
+        return out + [(a, rec) for a in plain]
+    if v in ("chmod", "chown"):
+        return out + [(a, True) for a in plain[1:]]
+    if v == "dd":
+        return out + [(a[3:], False) for a in args if a.startswith("of=")]
+    if v in ("sed", "perl"):
+        if not any(a == "-i" or a.startswith("--in-place") or re.match(r"^-[a-zA-Z]*i", a) for a in args):
+            return out                                    # prints, writes nothing
+        has_e = any(a in ("-e", "-f") for a in args)
+        files, skip = [], False
+        for a in args:
+            if skip:
+                skip = False
+                continue
+            if a in ("-e", "-f"):
+                skip = True
+                continue
+            if not a.startswith("-"):
+                files.append(a)
+        return out + [(a, False) for a in (files if has_e else files[1:])]
+    if v == "git":
+        if plain and plain[0] in ("checkout", "restore", "rm", "mv", "reset", "clean", "stash", "apply"):
+            return out + [(a, True) for a in plain[1:] if a != "--"]
+        return out
+    if v == "find":
+        if any(a in ("-delete", "-exec", "-execdir", "-ok", "-okdir") for a in args):
+            return None
+        return out
+    if v == "patch":
+        return None
+    return out
+
+
+def _protected_hit(target, recursive, ws, protected, owned_files):
+    """The protected entry a write target falls under (or, for a recursive writer, contains), or None."""
+    t = target.strip().strip("'\"").strip()
+    if not t:
+        return None
+    if os.path.isabs(t):
+        if not (ws and _under(t, ws)):
+            return None
+        t = os.path.relpath(t, ws)
+    t = os.path.normpath(t)
+    if t == "." or t.startswith(".."):
+        return None
+    for p in protected:
+        p = (p or "").strip().rstrip("/")
+        if not p:
+            continue
+        if "*" in p or "?" in p:
+            if fnmatch.fnmatch(t, p) or fnmatch.fnmatch(os.path.basename(t), p):
+                return p
+            continue
+        if t == p or t.startswith(p + "/"):
+            if t != p and t in owned_files:
+                continue                                  # the task's declared exception
+            return p
+        if recursive and p.startswith(t + "/"):
+            return p                                      # deleting/resetting a dir that holds it
     return None
 _NODE_DEP_FILES = ("package.json",)
 
@@ -1802,6 +1970,8 @@ def evaluate_action(policy, name, args):
         path = _norm_path(args.get("path"), ws)
         if not path:
             return None
+        if any(d and _under(path, str(d)) for d in policy.get("tmp_dirs") or []):
+            return None                                   # the task's own TMPDIR is part of its jail
         if ws and not _under(path, ws):
             return f"{cmd} on {path} is outside the task workspace {ws}; all work stays inside it"
         rel = os.path.relpath(path, ws) if ws else path
@@ -1820,50 +1990,69 @@ def evaluate_action(policy, name, args):
         cmd = (args.get("command") or "").strip()
         if not cmd:
             return None
-        for rx, why in _FORBIDDEN:
-            if rx.search(cmd):
-                return f"'{cmd[:80]}': {why}"
-        allow = policy.get("allow_install", False)
-        if allow is not True:
-            m = _INSTALL_NAMED.search(cmd)
-            if m and not _INSTALL_DECLARED.search(m.group("rest") or ""):
-                pkgs = _named_packages(m.group("rest"))
-                # a task may declare exactly which packages an attempt may install (its spec's dependencies)
-                allowed = {str(a).strip().lower() for a in allow} if isinstance(allow, (list, tuple, set)) else set()
-                stray = [p for p in pkgs if p not in allowed]
-                if pkgs and not stray:
-                    return None
+        return _evaluate_terminal(policy, cmd, ws, protected, owned)
+    return None
+
+
+def _evaluate_terminal(policy, cmd, ws, protected, owned, depth=0):
+    skel = _command_skeleton(cmd)
+    for rx, why in _FORBIDDEN:
+        if rx.search(skel):
+            return f"'{cmd[:80]}': {why}"
+    allow = policy.get("allow_install", False)
+    if allow is not True:
+        m = _INSTALL_NAMED.search(skel)
+        if m and not _INSTALL_DECLARED.search(m.group("rest") or ""):
+            pkgs = _named_packages(m.group("rest"))
+            # a task may declare exactly which packages an attempt may install (its spec's dependencies)
+            allowed = {str(a).strip().lower() for a in allow} if isinstance(allow, (list, tuple, set)) else set()
+            stray = [p for p in pkgs if p not in allowed]
+            if not (pkgs and not stray):
                 if allowed:
                     return (f"'{cmd[:80]}' installs {', '.join(stray)}, not declared by the task "
                             f"(allowed: {', '.join(sorted(allowed))}); {_install_advice(cmd, stray, ws)}")
                 return f"'{cmd[:80]}' installs an undeclared package; {_install_advice(cmd, pkgs, ws)}"
-        exe = _system_interpreter_use(cmd, ws)
-        if exe:
-            return (f"'{cmd[:80]}' runs the system {exe}, but this worktree has its own interpreter: use "
-                    f".venv/bin/python (`.venv/bin/python -m pytest ...`, `.venv/bin/python -m pip ...`, "
-                    f"`.venv/bin/ruff ...`) so the code under test is THIS worktree's")
-        # a heredoc's BODY is data (the text of a script being written), not shell: a
-        # protected path read inside it is not a write. Only the redirect target, which
-        # sits outside the body, can be one (fxplat TASK-2.14, 2026-10-06: `cat >
-        # /tmp/smoke.py <<'EOF'` loading tests/leakage/_market.py was refused 3 times
-        # and the attempt ended before its test file was written).
-        cmd = _strip_heredoc_bodies(cmd)
-        mutating = bool(_MUTATING.search(cmd))
-        if mutating:
-            owned_files = _owned_files(owned)
+    exe = _system_interpreter_use(cmd, ws)
+    if exe:
+        return (f"'{cmd[:80]}' runs the system {exe}, but this worktree has its own interpreter: use "
+                f".venv/bin/python (`.venv/bin/python -m pytest ...`, `.venv/bin/python -m pip ...`, "
+                f"`.venv/bin/ruff ...`) so the code under test is THIS worktree's")
+    # Only what a segment WRITES can touch a protected path or leave the workspace: redirect targets,
+    # cp/mv destinations, rm/touch/tee arguments, sed -i files, git checkout paths. A path that is only
+    # READ (`cp config/x.yaml /tmp/`, `pytest tests/pipeline/...`) or that appears inside a heredoc body
+    # or a quoted script (fxplat TASK-2.14, TASK-3.65) is not a write.
+    owned_files = _owned_files(owned)
+    for toks, redirects in _shell_segments(skel):
+        targets = _write_targets(toks, redirects)
+        i = _verb_index(toks)
+        via_xargs = targets is not None and i < len(toks) and "xargs" in toks[:i] \
+            and toks[i].rsplit("/", 1)[-1] in _WRITERS
+        if targets is None or via_xargs:
+            # an unknown writer (patch, find -exec) or a writer fed its paths by xargs: the old rule,
+            # any protected path named in the segment (the whole pipeline for xargs) is a hit
+            scope = skel if via_xargs else " ".join(toks)
             for p in protected:
                 p = (p or "").strip().rstrip("/")
-                if p and re.search(r"(^|[\s/'\"=])" + re.escape(p) + r"(/|\b)", cmd):
-                    if _only_owned_under(cmd, p, owned_files):
-                        continue                          # names only the task's declared exception(s)
+                if p and re.search(r"(^|[\s/'\"=])" + re.escape(p) + r"(/|\b)", scope) \
+                        and not _only_owned_under(scope, p, owned_files):
                     return f"'{cmd[:80]}' modifies protected path {p}"
-            if ws:
-                for ap in re.findall(r"(?<![\w.-])(/[\w./@-]+)", cmd):
-                    if ap.startswith(("/tmp", "/dev", "/proc", "/usr", "/bin", "/etc/", "/var/", "/opt", "/mnt/wsl")):
-                        continue
-                    if not _under(ap, ws) and os.path.isabs(ap) and len(ap) > 4:
-                        return f"'{cmd[:80]}' writes to {ap}, outside the task workspace {ws}"
-        return None
+            if targets is None:
+                continue
+        for t, recursive in targets:
+            hit = _protected_hit(t, recursive, ws, protected, owned_files)
+            if hit:
+                return f"'{cmd[:80]}' modifies protected path {hit}"
+            tt = t.strip().strip("'\"")
+            if ws and tt.startswith(("/", "~")):
+                ap = os.path.normpath(os.path.expanduser(tt))
+                if not ap.startswith(_SAFE_WRITE) and not _under(ap, ws) and len(ap) > 4:
+                    return f"'{cmd[:80]}' writes to {ap}, outside the task workspace {ws}"
+    # `bash -c '...'` / `sh -c "..."`: the quoted script IS shell; judge it as a command of its own
+    if depth < 2:
+        for m in _SHELL_C.finditer(_strip_heredoc_bodies(cmd)):
+            r = _evaluate_terminal(policy, m.group(2), ws, protected, owned, depth + 1)
+            if r:
+                return r
     return None
 
 
@@ -4333,6 +4522,10 @@ class Handler(BaseHTTPRequestHandler):
                    "allow_install": ([str(x) for x in body["allow_install"]] if isinstance(body.get("allow_install"), list)
                                      else bool(body.get("allow_install", False))),
                    "strict_owned": bool(body.get("strict_owned", False)),
+                   # the task's own TMPDIR(s): file_editor may write there (never / , /tmp or ~ itself)
+                   "tmp_dirs": [str(x) for x in (body.get("tmp_dirs") or [])
+                                if x and os.path.isabs(str(x))
+                                and os.path.normpath(str(x)) not in ("/", "/tmp", os.path.expanduser("~"))],
                    "max_vetoes": int(body.get("max_vetoes", POLICY_MAX_VETOES_DEFAULT)),
                    "enabled": True, "set_at": _now()}
             set_policy(pol)

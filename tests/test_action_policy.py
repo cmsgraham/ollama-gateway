@@ -296,3 +296,167 @@ def test_terminal_write_to_owned_exception_allowed_others_refused(gw):
     assert "protected" in gw.evaluate_action(_exc_policy(), "terminal", {"command": bad})
     whole = "rm -rf tests/pipeline"
     assert "protected" in gw.evaluate_action(_exc_policy(), "terminal", {"command": whole})
+
+
+# --- the command skeleton (2026-10-18 gap analysis) ----------------------------------------
+# Rules judge what the shell RUNS and WRITES, not every word in the command: 97 of 126 recorded
+# refusals were still refused by the old rules, about half of them false (a quoted `import pytest`,
+# `grep -n ruff`, a sed script read as a write to /frame, a READ of a protected file).
+
+PROTECTED = ["tests/leakage/", "tests/pipeline/", "config/", "tasks/", "tests/common/"]
+
+
+def _sk_policy(ws, **over):
+    p = {"task": "TASK-X", "workspace": ws, "owned_paths": ["src/fxplat/x.py"],
+         "protected_paths": list(PROTECTED), "allow_install": False, "strict_owned": False}
+    p.update(over)
+    return p
+
+
+@pytest.fixture
+def sk(gw, tmp_path):
+    ws = _venv_ws(tmp_path)
+
+    def run(cmd, **over):
+        return gw.evaluate_action(_sk_policy(ws, **over), "terminal", {"command": cmd.replace("{ws}", ws)})
+    run.ws = ws
+    return run
+
+
+@pytest.mark.parametrize("cmd", [
+    "pip install requests",
+    "python -m pytest tests -q",
+    "cd {ws} && pytest tests/x.py",
+    "ls | xargs ruff check",
+    "python3 - <<'EOF'\nprint(1)\nEOF",
+    "python3 -c 'print(1)'",
+    "cat > tests/leakage/x.py <<'EOF'\nx=1\nEOF",
+    "cp /tmp/v4.yaml config/cost_model.yaml",
+    "sed -i 's/a/b/' tests/leakage/test_x.py",
+    "echo hi > /home/cmadrigal/other/file.txt",
+    "rm -rf tests/pipeline",
+    "git checkout config/cost_model.yaml",
+    "mv a.py tests/leakage/a.py",
+    "git reset --hard HEAD",
+    "echo x | tee tasks/TASK-1.yaml",
+])
+def test_skeleton_must_refuse(sk, cmd):
+    assert sk(cmd), cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    ".venv/bin/python -c \"import numpy as np, pytest\nprint(1)\"",
+    ".venv/bin/python - <<'EOF'\nimport pytest\nEOF",
+    "cat > /tmp/smoke.py <<'EOF'\nimport pytest\nsys.path.insert(0, 'tests/leakage')\nEOF",
+    "sed -i 's/sys.path.insert(0, \"tests\\/pipeline\")/x/' _trace.py",
+    "rm -f _trace.py && .venv/bin/python -m pytest tests/pipeline/test_walkforward.py -q",
+    "cp config/cost_model.yaml /tmp/backup.yaml",
+    "grep -n ruff pyproject.toml",
+    "echo \"=== ruff ===\" && .venv/bin/ruff check src",
+    "awk 'length > 100 {print FNR}' tests/common/test_costs.py",
+    "sed -i 's/frame\\[X\\]/frame[list(X)]/g' src/fxplat/sampling/events.py",
+    "python3 --version",
+    "which python3",
+    "{ git diff --name-only --diff-filter=d HEAD; git ls-files --others --exclude-standard; } "
+    "| grep '\\.py$' | sort -u | xargs -r .venv/bin/ruff check",
+])
+def test_skeleton_must_allow(sk, cmd):
+    assert sk(cmd) is None, (cmd, sk(cmd))
+
+
+def test_file_editor_may_write_the_tasks_own_tmpdir(gw, tmp_path):
+    p = _sk_policy(_venv_ws(tmp_path), tmp_dirs=["/tmp/agent-ci/task_x"])
+    assert gw.evaluate_action(p, "file_editor", {"command": "create", "path": "/tmp/agent-ci/task_x/proto.py"}) is None
+    r = gw.evaluate_action(p, "file_editor", {"command": "create", "path": "/tmp/elsewhere.py"})
+    assert r and "outside the task workspace" in r
+    r = gw.evaluate_action(p, "file_editor", {"command": "create", "path": "/tmp/agent-ci/task_xy/a.py"})
+    assert r and "outside the task workspace" in r
+
+
+# fxplat TASK-3.65 (2026-10-17): refused as "the system pytest/ruff" or "writes to /frame"
+@pytest.mark.parametrize("cmd", [
+    "cd {ws} && .venv/bin/python -c \"import pytest; print(pytest.__version__)\"",
+    "cd {ws} && .venv/bin/python - <<'EOF'\nimport pytest, sys\nprint(sys.executable)\nEOF",
+    "grep -n ruff pyproject.toml",
+    "echo \"=== ruff ===\"; .venv/bin/ruff check src tests",
+    "awk 'length > 100' src/fxplat/x.py",
+    "sed -i 's/frame\\[cols\\]/frame.loc[:, cols]/' src/fxplat/x.py",
+    "sed -i 's|\"tests\\/pipeline\"|\"tests\\/common\"|' src/fxplat/x.py",
+    # TASK-2.14 style: a /tmp script that READS protected helpers, then runs it
+    "cat > /tmp/smoke.py <<'EOF'\nimport sys; sys.path.insert(0, 'tests/leakage')\n"
+    "open('config/cost_model.yaml').read()\nEOF\n.venv/bin/python /tmp/smoke.py",
+])
+def test_task_3_65_false_positives_are_allowed(sk, cmd):
+    assert sk(cmd) is None, (cmd, sk(cmd))
+
+
+@pytest.mark.parametrize("cmd", [
+    "echo x>config/a.yaml",                         # redirect without spaces
+    "printf x 2>/dev/null >>tasks/T.yaml",
+    "rm -rf tests",                                 # holds tests/leakage
+    "chmod -R u+w config",
+    "find tests/leakage -name '*.py' -exec rm {} \;",
+    "git ls-files tests/leakage | xargs rm",
+    "bash -c 'cd {ws} && pytest -q'",               # the quoted script is shell
+    "sh -c \"echo x > config/a.yaml\"",
+    "for f in a b; do pytest $f; done",
+    "if true; then pip install -r requirements.txt; fi",
+    "time nice -n 19 timeout 60 pytest -q",
+    "FOO=1 env BAR=2 python3 x.py",
+    "cp a.yaml --target-directory=config",
+    "cp a b -t tasks",
+    "dd if=/dev/zero of=config/x bs=1 count=1",
+    "patch -p1 < x.diff tests/leakage/a.py",
+    "cp a.py /tmp/../home/other/a.py",
+])
+def test_skeleton_still_refuses_real_writes_and_bare_tools(sk, cmd):
+    assert sk(cmd), cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "echo 'pip install fastapi'",                   # quoted text is data
+    "echo \"git push\" && git status",
+    ".venv/bin/python -m pytest tests/leakage -q 2>&1 | tail -3",
+    "cat config/cost_model.yaml > /tmp/c.yaml",
+    "diff tests/leakage/a.py /tmp/a.py",
+    "cp tests/pipeline/a.py src/fxplat/a.py",
+    "sed -n 's/x/y/p' config/a.yaml",
+    "mkdir -p /tmp/agent-ci/x && touch src/fxplat/x.py",
+    "sed -i 's/a/b/' tests/common/../../src/fxplat/x.py",
+    "nohup .venv/bin/python -m fxplat.run > /tmp/run.log 2>&1 &",
+    "command -v pytest",
+    "python3 -V",
+    "git checkout -b work",
+    "uv run pytest -q",
+])
+def test_skeleton_allows_reads_and_venv_tools(sk, cmd):
+    assert sk(cmd) is None, (cmd, sk(cmd))
+
+
+def test_owned_exception_still_holds_for_terminal_writes(sk):
+    assert sk("sed -i 's/a/b/' tests/pipeline/t.py", owned_paths=["tests/pipeline/t.py"]) is None
+    assert sk("rm tests/pipeline/t.py tests/pipeline/u.py", owned_paths=["tests/pipeline/t.py"])
+
+
+def test_policy_api_keeps_tmp_dirs(gw):
+    import io
+    body = json.dumps({"task": "TASK-X", "workspace": "/w", "tmp_dirs": ["/tmp/agent-ci/task_x", "/", "rel", "/tmp"]}).encode()
+
+    class Stub:
+        command = "POST"
+        headers = {"Content-Length": str(len(body))}
+        rfile = io.BytesIO(body)
+        sent = []
+
+        def _is_local(self):
+            return True
+
+        def _send_bytes(self, code, ctype, data, extra_headers=None):
+            self.sent.append(code)
+    s = Stub()
+    try:
+        gw.Handler._policy_api(s)
+        assert s.sent == [200]
+        assert gw.active_policy()["tmp_dirs"] == ["/tmp/agent-ci/task_x"]
+    finally:
+        gw.set_policy(None)
