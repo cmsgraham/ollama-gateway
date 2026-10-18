@@ -2282,6 +2282,9 @@ def _num(v, cast=int):
         return None
 
 
+GPU_TEMP_IMPOSSIBLE = 110  # an RTX 3090 slows down at ~93 C and shuts off before this
+
+
 def parse_gpu_csv(out):
     """Rows of `nvidia-smi --query-gpu=GPU_QUERY --format=csv,noheader,nounits`.
     Every field nvidia-smi could not report (N/A) is None, never a guess."""
@@ -2296,6 +2299,10 @@ def parse_gpu_csv(out):
         g = {"index": idx, "name": parts[1], "total": _num(parts[2]), "used": _num(parts[3]),
              "free": _num(parts[4]), "util": _num(parts[5])}
         g["temp"] = _num(parts[6]) if len(parts) > 6 else None
+        if g["temp"] is not None and g["temp"] > GPU_TEMP_IMPOSSIBLE:
+            # a single garbage sensor sample (2026-10-16/17: 128 C and 127 C on an idle 3090 at 24 W,
+            # 44-54 C one second later; 450 C earlier) - unknown, not a thermal emergency
+            g["temp"] = None
         g["power"] = _num(parts[7], float) if len(parts) > 7 else None
         g["plimit"] = _num(parts[8], float) if len(parts) > 8 else None
         g["sm"] = _num(parts[9]) if len(parts) > 9 else None

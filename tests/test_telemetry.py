@@ -548,3 +548,11 @@ def test_anomaly_episodes_pair_onsets_with_clears(store):
     assert ep["episodes"][3]["duration_s"] == 200.0 and ep["episodes"][1]["duration_s"] == 100.0
     freq = {f["kind"] + str(f["entity_id"]): f for f in ep["frequency"]}
     assert freq["gpu.thermal0"]["count"] == 2 and freq["gpu.thermal0"]["open"] is True
+
+
+def test_impossible_gpu_temperature_is_unknown(gw):
+    # a garbage sensor sample (127 C on an idle 3090 at 24 W) must not read as a thermal emergency
+    row = "1, NVIDIA GeForce RTX 3090, 24576, 21138, 3438, 0, 127, 24.28, 250.0, 210, 405, 0, 0x1, 4, 2"
+    assert gw.parse_gpu_csv(row)[0]["temp"] is None
+    ok = row.replace(", 127,", ", 93,")
+    assert gw.parse_gpu_csv(ok)[0]["temp"] == 93
