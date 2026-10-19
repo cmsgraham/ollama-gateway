@@ -61,6 +61,18 @@ function bars(cols,o){
   const first=cols[0]?cols[0].lab:'',last=cols.length?cols[cols.length-1].lab:'';
   return `<div class="cbox">${o.title?`<div class="ctitle">${o.title}</div>`:''}<div class="uchart${o.wide?' months':''}" style="height:${H}px">${bar}</div>
     <div class="uaxis"><span>${escC(o.axisL!=null?o.axisL:first)}</span>${peak}<span>${escC(o.axisR!=null?o.axisR:last)}</span></div></div>`;}
+/* stacked variant (two series at most): segs = [a, b] per column, a at the baseline,
+   a 2px surface gap between segments, a legend always (identity never colour alone) */
+function stackBars(cols,o){
+  o=o||{};const id=o.id||('c'+(++_chartSeq));_charts[id]=cols;
+  const H=o.height||64;const tot=cols.map(c=>(c.segs||[]).reduce((a,b)=>a+(b||0),0));const max=Math.max(...tot,1e-9);
+  const cls=['sa','sb'];
+  const bar=cols.map((c,i)=>`<div class="ubs" data-c="${id}" data-i="${i}" onpointerenter="chartTip(event)" onpointermove="chartTipMove(event)" onpointerleave="chartTipHide()">`+
+    (c.segs||[]).map((v,j)=>v>0?`<i class="${cls[j]}" style="height:${Math.max(2,Math.round((H-6)*v/max))}px"></i>`:'').join('')+`</div>`).join('');
+  const legend=(o.legend||[]).map(([l,k])=>`<span class="lg"><i class="${k}"></i>${escC(l)}</span>`).join('');
+  const first=cols[0]?cols[0].lab:'',last=cols.length?cols[cols.length-1].lab:'';
+  return `<div class="cbox">${o.title?`<div class="ctitle">${o.title}${legend?` <span class="legend">${legend}</span>`:''}</div>`:''}<div class="uchart stack" style="height:${H}px">${bar}</div>
+    <div class="uaxis"><span>${escC(o.axisL!=null?o.axisL:first)}</span><span>${escC(o.axisR!=null?o.axisR:last)}</span></div></div>`;}
 function chartTip(ev){
   const el=ev.currentTarget,cols=_charts[el.dataset.c];const c=cols&&cols[+el.dataset.i];if(!c||c.none)return;
   let t=$c('_utip');if(!t){t=document.createElement('div');t.id='_utip';t.className='gputip';document.body.appendChild(t);}

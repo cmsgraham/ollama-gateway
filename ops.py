@@ -423,7 +423,8 @@ def backups_report(now=None):
         for d in dests.values():
             d["state"] = "stale"
             d["reason"] = "the backup probe has been waiting on the NAS for %d s" % (now - g["running_since"])
-    return {"now": now, "probed_at": g["at"], "probe_running": bool(g["running_since"]), "probe_stuck": g["stuck"],
+    return {"now": now, "probed_at": g["at"], "probe_running": bool(g["running_since"]), "probe_running_since": g["running_since"],
+            "probe_stuck": g["stuck"],
             "probe_error": g["error"], "unit": unit, "destinations": sorted(dests.values(), key=lambda d: d["kind"]),
             "rows": rows, "full": full,
             "thresholds": {"git_stale_s": GIT_STALE_S, "unit_stale_s": UNIT_STALE_S, "full_stale_s": FULL_STALE_S}}

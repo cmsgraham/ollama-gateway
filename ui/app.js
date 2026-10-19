@@ -1572,6 +1572,7 @@ agentci:{title:'agent-ci',
    <div class="acbar" id="acbar"></div>
    <div id="acprog"></div>
    <div id="acgw"></div>
+   <div class="sec"><h3>Local builder <span class="cnt" title="Tasks that PASSED, by the week they landed. Local = no escalation at all; escalated = the local builder stalled and an escalation finished it; strong-direct tasks were routed to the strong tier before any local attempt (by design) and are left out of the rate. Same definitions as agent-ci's scorecard.">?</span></h3><div id="acbld"><div class="idle">loading…</div></div></div>
    <div class="sec mxsec"><div class="mxtitle">Stages
      <span class="dim">— every task, every stage, and how it was resolved</span>
      <button class="btn ghost mxref" onclick="acLoadMatrix(true)">refresh</button></div>
@@ -1611,6 +1612,7 @@ agentci:{title:'agent-ci',
  update:async()=>{
    let st,tr;
    await acLoadProjects();
+   opsTick('bld|'+_acProject,acUrl('/_dash/agentci/weekly'),300,'acbld',opsBuilder);
    try{
      st=await(await fetch(acUrl('/_dash/agentci/status'),{cache:'no-store'})).json();
      if(st.offline){acOffline();return}
@@ -1623,6 +1625,7 @@ overview:{title:'Overview',
    <div class="tiles" id="ovusage"></div>
    <div class="tiles" id="ovtiles"></div>
    <div id="ovrecs"></div>
+   <div class="sec"><h3>Backups <span class="cnt" id="ovbkn"></span></h3><div id="ovbk"><div class="idle">loading…</div></div></div>
    <div class="cols2">
      <div class="sec"><h3>Requests <span class="cnt" id="ovrng"></span></h3><div id="ovreq"></div></div>
      <div class="sec"><h3>Latency <span class="cnt" title="Percentiles over every completed request in the range. TTFT = time to the first streamed byte after the model got the request; queue = time waiting for the generation slot.">?</span></h3><div id="ovlat"></div></div>
@@ -1651,6 +1654,7 @@ overview:{title:'Overview',
    const powerSum=gpus.reduce((a,x)=>a+(x.power||0),0);
    const errs=(req.failed||0)+(req.aborted||0)+(req.drop||0);
    $('ovattn').innerHTML=attention(h);
+   opsTick('bk',withTok('/_dash/backups'),60,'ovbk',opsBackups);
    $('ovrng').textContent=rangeLabel();$('ovtrf').textContent=rangeLabel();
    $('ovtiles').innerHTML=
      kpi({label:'Health',value:badge(h.state),sub:h.reasons.length?`${h.reasons.length} condition${h.reasons.length>1?'s':''} · <a class="obj" href="#/overview">see above</a>`:'no rule fired in the last 15 min',title:'deterministic rules over the last 15 min'})+
@@ -1790,12 +1794,15 @@ gpus:{title:'GPUs',
    <div id="ginsights"></div>
    <div class="sec"><h3>Host GPU link (GPU-PV) <span class="cnt" id="gpvrng"></span></h3><div id="gpv"></div>
      <div class="note">Under WSL2 every CUDA call and every nvidia-smi query crosses the GPU paravirtualization bridge to the Windows driver. The kernel logs each failed crossing as a <span class="mono">misc dxg</span> line; the gateway counts them from the kernel journal and measures how late its streamed nvidia-smi samples arrive. Both rise for hours before the host driver stops answering (the 2026-10-05 freeze). The state lives in the host driver and survives <span class="mono">wsl --shutdown</span>; a GPU device restart or a reboot clears it (microsoft/WSL#41701).</div></div>
+   <div class="sec"><h3>Model swaps <span class="cnt">last 14 days · per day</span></h3><div id="gswap"><div class="idle">loading…</div></div>
+     <div class="note">A load is one <span class="mono">using llama-server</span> line in the Ollama journal; its time is what Ollama itself logs when the runner answers (<span class="mono">llama-server started in N s</span>), so minutes loading are measured, not estimated. Every load is time no request is served. The dxg chart counts the GPU-PV kernel lines per day (kept 8 days), the evidence for the wslquiet Ollama patch.</div></div>
    <div id="gcards"></div>
    <div class="sec"><h3>Efficiency <span class="cnt" id="grng"></span></h3><div id="geff"></div>
      <div class="note">Active-time ratio = samples with compute ≥ 5% over all samples in the range. Idle-allocated = samples with compute &lt; 5% while more than 30% of VRAM was held. VRAM-hours = average VRAM held × hours. GPU-seconds per request = generation seconds attributed to this card ÷ completed requests of the models placed on it (a split model charges both cards). Energy = average draw × hours.</div></div>
    <div class="unav" id="gunav"></div>`,
  update(d){
    const gpus=d.gpu||[];
+   opsTick('swaps',withTok('/_dash/swaps?days=14'),120,'gswap',opsSwaps);
    if(!gpus.length){$('gtiles').innerHTML='';$('gcards').innerHTML=emptyState('no nvidia-smi on this host');return;}
    $('grng').textContent=rangeLabel();
    const byState=gpus.reduce((a,x)=>{a[x.state]=(a[x.state]||0)+1;return a;},{});
@@ -2262,3 +2269,95 @@ function pvRender(pv,G){
   const reasons=(pv.reasons||[]).map(x=>`<div class="insight"><span>${sevBadge(x.severity)}</span><span>${esc(x.message)}</span><span class="mono faint">${esc(Object.entries(x.numbers||{}).map(([k,v])=>k+'='+v).join(' '))}</span></div>`).join('');
   el.innerHTML=`<div class="gpugrid"><div>${facts}</div><div>${chart}</div></div>${reasons?`<div class="attn st-${pv.state==='critical'?'bad':'warn'}" style="margin-top:10px">${reasons}</div>`:''}`;}
 function fmtDurS(s){s=Math.max(0,Math.round(s));const d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.floor(s%3600/60);return d?`${d} d ${h} h`:h?`${h} h ${m} min`:`${m} min`;}
+
+
+/* ---------- operator panels (2026-10-19): backups, model swaps, local builder ----------
+   Slow-changing data: fetched at most every `ttl` seconds and re-rendered only when the
+   JSON changed or the page skeleton was rebuilt (never a table rebuilt on a timer). */
+const OPS={};
+function opsTick(key,url,ttl,elId,render){
+  const el=$(elId);if(!el)return;
+  const o=OPS[key]||(OPS[key]={at:0,sig:'',data:null,busy:false});
+  const paint=()=>{const e=$(elId);if(e&&o.data&&e.dataset.sig!==o.sig){e.innerHTML=render(o.data);e.dataset.sig=o.sig;}};
+  paint();
+  if(o.busy||Date.now()-o.at<ttl*1000)return;
+  o.busy=true;
+  fetch(url,{cache:'no-store'}).then(r=>r.text()).then(t=>{o.at=Date.now();
+    if(t!==o.sig){try{o.data=JSON.parse(t);o.sig=t;}catch(e){return;}}paint();})
+    .catch(()=>{}).finally(()=>{o.busy=false;});}
+const opsAgo=t=>t?fmtDurS(Date.now()/1000-t)+' ago':'never';
+const opsWhen=t=>t?new Date(t*1000).toLocaleString([],{month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'}):'—';
+const OPS_STATE={ok:['healthy','current'],pending:['queued','pending'],stale:['critical','stale'],unreachable:['critical','unreachable'],
+  missing:['unknown','not created'],error:['failed','error'],failed:['failed','failed'],running:['running','running'],unknown:['unknown','unknown']};
+const opsBadge=(s,title)=>{const m=OPS_STATE[s]||['unknown',s||'unknown'];return badge(m[0],m[1],title);};
+const opsBad=s=>s==='stale'||s==='unreachable'||s==='error'||s==='failed';
+// a delta against a named baseline, coloured by whether the move is good
+function opsDelta(cur,base,label,o){o=o||{};if(cur==null||base==null)return '';const d=cur-base;if(!d)return `<span class="faint">= ${escC(label)}</span>`;
+  const good=o.lowerBetter?d<0:d>0;const pct=base?Math.round(100*d/base):null;
+  return `<span class="${good?'s-ok':'s-warn'}">${d>0?'+':'−'}${o.fmt?o.fmt(Math.abs(d)):nf(Math.abs(d))}${pct!=null?' ('+(pct>0?'+':'')+pct+'%)':''}</span> <span class="faint">vs ${escC(label)}</span>`;}
+
+function opsBackups(B){
+  const now=Date.now()/1000,th=B.thresholds||{};
+  const n=$('ovbkn');if(n)n.textContent=B.probed_at?`checked ${opsAgo(B.probed_at)}`+(B.probe_running?' · checking…':''):'first check running…';
+  const name={nas:'NAS git copies',github:'GitHub',remote:'other remote'};
+  const tiles=(B.destinations||[]).map(d=>{
+    const lag=d.oldest_unbacked?now-d.oldest_unbacked:null;
+    const v=d.state==='ok'?'current':d.state==='missing'?'not set up':lag!=null?fmtDurS(lag):opsBadge(d.state);
+    const parts=Object.entries(d.states).map(([k,c])=>`${c} ${OPS_STATE[k]?OPS_STATE[k][1]:k}`).join(' · ');
+    return kpi({label:name[d.kind]||d.kind,value:v,unit:d.state!=='ok'&&lag!=null?'behind':'',state:opsBad(d.state)?'critical':d.state==='pending'?'degraded':'',
+      sub:`${opsBadge(d.state)} last push ${opsAgo(d.last_push)}<br>${d.repos} repo${d.repos>1?'s':''}: ${escC(parts)}${d.reason?'<br><span class="s-bad">'+escC(d.reason)+'</span>':''}`,
+      title:`behind = age of the oldest local commit this destination does not have; red after ${Math.round((th.git_stale_s||7200)/3600)} h`});});
+  const f=B.full||{};
+  tiles.push(kpi({label:'Weekly full copy',value:f.last_success?fmtDurS(now-f.last_success):'none yet',unit:f.last_success?'ago':'',
+    state:opsBad(f.state)?'critical':'',
+    sub:`${opsBadge(f.state)} ${f.running?'running since '+opsWhen(f.last_start):'next '+opsWhen(f.next_run)}${f.size?' · '+escC(f.size):''}${f.state==='failed'&&f.failure_note?'<br><span class="s-bad">'+escC(f.failure_note)+'</span>':''}`,
+    title:`msi31-backup.service: rsync of /home, /etc, /usr/local, /root to the NAS 6TB drive; read from /var/log/msi31-backup.log; red when the last success is older than ${Math.round((th.full_stale_s||691200)/86400)} days or the last run failed`}));
+  const u=B.unit||{};
+  tiles.push(kpi({label:'git-backup run',value:u.last_exit?fmtDurS(now-u.last_exit):null,unit:u.last_exit?'ago':'',state:opsBad(u.state)?'critical':'',
+    sub:`${opsBadge(u.state)} result ${escC(u.result||'—')} · timer ${escC(u.timer_active||'—')}${u.reason?'<br><span class="s-bad">'+escC(u.reason)+'</span>':''}`,
+    title:'the hourly user unit itself: red when its last run failed or it has not finished one in '+Math.round((th.unit_stale_s||7200)/3600)+' h. Its NAS and GitHub pushes are allowed to fail without failing the unit, so each destination is checked on its own above.'}));
+  const warn=B.probe_stuck?`<div class="attn st-bad"><div class="attn-h">${badge('critical')} <b>the backup check has been waiting on the NAS since ${opsWhen(B.probe_running_since||null)}</b> <span class="faint">the gateway keeps serving; the figures below are from the last finished check</span></div></div>`:
+    B.probe_error?`<div class="attn st-warn"><div class="attn-h">${badge('degraded')} <b>backup check error</b> <span class="mono faint">${escC(B.probe_error)}</span></div></div>`:'';
+  const rows=(B.rows||[]).map(r=>({...r,_cls:opsBad(r.state)?'s-bad':''}));
+  const tbl=table([{h:'Repo',f:r=>`<span class="mono">${escC(r.repo)}</span>`},{h:'Destination',f:r=>`${escC(name[r.kind]||r.kind)} <span class="faint mono">${escC(r.remote)}</span>`},
+    {h:'State',f:r=>opsBadge(r.state,r.reason||'')},{h:'Branches',num:1,f:r=>r.branches==='all'?`${nf(r.branches_total)} all`:escC((r.branches||[]).join(', '))},
+    {h:'Unbacked',num:1,f:r=>r.unbacked==null?'—':nf(r.unbacked),title:'commits on the local branches that this destination does not have'},
+    {h:'Oldest unbacked',num:1,f:r=>r.oldest_unbacked?fmtDurS(now-r.oldest_unbacked):'—'},
+    {h:'Last push',num:1,f:r=>r.last_push?`<span title="${escC(opsWhen(r.last_push))}">${opsAgo(r.last_push)}</span>`:'—',title:'the last time a push changed this destination (the remote-tracking reflog)'},
+    {h:'Checked',f:r=>r.verified===true?'<span title="read from the NAS bare repo itself">read</span>':r.verified===false?'<span class="s-bad">unreadable</span>':'<span class="faint" title="from the remote-tracking refs the last successful push left; no request leaves the host">push record</span>'}],rows,{empty:'no destinations parsed from git-backup.service'});
+  return `${warn}<div class="tiles" style="margin-bottom:10px">${tiles.join('')}</div>
+    <details class="opsdet"${OPS.bkOpen?' open':''} ontoggle="OPS.bkOpen=this.open"><summary class="dim">per repository</summary>${tbl}</details>`;}
+
+function opsSwaps(S){
+  const days=S.days||[];if(!days.length)return emptyState('no model loads recorded');
+  const today=days[days.length-1],prev=days.slice(-8,-1),avg=k=>prev.length?prev.reduce((a,x)=>a+(x[k]||0),0)/prev.length:null;
+  const mins=s=>(s/60).toFixed(s>=600?0:1);
+  const lab=d=>new Date(d+'T12:00:00').toLocaleDateString([],{month:'short',day:'numeric'});
+  const pvSince=S.pv_since?new Date(S.pv_since*1000).toISOString().slice(0,10):null;
+  const fullRows=x=>[[nf(x.loads),'loads'],[nf(x.embed_loads),'of them embedding models'],[x.measured?mins(x.load_s)+' min':'—','loading (measured)'],
+    [x.loads?nf(x.measured)+' / '+nf(x.loads):'—','loads with a measured time'],...x.models.slice(0,3).map(m=>[mins(m.load_s)+' min',m.model+' · '+m.loads+' loads']),
+    [pvSince&&x.d>=pvSince?nf(x.dxg):'—','dxg kernel lines'],[pvSince&&x.d>=pvSince?nf(x.warn):'—','dxgkrnl WARNINGs']];
+  const cols=(k,none)=>days.map(x=>({v:k==='load_s'?(x.load_s/60):x[k],lab:lab(x.d),title:lab(x.d)+(x===today?' · today so far':''),cur:x===today,none:none?none(x):false,rows:fullRows(x)}));
+  const tiles=kpi({label:'Loads today so far',value:nf(today.loads),sub:`${nf(today.embed_loads)} embedding · ${opsDelta(today.loads,Math.round(avg('loads')),'7-day avg',{lowerBetter:true})}`,title:'model loads since local midnight; every load evicts or adds a model in VRAM'})+
+    kpi({label:'Loading today so far',value:today.measured?mins(today.load_s):null,unit:'min',sub:`${opsDelta(+mins(today.load_s),+mins(avg('load_s')||0),'7-day avg',{lowerBetter:true,fmt:v=>v.toFixed(1)+' min'})}`,title:'sum of Ollama\'s own load times today'})+
+    kpi({label:'14-day total',value:mins(S.totals.load_s),unit:'min loading',sub:`${nf(S.totals.loads)} loads · ${S.totals.loads?Math.round(S.totals.load_s/Math.max(1,S.totals.measured))+' s':'—'} avg per load`})+
+    kpi({label:'dxg lines today so far',value:pvSince?nf(today.dxg):null,sub:`${opsDelta(today.dxg,Math.round(avg('dxg')),'7-day avg',{lowerBetter:true})}${today.warn?' · <span class="s-bad">'+nf(today.warn)+' WARNING</span>':''}`,title:'GPU-PV kernel lines since local midnight (pv_samples)'});
+  return `<div class="tiles" style="margin-bottom:10px">${tiles}</div><div class="cols3">`+
+    bars(cols('loads'),{id:'swloads',title:'model loads per day',height:64,fmt:nf})+
+    bars(cols('load_s',x=>x.loads>0&&!x.measured),{id:'swmins',title:'minutes loading per day',height:64,fmt:v=>v.toFixed(0)+' min'})+
+    bars(cols('dxg',x=>!pvSince||x.d<pvSince),{id:'swdxg',title:'dxg kernel lines per day',height:64,fmt:nf})+`</div>`;}
+
+function opsBuilder(W){
+  if(W.error)return emptyState(W.error);
+  const c=W.current||{},p=W.previous||{},a=W.all_time||{};
+  const wk=w=>new Date(w+'T12:00:00').toLocaleDateString([],{month:'short',day:'numeric'});
+  const nowWeek=(W.weeks||[]).length?W.weeks[W.weeks.length-1].week:'';
+  const ws=(W.weeks||[]).slice();while(ws.length>1&&!(ws[0].local+ws[0].escalated+ws[0].strong_direct))ws.shift();   // from the first week with a landed task
+  const cols=ws.map(w=>({lab:wk(w.week),title:'week of '+wk(w.week)+(w.week===nowWeek?' · so far':''),segs:[w.local,w.escalated],
+    rows:[[nf(w.local),'landed by the local builder unaided'],[nf(w.escalated),'needed an escalation after a local stall'],[nf(w.strong_direct),'strong-direct (no local attempt, by design)'],[w.rate==null?'—':w.rate+'%','local rate']]}));
+  const tiles=kpi({label:'Local rate · last 28 days',value:c.rate==null?null:c.rate.toFixed(0),unit:'%',hl:1,
+      sub:`${nf(c.local)} local · ${nf(c.escalated)} escalated · ${nf(c.strong_direct)} strong-direct<br>${p.rate!=null&&c.rate!=null?opsDelta(+c.rate.toFixed(0),+p.rate.toFixed(0),'previous 28 days',{fmt:v=>v+' pts'}):'<span class="faint">no previous 28 days to compare</span>'}`,
+      title:'local ÷ (local + escalated) over tasks that passed in the last 28 days; strong-direct tasks never had a local attempt and are left out'})+
+    kpi({label:'All time',value:a.rate==null?null:a.rate.toFixed(0),unit:'%',sub:`${nf(a.local)} local · ${nf(a.escalated)} escalated · ${nf(a.strong_direct)} strong-direct · ${nf(W.tasks)} passed`});
+  return `<div class="tiles" style="margin-bottom:10px">${tiles}</div>`+stackBars(cols,{id:'bldwk',height:80,title:'tasks landed per week',
+    legend:[['local unaided','sa'],['escalated after a local stall','sb']],axisR:'this week'});}
