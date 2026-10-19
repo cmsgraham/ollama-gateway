@@ -288,6 +288,16 @@
   .uchart .ub:after{content:'';position:absolute;left:-1px;right:-1px;top:-12px;bottom:-4px}
   .uaxis{display:flex;justify-content:space-between;font-size:10.5px;color:var(--faint);margin-top:4px;
          font-variant-numeric:tabular-nums}
+  .uchart.stack .ubs{flex:1 1 0;max-width:24px;margin:0 auto;display:flex;flex-direction:column-reverse;gap:2px;
+                     align-self:stretch;justify-content:flex-start;position:relative;cursor:crosshair}
+  .uchart.stack .ubs i{display:block;width:100%;border-radius:0}
+  .uchart.stack .ubs i:last-child{border-radius:3px 3px 0 0}
+  .uchart.stack .ubs:hover{opacity:.72}
+  .sa{background:#3b8fd4} .sb{background:#c77f33}
+  .legend{display:inline-flex;gap:12px;margin-left:10px;font-weight:400}
+  .legend .lg{display:inline-flex;align-items:center;gap:5px;color:var(--dim)}
+  .legend .lg i{width:9px;height:9px;border-radius:2px;display:inline-block}
+  .opsdet>summary{cursor:pointer;font-size:12px;margin:2px 0 8px}
   .uchart.months{gap:0}.uchart.months .ub{flex:0 0 24px;margin:0 22px}
   .uaxis.months{justify-content:flex-start}.uaxis.months span{flex:0 0 68px;text-align:center}
   .umetrics{display:flex;flex-wrap:wrap;gap:5px 16px;margin-top:9px;font-size:11.5px;color:var(--dim)}
