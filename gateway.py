@@ -43,6 +43,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import telemetry  # noqa: E402  (sibling module: the persisted request/GPU/event store)
 import health     # noqa: E402  (derived states: health, attention rules, GPU state)
 import gpupv      # noqa: E402  (the host GPU link: streamed nvidia-smi, kernel dxg lines, the verdict)
+import ops        # noqa: E402  (operator panels: backups, model swaps, local-builder success)
 from datetime import date, datetime, timedelta, timezone
 
 # ------------------------------ CONFIG ---------------------------------------
@@ -126,8 +127,48 @@ def _clean_projects(raw):
         if not name or not url or name in seen:
             continue
         seen.add(name)
-        out.append({"name": name, "url": url})
+        entry = {"name": name, "url": url}
+        if item.get("root"):          # optional: the project's checkout, for panels that read its files
+            entry["root"] = str(item["root"])
+        out.append(entry)
     return out
+
+
+_project_roots = {}
+
+
+def agentci_project_root(name, base_url, ttl=3600):
+    """The project's checkout: the registry's "root" when given, else the project_root
+    its agent-ci API reports (cached an hour; None while the API is down)."""
+    for p in agentci_projects():
+        if p["name"] == name and p.get("root"):
+            return p["root"]
+    hit = _project_roots.get(base_url)
+    if hit and hit[0] > time.time():
+        return hit[1]
+    try:
+        with urllib.request.urlopen(base_url + "/api/status", timeout=20) as r:
+            root = (json.loads(r.read()) or {}).get("project_root")
+    except Exception:
+        root = None
+    if root:
+        _project_roots[base_url] = (time.time() + ttl, root)
+    return root
+
+
+def agentci_weekly(name, base_url, query):
+    """Local-builder success per week for one project (see ops.builder_weekly)."""
+    from urllib.parse import parse_qs
+    root = agentci_project_root(name, base_url)
+    if not root:
+        return {"project": name, "error": "project root unknown (agent-ci API offline?)"}
+    try:
+        weeks = max(4, min(int((parse_qs(query or "").get("weeks") or ["12"])[0]), 52))
+    except ValueError:
+        weeks = 12
+    res = dict(ops.builder_report(root, weeks=weeks))
+    res["project"] = name
+    return res
 
 
 def agentci_project_for(query):
@@ -2829,7 +2870,44 @@ def _placement_event(model, gpu, mib, ts=None):
 
 JOURNAL_CMD = os.environ.get("OLLAMA_JOURNAL_CMD", "journalctl")   # a stub in tests
 JOURNAL_BACKFILL_DAYS = 7          # first run; later runs start at the last stored load
-JOURNAL_GREP = "buffer size =|using llama-server for model|out of memory|cudaMalloc failed|CUDA error|failed to allocate"
+JOURNAL_GREP = ("buffer size =|using llama-server for model|out of memory|cudaMalloc failed|CUDA error|failed to allocate"
+                "|started in [0-9.]+ seconds")
+LOAD_TIME_BACKFILL_DAYS = 30       # how far back the one-time load-seconds backfill reads the journal
+
+
+def load_time_backfill(unit=None):
+    """Fill placements.load_s for loads stored before the parser read Ollama's
+    "llama-server started in N seconds" line (2026-10-19). Runs once per unit: the journal
+    scan costs minutes of CPU, so its end is remembered in the meta table; later loads
+    get their seconds from the live follower."""
+    unit = unit or OLLAMA_UNITS[0]
+    key = f"load_s_backfill:{unit}"
+    if tel().meta_get(key):
+        return
+    started = time.time()
+    parser = telemetry.JournalParser(tel(), lambda _d: None)
+    try:
+        proc = subprocess.Popen(["nice", "-n", "19", JOURNAL_CMD, "-u", unit, "-o", "short-unix",
+                                 "--since", f"-{LOAD_TIME_BACKFILL_DAYS}d", "--until", f"@{int(started)}",
+                                 "-g", "using llama-server for model|started in [0-9.]+ seconds"],
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    except Exception as e:
+        log(f"[journal] load-time backfill for {unit} not started: {e!r}")
+        return
+    n = 0
+    for line in proc.stdout:
+        ts_s, _, msg = line.partition(" ")
+        try:
+            ts = float(ts_s)
+        except ValueError:
+            continue
+        try:
+            n += parser.feed(msg, ts=ts) == "started"
+        except Exception as e:
+            print(f"[journal] load-time backfill: {e!r}", file=sys.stderr)
+    if proc.wait() == 0:
+        tel().meta_set(key, int(started))
+    log(f"[journal] {unit}: load-time backfill read {n} measured load(s)")
 
 
 def _oom_event(line, model, ts):
@@ -3521,6 +3599,10 @@ def telemetry_api(path, query):
                            placements=cached("placements", 5, lambda: tel().placements()))
     if path == "/_dash/telemetry":
         return {"file": TELEMETRY_FILE, "counts": tel().counts()}
+    if path == "/_dash/backups":
+        return ops.backups_report()
+    if path == "/_dash/swaps":
+        return ops.swaps_report(tel(), days=int(one("days", 14) or 14))
     return None
 
 
@@ -3568,7 +3650,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.split("?", 1)[0] in ("/_dash/stats", "/_dash/requests", "/_dash/request",
                                           "/_dash/events", "/_dash/gpu", "/_dash/placements",
                                           "/_dash/telemetry", "/_dash/health", "/_dash/runs",
-                                          "/_dash/trace", "/_dash/models", "/_dash/intel"):
+                                          "/_dash/trace", "/_dash/models", "/_dash/intel",
+                                          "/_dash/backups", "/_dash/swaps"):
             u = urlparse(self.path)
             try:
                 body = telemetry_api(u.path, u.query)
@@ -3590,6 +3673,12 @@ class Handler(BaseHTTPRequestHandler):
             if base_url is None:
                 self._send_bytes(404, "application/json",
                                  json.dumps({"error": "unknown project"}).encode())
+                return
+            if sub == "/weekly":
+                # computed here from the project's own files (read-only): agent-ci's API has
+                # no per-week view and the gateway must not change the pipeline to get one
+                self._send_bytes(200, "application/json",
+                                 json.dumps(agentci_weekly(name, base_url, u.query), default=str).encode())
                 return
             fwd_query = _strip_project(u.query)
             allowed = {"/status": "/api/status",
@@ -4605,6 +4694,7 @@ def main():
     threading.Thread(target=watchdog, daemon=True).start()
     for _unit in OLLAMA_UNITS:
         threading.Thread(target=journal_follower, args=(_unit,), daemon=True).start()
+        threading.Thread(target=load_time_backfill, args=(_unit,), daemon=True).start()
     srv = ThreadingHTTPServer((LISTEN_HOST, LISTEN_PORT), Handler)
     log(f"Ollama smart gateway + dashboard on http://{LISTEN_HOST}:{LISTEN_PORT}  ->  {', '.join(BACKENDS)}"
         + (f"  (placement in {os.path.basename(BACKENDS_FILE)})" if len(BACKENDS) > 1 else ""))
