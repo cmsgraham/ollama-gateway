@@ -54,6 +54,8 @@ CREATE INDEX IF NOT EXISTS placements_model ON placements(model, ts);
 
 CREATE TABLE IF NOT EXISTS pv_samples(
   t INTEGER PRIMARY KEY, dxg INTEGER, warn INTEGER, smi_age REAL, smi_latency REAL, state TEXT);
+
+CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
 """
 
 RANGES = {"15m": 900, "1h": 3600, "6h": 21600, "24h": 86400, "7d": 604800}
@@ -110,6 +112,10 @@ class Store:
             cols = {r[1] for r in self._db.execute("PRAGMA table_info(requests)")}
             if "decode_ms" not in cols:                  # added after the first deploy
                 self._db.execute("ALTER TABLE requests ADD COLUMN decode_ms INTEGER")
+                self._db.commit()
+            pcols = {r[1] for r in self._db.execute("PRAGMA table_info(placements)")}
+            if "load_s" not in pcols:                    # 2026-10-19: Ollama's own load time per load
+                self._db.execute("ALTER TABLE placements ADD COLUMN load_s REAL")
                 self._db.commit()
         self._last_prune = 0.0
 
@@ -723,6 +729,46 @@ class Store:
                 (digest, ts - tolerance, ts + tolerance)).fetchone()
         return row is not None
 
+    def set_load_seconds(self, digest, ts, seconds, tolerance=2.0):
+        """Ollama's measured load time ("llama-server started in N seconds") on the rows
+        of one load; a load that already carries one keeps it."""
+        with self._lock:
+            cur = self._db.execute(
+                "UPDATE placements SET load_s=? WHERE digest=? AND ts BETWEEN ? AND ? AND load_s IS NULL",
+                (float(seconds), digest, ts - tolerance, ts + tolerance))
+            self._db.commit()
+            return cur.rowcount
+
+    def loads(self, since, until=None):
+        """Every model load in the range, oldest first: one row per (digest, load time)
+        with the model name and the measured load seconds (None when not recorded)."""
+        until = until or time.time()
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT ts, digest, MAX(model) model, MAX(load_s) load_s FROM placements "
+                "WHERE ts >= ? AND ts < ? GROUP BY digest, ts ORDER BY ts",
+                (since, until)).fetchall()
+        return [dict(r) for r in rows]
+
+    def pv_days(self, since, until=None):
+        """Raw per-minute GPU-PV samples (t, dxg, warn, state) for day bucketing by the caller."""
+        until = until or time.time()
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT t, dxg, warn, state FROM pv_samples WHERE t >= ? AND t < ? ORDER BY t",
+                (int(since), int(until))).fetchall()
+        return [dict(r) for r in rows]
+
+    def meta_get(self, key, default=None):
+        with self._lock:
+            row = self._db.execute("SELECT v FROM meta WHERE k=?", (key,)).fetchone()
+        return row[0] if row else default
+
+    def meta_set(self, key, value):
+        with self._lock:
+            self._db.execute("INSERT OR REPLACE INTO meta(k, v) VALUES(?, ?)", (key, str(value)))
+            self._db.commit()
+
     def placements(self):
         """The latest load of every digest: {digest: {model, ts, gpus: {gpu: {...}}}}."""
         # a load is the run of rows from one "using llama-server" line; the parser
@@ -771,6 +817,8 @@ class Store:
 # ------------------------------------------------------------ journal parser
 _RE_LOAD = re.compile(r'msg="using llama-server for model" model=(\S*sha256-([0-9a-f]{64}))')
 _RE_BUF = re.compile(r'CUDA(\d+) (model|KV|compute) buffer size\s*=\s*([0-9.]+) MiB')
+#: Ollama's own measured load time, logged (twice) once the runner answers
+_RE_STARTED = re.compile(r'msg="(?:llama-server|llama runner) started in ([0-9.]+) seconds"')
 _RE_OOM = re.compile(r'out of memory|cudaMalloc failed|CUDA error|failed to allocate', re.I)
 
 
@@ -791,14 +839,24 @@ class JournalParser:
         self.model = None
         self.seen = {}
         self.load_ts = None
+        self.pending = None     # (digest, load ts) waiting for its "started in N seconds" line
 
     def feed(self, line, ts=None):
         if self.on_oom and _RE_OOM.search(line):
             self.on_oom(line.strip()[:300], self.model or self.digest, ts)
             return "oom"
+        m = _RE_STARTED.search(line)
+        if m:
+            if not self.pending:
+                return None         # the duplicate line, or a load this parser never saw
+            digest, load_ts = self.pending
+            self.pending = None
+            self.store.set_load_seconds(digest, load_ts, float(m.group(1)))
+            return "started"
         m = _RE_LOAD.search(line)
         if m:
             load_ts = ts or time.time()
+            self.pending = (m.group(2), load_ts)
             if ts is not None and self.store.has_placement(m.group(2), ts):
                 self.digest = None          # already stored: skip this load's buffer lines
                 return "known"
