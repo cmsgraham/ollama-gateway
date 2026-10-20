@@ -1794,6 +1794,9 @@ gpus:{title:'GPUs',
    <div id="ginsights"></div>
    <div class="sec"><h3>Host GPU link (GPU-PV) <span class="cnt" id="gpvrng"></span></h3><div id="gpv"></div>
      <div class="note">Under WSL2 every CUDA call and every nvidia-smi query crosses the GPU paravirtualization bridge to the Windows driver. The kernel logs each failed crossing as a <span class="mono">misc dxg</span> line; the gateway counts them from the kernel journal and measures how late its streamed nvidia-smi samples arrive. Both rise for hours before the host driver stops answering (the 2026-10-05 freeze). The state lives in the host driver and survives <span class="mono">wsl --shutdown</span>; a GPU device restart or a reboot clears it (microsoft/WSL#41701).</div></div>
+   <div class="sec"><h3>GPU leases <span class="cnt" id="glcnt"></span></h3><div id="gleases"></div>
+     <div class="ctitle" style="margin-top:10px">last 24 h</div><div id="glhist"><div class="idle">loading…</div></div>
+     <div class="note">The gateway is the single arbiter of the cards. A program that is not Ollama (the voice lab first) leases VRAM here before it loads and renews the lease while resident; an unrenewed lease expires. Loads never overlap: one load at a time across both cards (the load gate). Plannable = the cap (90% of the card, <span class="mono">GPU_LEASE_CAP_FRAC</span>) − VRAM in use − what leases reserved and have not allocated yet. To make room the gateway unloads idle Ollama models (never one that is generating), and while leases exist an Ollama load that does not fit is held, the lease asked to yield when idle, and refused with 503 <span class="mono">gpu_leased</span> after its wait. API: <span class="mono">/api/gpu/status</span>, <span class="mono">/api/gpu/lease</span>.</div></div>
    <div class="sec"><h3>Model swaps <span class="cnt">last 14 days · per day</span></h3><div id="gswap"><div class="idle">loading…</div></div>
      <div class="note">A load is one <span class="mono">using llama-server</span> line in the Ollama journal; its time is what Ollama itself logs when the runner answers (<span class="mono">llama-server started in N s</span>), so minutes loading are measured, not estimated. Every load is time no request is served. The dxg chart counts the GPU-PV kernel lines per day (kept 8 days), the evidence for the wslquiet Ollama patch.</div></div>
    <div id="gcards"></div>
@@ -1803,6 +1806,8 @@ gpus:{title:'GPUs',
  update(d){
    const gpus=d.gpu||[];
    opsTick('swaps',withTok('/_dash/swaps?days=14'),120,'gswap',opsSwaps);
+   leasesRender(d.gpu_leases);
+   opsTick('leases',withTok('/_dash/leases?range=24h&limit=30'),20,'glhist',leasesHist);
    if(!gpus.length){$('gtiles').innerHTML='';$('gcards').innerHTML=emptyState('no nvidia-smi on this host');return;}
    $('grng').textContent=rangeLabel();
    const byState=gpus.reduce((a,x)=>{a[x.state]=(a[x.state]||0)+1;return a;},{});
@@ -2361,3 +2366,35 @@ function opsBuilder(W){
     kpi({label:'All time',value:a.rate==null?null:a.rate.toFixed(0),unit:'%',sub:`${nf(a.local)} local · ${nf(a.escalated)} escalated · ${nf(a.strong_direct)} strong-direct · ${nf(W.tasks)} passed`});
   return `<div class="tiles" style="margin-bottom:10px">${tiles}</div>`+stackBars(cols,{id:'bldwk',height:80,title:'tasks landed per week',
     legend:[['local unaided','sa'],['escalated after a local stall','sb']],axisR:'this week'});}
+
+/* ---------- GPU leases (gpulease.py): who holds how much of which card, since when ---------- */
+const LEASE_STATE={pending:'queued',loading:'loading',held:'healthy',ended:'idle',refused:'failed'};
+function leasesRender(L){
+  const el=$('gleases');if(!el)return;
+  if(!L){el.innerHTML=emptyState('the gateway reports no lease state');return;}
+  const ls=L.leases||[],g=L.gate;
+  $('glcnt').textContent=ls.length?`${ls.length} active · ${nf(ls.reduce((a,x)=>a+(x.mb||0),0))} MB reserved`:'none active';
+  const cards=metricRows((L.cards||[]).map(c=>({k:`GPU ${c.gpu} plannable`,v:`${nf(Math.max(0,c.budget_mb))} MB`,cls:c.budget_mb<2048?'warn':'',
+    title:`cap ${nf(c.cap_mb)} MB (${Math.round(c.cap_frac*100)}% of ${nf(c.total_mb)}) − used ${nf(c.used_mb)} − leases outstanding ${nf(c.outstanding_mb)}; leased ${nf(c.leased_mb)} MB`})).concat([
+    {k:'load gate',v:g?`${esc(g.kind)}: ${esc(g.model||g.who||'')} · ${Math.round(g.held_s)} s`:'free',cls:g&&g.held_s>120?'warn':''},
+    {k:'Ollama loads waiting',v:nf(L.waiting_ollama_loads||0),cls:L.waiting_ollama_loads?'warn':''}]));
+  const tbl=table([
+    {h:'Client',f:x=>`<b>${esc(x.client)}</b>${x.purpose?` <span class="dim">${esc(x.purpose)}</span>`:''}`},
+    {h:'GPU',num:1,f:x=>linkGpu(x.gpu)},
+    {h:'Reserved',num:1,f:x=>nf(x.mb)+' MB'},
+    {h:'Holds',num:1,f:x=>x.used_mb==null?'—':nf(x.used_mb)+' MB',title:'what the client reports it holds'},
+    {h:'State',f:x=>badge(LEASE_STATE[x.state]||'unknown',x.state)+(x.revoke_requested?` <span class="s-warn" title="${esc(x.revoke_reason||'')}">asked to yield</span>`:'')+(x.resident?' <span class="dim">re-registered</span>':'')},
+    {h:'Since',num:1,f:x=>fmtDurS(x.age_s||0)},
+    {h:'Expires in',num:1,dim:1,f:x=>x.expires_in_s==null?'—':Math.max(0,Math.round(x.expires_in_s))+' s'},
+    {h:'Made room',dim:1,f:x=>(x.evicted||[]).length?esc(x.evicted.join(', ')):'—'}],ls,{empty:'no program holds a GPU lease'});
+  el.innerHTML=`<div class="cols2"><div>${cards}</div><div>${tbl}</div></div>`;
+}
+function leasesHist(H){
+  const rows=(H&&H.history)||[];
+  return table([
+    {h:'Requested',f:x=>opsWhen(x.requested_at)},{h:'Client',f:x=>esc(x.client)+(x.purpose?` <span class="dim">${esc(x.purpose)}</span>`:'')},
+    {h:'GPU',num:1,f:x=>esc(x.gpu)},{h:'MB',num:1,f:x=>nf(x.mb)},
+    {h:'Held for',num:1,f:x=>x.granted_at?fmtDurS((x.ended_at||Date.now()/1000)-x.granted_at):'—'},
+    {h:'Ended',f:x=>x.ended_at?`<span class="${x.end_reason==='refused'||x.end_reason==='expired'?'s-warn':''}">${esc(x.end_reason||'')}</span>`:badge('healthy','active')},
+    {h:'Detail',dim:1,f:x=>esc((x.detail&&x.detail.message)||((x.evicted||[]).length?'unloaded '+x.evicted.join(', '):''))}],rows,{empty:'no leases in the last 24 h'});
+}

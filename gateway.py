@@ -44,6 +44,7 @@ import telemetry  # noqa: E402  (sibling module: the persisted request/GPU/event
 import health     # noqa: E402  (derived states: health, attention rules, GPU state)
 import gpupv      # noqa: E402  (the host GPU link: streamed nvidia-smi, kernel dxg lines, the verdict)
 import ops        # noqa: E402  (operator panels: backups, model swaps, local-builder success)
+import gpulease   # noqa: E402  (GPU leases: the gateway arbitrates the cards between Ollama and other programs)
 from datetime import date, datetime, timedelta, timezone
 
 # ------------------------------ CONFIG ---------------------------------------
@@ -2784,6 +2785,10 @@ def gpu_sampler():
     while True:
         try:
             try:
+                ARB.tick()                       # unrenewed GPU leases expire even when nobody calls
+            except Exception as e:
+                print(f"[gpu-lease] tick: {e!r}", file=sys.stderr)
+            try:
                 loaded = cached("loaded", 2, get_loaded)
                 watch_models(m["name"] for m in loaded)
                 ok = True
@@ -2948,7 +2953,9 @@ def journal_follower(unit=None):
             except ValueError:
                 ts, msg = None, line
             try:
-                parser.feed(msg, ts=ts)
+                got = parser.feed(msg, ts=ts)
+                if follow and got == "started":
+                    ARB.ollama_started()          # the runner is up: the load gate can go to the next load
             except Exception as e:
                 print(f"[journal] {e!r}", file=sys.stderr)
         if not follow:
@@ -3260,10 +3267,15 @@ def do_switch(model):
             # empty-prompt generate = load into VRAM and return (keep_alive stays
             # whatever the Ollama server env dictates)
             payload = json.dumps({"model": model}).encode()
-            urllib.request.urlopen(urllib.request.Request(
-                backend_for(model) + "/api/generate", data=payload,
-                headers={"Content-Type": "application/json"}, method="POST"),
-                timeout=600).read()
+            ticket = gpu_load_ticket(model)       # GpuBusy lands in the except below as the switch error
+            try:
+                urllib.request.urlopen(urllib.request.Request(
+                    backend_for(model) + "/api/generate", data=payload,
+                    headers={"Content-Type": "application/json"}, method="POST"),
+                    timeout=600).read()
+            finally:
+                if ticket:
+                    ticket.release()
             _switch_state["state"] = "ready"
             caps = get_caps(model)
             emit_event("model.switched", f"{model} loaded and serving the alias tags",
@@ -3281,6 +3293,128 @@ def do_switch(model):
         finally:
             with _cache_lock:
                 _cache.pop("loaded", None); _cache.pop("gpu", None)
+
+
+# ---------- GPU leases (gpulease.py, 2026-10-19) ----------
+# The gateway is the single arbiter of the GPUs: a program that is not Ollama (the voice lab's
+# PyTorch workers first) leases VRAM here before it loads, Ollama loads and external loads
+# never overlap, and while leases exist an Ollama load must fit beside them. See gpulease.py.
+GPU_LEASE_CAP_FRAC = float(os.environ.get("GPU_LEASE_CAP_FRAC", str(gpulease.CAP_FRAC)))
+GPU_LEASE_OLLAMA_WAIT_S = int(os.environ.get("GPU_LEASE_OLLAMA_WAIT_S", "240"))
+GPU_LEASE_ALLOW_LAN = os.environ.get("GPU_LEASE_ALLOW_LAN", "0") == "1"   # writes: loopback only by default
+GPU_LOAD_PASSTHROUGH = ("/api/embed", "/api/embeddings", "/v1/embeddings", "/v1/completions")
+
+
+def _lease_gpus():
+    """The latest streamed sample with its wall time; empty when the stream is stale. Never a new nvidia-smi."""
+    if _smi is None:
+        return []
+    gpus, age = _smi.latest()
+    if not gpus or age is None or age >= gpupv.SMI_STALE_CRIT_S:
+        return []
+    t = time.time() - age
+    return [dict(g, sample_t=t) for g in gpus]
+
+
+def _same_model(a, b):
+    def n(x):
+        x = (x or "").strip()
+        return x[:-7] if x.endswith(":latest") else x
+    return n(a) == n(b)
+
+
+def _lease_loaded():
+    """What Ollama holds right now (uncached: the arbiter decides on it)."""
+    out = []
+    for u in _backends():
+        d = backend_json(u, "/api/ps", timeout=3)
+        for m in d.get("models") or []:
+            out.append({"name": m.get("name") or m.get("model"), "vram": int(m.get("size_vram") or 0),
+                        "backend": u})
+    return out
+
+
+def model_loaded_now(model, base=None):
+    rows = loaded_by_backend().get(base or backend_for(model)) or []
+    return any(_same_model(m.get("name") or m.get("model"), model) for m in rows)
+
+
+def model_vram_need(model):
+    """MiB `model` takes when Ollama loads it: its last placement from the journal (weights +
+    KV + compute per card, at the window it was last loaded with), else the file size + 25%
+    + 1 GiB on one card. None when the model is unknown."""
+    best = None
+    try:
+        for pl in (tel().placements() or {}).values():
+            if _same_model(pl.get("model"), model) and (best is None or pl["ts"] > best["ts"]):
+                best = pl
+    except Exception:
+        best = None
+    if best:
+        per = [sum(float(v.get(k) or 0) for k in ("model_mib", "kv_mib", "compute_mib"))
+               for v in (best.get("gpus") or {}).values()]
+        per = [x for x in per if x > 0]
+        if per:
+            return {"total_mib": round(sum(per)), "cards": len(per), "source": "placement"}
+    try:
+        size = next((m.get("size") for m in get_installed() if _same_model(m.get("name"), model)), None)
+    except Exception:
+        size = None
+    if size:
+        return {"total_mib": round(size / 2 ** 20 * 1.25 + 1024), "cards": 1, "source": "file size estimate"}
+    return None
+
+
+def _lease_busy():
+    with _inflight_lock:
+        return {r.get("model") for r in _inflight.values() if r.get("model")}
+
+
+def _lease_unload(model):
+    ok = unload_model(model)
+    log(f"[gpu-lease] unload {model}: {'done' if ok else 'FAILED (still loaded)'}")
+    return ok
+
+
+def _lease_emit(type, message, severity, meta):
+    log(f"[gpu-lease] {message}")
+    emit_event(type, message, severity=severity, entity_type="gpu",
+               entity_id=meta.get("gpu") if meta.get("gpu") is not None else meta.get("model"),
+               meta=meta, source="gpulease")
+
+
+def _lease_store(lease, end_reason, detail):
+    tel().upsert_lease(lease, end_reason, detail)
+
+
+ARB = gpulease.GpuArbiter(
+    gpus=lambda: _lease_gpus(), loaded=lambda: _lease_loaded(), need_for=lambda m: model_vram_need(m),
+    busy_models=lambda: _lease_busy(), unload=lambda m: _lease_unload(m),
+    kept_warm=lambda: kept_warm_models(), emit=lambda *a: _lease_emit(*a),
+    store=lambda *a: _lease_store(*a), cap_frac=GPU_LEASE_CAP_FRAC)
+
+
+def gpu_load_ticket(model, base=None, wait_s=None, aborted=None):
+    """The load gate for `model` when Ollama does not hold it yet; None when it is loaded (no load
+    happens). Raises gpulease.GpuBusy. Released by the caller (first byte / end of request) or by the
+    journal's "llama-server started" line, whichever comes first."""
+    if model_loaded_now(model, base):
+        return None
+    return ARB.ollama_load(model, wait_s=GPU_LEASE_OLLAMA_WAIT_S if wait_s is None else wait_s, aborted=aborted)
+
+
+def gpu_status():
+    """Read-only GPU state for local programs (GET /api/gpu/status): the streamed nvidia-smi sample,
+    the leases and the per-card budget. Programs read this instead of running nvidia-smi."""
+    gpus = cached("gpu", 2, get_gpu) or []
+    pv = cached("gpu_pv", 2, gpu_pv_snapshot)
+    arb = ARB.status()
+    return {"ts": time.time(), "gpus": [{k: g.get(k) for k in ("index", "name", "total", "used", "free", "util",
+                                                                "temp", "power", "sample_age_s")} for g in gpus],
+            "ollama": [{"name": m["name"], "vram": m["vram"], "until": m.get("until")}
+                       for m in (cached("loaded", 2, get_loaded) or [])],
+            "leases": arb["leases"], "cards": arb["cards"], "gate": arb["gate"], "cap_frac": arb["cap_frac"],
+            "gpu_pv": {"state": pv.get("state"), "reasons": [r.get("message") for r in pv.get("reasons") or []]}}
 
 
 def load_notes():
@@ -3447,6 +3581,7 @@ def dash_data():
         "task": cached("task", 20, get_task),
         "usage": compute_savings(),
         "policy": policy_snapshot(),
+        "gpu_leases": ARB.status(),
         "inflight": inflight_snapshot(),
         "recent": list(_recent),
         "proxy": list(_proxy),
@@ -3601,6 +3736,8 @@ def telemetry_api(path, query):
         return {"file": TELEMETRY_FILE, "counts": tel().counts()}
     if path == "/_dash/backups":
         return ops.backups_report()
+    if path == "/_dash/leases":
+        return {"live": ARB.status(), "history": tel().leases(since=since, limit=int(one("limit", 50) or 50))}
     if path == "/_dash/swaps":
         return ops.swaps_report(tel(), days=int(one("days", 14) or 14))
     return None
@@ -3618,6 +3755,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path.split("?", 1)[0] == "/api/policy":
             self._policy_api()
+            return
+        if self.path.startswith("/api/gpu/"):
+            self._gpu_api()
             return
         if self.path.split("?", 1)[0] in ("/", "/dashboard", "/index.html"):
             if not self._authorised():
@@ -3651,7 +3791,7 @@ class Handler(BaseHTTPRequestHandler):
                                           "/_dash/events", "/_dash/gpu", "/_dash/placements",
                                           "/_dash/telemetry", "/_dash/health", "/_dash/runs",
                                           "/_dash/trace", "/_dash/models", "/_dash/intel",
-                                          "/_dash/backups", "/_dash/swaps"):
+                                          "/_dash/backups", "/_dash/swaps", "/_dash/leases"):
             u = urlparse(self.path)
             try:
                 body = telemetry_api(u.path, u.query)
@@ -3747,11 +3887,17 @@ class Handler(BaseHTTPRequestHandler):
         self._passthrough("GET")
 
     def do_DELETE(self):
+        if self.path.startswith("/api/gpu/"):
+            self._gpu_api()
+            return
         self._passthrough("DELETE")
 
     def do_POST(self):
         if self.path.split("?", 1)[0] == "/api/policy":
             self._policy_api()
+            return
+        if self.path.startswith("/api/gpu/"):
+            self._gpu_api()
             return
         if self.path.split("?", 1)[0] == "/_dash/action":
             self._dash_action()
@@ -4013,6 +4159,22 @@ class Handler(BaseHTTPRequestHandler):
                           "model": model, "status": status, "bytes": nbytes,
                           "ms": int((time.monotonic() - t0) * 1000)})
 
+        ticket = None
+        if method == "POST" and model and path in GPU_LOAD_PASSTHROUGH:
+            try:                                  # an embedding/completion model load is a GPU load too
+                ticket = gpu_load_ticket(model)
+            except gpulease.GpuBusy as e:
+                _rec("gpu_leased")
+                self._send_bytes(503, "application/json", json.dumps(
+                    {"error": f"gateway: GPU busy, {model} cannot load now: {e}", "code": "gpu_leased"}).encode())
+                return
+        try:
+            self._passthrough_send(method, payload, _rec, ticket)
+        finally:
+            if ticket:
+                ticket.release()
+
+    def _passthrough_send(self, method, payload, _rec, ticket=None):
         try:
             req = urllib.request.Request(UPSTREAM + self.path, data=payload, method=method)
             for h in ("Content-Type", "Accept"):
@@ -4029,6 +4191,8 @@ class Handler(BaseHTTPRequestHandler):
             self._send_bytes(502, "application/json",
                              json.dumps({"error": f"gateway upstream: {e}"}).encode())
             return
+        if ticket:
+            ticket.release()                      # headers back = the model answered, so it is loaded
         self.send_response(resp.status)
         self.send_header("Content-Type", resp.headers.get_content_type() or "application/json")
         self.send_header("Connection", "close")
@@ -4214,6 +4378,7 @@ class Handler(BaseHTTPRequestHandler):
         # that skips the explicit cleanup — a client disconnect while we send response
         # headers, fallback exhaustion, an encode error — leaks the tracker entry, which
         # then sits on the dashboard stuck at "connecting…" until the 30-min stale sweep.
+        _tickets = []          # GPU load gate tickets (gpulease.py), released at the latest in the finally
         try:
             with _GenSlot(backend_for(model)) as slot:  # one generation at a time on THIS model's GPU
                 inflight_update(rid, phase="running", run_at=time.monotonic())
@@ -4271,6 +4436,29 @@ class Handler(BaseHTTPRequestHandler):
                         elif DISABLE_THINKING and is_thinking_model(m):
                             payload["think"] = False
                     data = json.dumps(payload).encode()
+                    # a load of a model Ollama does not hold yet goes through the GPU load gate:
+                    # never beside an external program's load, and it must fit beside its leases
+                    _ticket = None
+                    try:
+                        _gw0 = time.monotonic()
+                        _ticket = gpu_load_ticket(m, backend_for(m),
+                                                  aborted=lambda: (_inflight.get(rid) or {}).get("aborted"))
+                        if _ticket:
+                            _tickets.append(_ticket)
+                            if time.monotonic() - _gw0 > 1:
+                                log(f"  #{rid} waited {time.monotonic() - _gw0:.0f}s for the GPU load gate ({m})")
+                    except gpulease.GpuBusy as e:
+                        attempt_flags.add("gpu_leased")
+                        log(f"  #{rid} [GPU] load of {m} refused: {e}")
+                        record({**base_row, "t": _now(), "ts_end": time.time(),
+                                "model": m, "in": 0, "out": 0, "ctx": ctx, "fallback": m != model,
+                                "route": "fallback" if m != model else route,
+                                "status": "refused", "error": str(e), "flags": sorted(attempt_flags),
+                                **inflight_timings(rid), "ms": int((time.monotonic() - t0) * 1000)})
+                        self._reply_error(hb, 499 if e.reason == "aborted" else 503, oai,
+                                          f"gateway: GPU busy, {m} cannot load now: {e}",
+                                          "server_error", code="gpu_leased")
+                        return
                     inflight_update(rid, gen_start=time.monotonic(), first_byte=None)
                     try:
                         # the connection is registered BEFORE the wait for the first
@@ -4280,11 +4468,15 @@ class Handler(BaseHTTPRequestHandler):
                                              on_connect=lambda c: inflight_attach(rid, c))
                         inflight_attach(rid, resp, anchor=False)
                         first = resp.read(1)
+                        if _ticket:
+                            _ticket.release()            # a first byte means the model is loaded
                         if not first:
                             raise IOError("empty upstream response")
                         if streaming:
                             set_read_timeout(resp, READ_TIMEOUT_STREAM)
                     except Exception as e:
+                        if _ticket:
+                            _ticket.release()
                         last = (i == len(chain) - 1)
                         with _inflight_lock:
                             _row = _inflight.get(rid) or {}
@@ -4538,6 +4730,8 @@ class Handler(BaseHTTPRequestHandler):
                             "ms": int((time.monotonic() - t0) * 1000)})
                     return
         finally:
+            for _t in _tickets:
+                _t.release()
             if hb:
                 hb.stop()
             inflight_end(rid)
@@ -4584,6 +4778,73 @@ class Handler(BaseHTTPRequestHandler):
         tin, tout, _dr = extract_token_counts(raw)
         add_usage(payload.get("model", ""), tin, tout, {"vetoed_round"})
         return nat
+
+    def _gpu_api(self):
+        """GPU leases (gpulease.py). GET /api/gpu/status: read-only GPU state for local programs
+        (loopback or the LAN token, like the dashboard). Writes need the gateway token
+        (X-Gateway-Token, lan-token.txt) AND loopback unless GPU_LEASE_ALLOW_LAN=1:
+          POST   /api/gpu/lease               {client, gpu, mb, ttl_s, purpose, wait_s, resident}
+          POST   /api/gpu/lease/<id>/renew    {used_mb, loaded}
+          POST   /api/gpu/lease/<id>/release  (or DELETE /api/gpu/lease/<id>)"""
+        path = self.path.split("?", 1)[0].rstrip("/")
+        def reply(code, obj):
+            self._send_bytes(code, "application/json", json.dumps(obj, default=str).encode())
+        if self.command == "GET":
+            if not self._authorised():
+                self._deny()
+                return
+            if path in ("/api/gpu/status", "/api/gpu/leases"):
+                reply(200, gpu_status())
+            else:
+                reply(404, {"error": "unknown GPU path"})
+            return
+        if not (self._is_local() or GPU_LEASE_ALLOW_LAN):
+            reply(403, {"error": "GPU leases are localhost-only"})
+            return
+        want = lan_token()
+        if not want or (self.headers.get("X-Gateway-Token") or "").strip() != want:
+            reply(401, {"error": "GPU leases need the gateway token in X-Gateway-Token "
+                                 "(~/ollama-gateway/lan-token.txt)"})
+            return
+        length = int(self.headers.get("Content-Length", 0) or 0)
+        try:
+            body = json.loads(self.rfile.read(length) or b"{}") if length else {}
+            if not isinstance(body, dict):
+                raise ValueError
+        except Exception:
+            reply(400, {"error": "bad json"})
+            return
+        parts = path.split("/")          # ['', 'api', 'gpu', 'lease', <id>, <verb>]
+        if self.command == "POST" and path == "/api/gpu/lease":
+            try:
+                lease = ARB.acquire(body.get("client"), body.get("gpu", 0), body.get("mb"), body.get("ttl_s"),
+                                    body.get("purpose", ""), body.get("wait_s", 30), bool(body.get("resident")))
+            except ValueError as e:
+                reply(400, {"error": str(e)})
+                return
+            except gpulease.GpuBusy as e:
+                self._send_bytes(503, "application/json", json.dumps(
+                    {"error": str(e), "reason": e.reason, "detail": e.detail}, default=str).encode(),
+                    [("Retry-After", "30")])
+                return
+            reply(200, dict(lease, renew_every_s=max(5, lease["ttl_s"] // 3)))
+            return
+        if len(parts) >= 5 and parts[3] == "lease":
+            lid = parts[4]
+            verb = parts[5] if len(parts) > 5 else ("release" if self.command == "DELETE" else "")
+            if verb == "renew" and self.command == "POST":
+                got = ARB.renew(lid, body.get("used_mb"), bool(body.get("loaded")))
+                if got is None:
+                    reply(404, {"error": f"no lease {lid}: it expired or the gateway restarted; acquire again "
+                                         "(resident=true for memory already loaded)"})
+                else:
+                    reply(200, got)
+                return
+            if verb == "release":
+                ok = ARB.release(lid, str(body.get("reason") or "released")[:80])
+                reply(200 if ok else 404, {"released": ok})
+                return
+        reply(404, {"error": "unknown GPU path"})
 
     def _policy_api(self):
         """GET: the active policy and recent veto events. POST (localhost only): set,
@@ -4685,6 +4946,12 @@ def main():
     load_control()
     load_notes()
     tel()
+    try:                                       # leases live in memory: the old process's ended with it
+        n = tel().close_open_leases("gateway restart")
+        if n:
+            log(f"[gpu-lease] {n} lease(s) of the previous process closed; holders re-register on their next renew")
+    except Exception as e:
+        print(f"[gpu-lease] {e!r}", file=sys.stderr)
     seed_calibration()
     emit_event("gateway.started", f"gateway started on :{LISTEN_PORT} (pid {os.getpid()})",
                meta={"port": LISTEN_PORT, "upstream": UPSTREAM})

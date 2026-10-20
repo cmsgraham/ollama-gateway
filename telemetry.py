@@ -56,6 +56,12 @@ CREATE TABLE IF NOT EXISTS pv_samples(
   t INTEGER PRIMARY KEY, dxg INTEGER, warn INTEGER, smi_age REAL, smi_latency REAL, state TEXT);
 
 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
+
+CREATE TABLE IF NOT EXISTS gpu_leases(
+  id TEXT PRIMARY KEY, client TEXT, gpu INTEGER, mb INTEGER, purpose TEXT, state TEXT,
+  requested_at REAL, granted_at REAL, loaded_at REAL, ended_at REAL, end_reason TEXT,
+  used_mb INTEGER, resident INTEGER, evicted TEXT, detail TEXT);
+CREATE INDEX IF NOT EXISTS gpu_leases_req ON gpu_leases(requested_at);
 """
 
 RANGES = {"15m": 900, "1h": 3600, "6h": 21600, "24h": 86400, "7d": 604800}
@@ -605,6 +611,49 @@ class Store:
                         "energy_wh": round((r["power"] or 0) * hours, 1)})
         return out
 
+    # ----------------------------------------------------------- GPU leases
+    def upsert_lease(self, lease, end_reason=None, detail=None):
+        """One row per lease (gpulease.py), rewritten on every state change: who
+        reserved how much of which card, when it was granted, confirmed loaded and
+        ended, and why it ended (released / expired / refused / gateway restart)."""
+        with self._lock:
+            self._db.execute(
+                "INSERT OR REPLACE INTO gpu_leases(id,client,gpu,mb,purpose,state,requested_at,granted_at,"
+                "loaded_at,ended_at,end_reason,used_mb,resident,evicted,detail) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (lease["id"], lease.get("client"), lease.get("gpu"), lease.get("mb"), lease.get("purpose"),
+                 lease.get("state"), lease.get("requested_at"), lease.get("granted_at"), lease.get("loaded_at"),
+                 lease.get("ended_at"), end_reason or lease.get("end_reason"), lease.get("used_mb"),
+                 1 if lease.get("resident") else 0, json.dumps(lease.get("evicted") or []),
+                 json.dumps(detail, default=str) if detail is not None else None))
+            self._db.commit()
+
+    def leases(self, since=None, limit=50):
+        """Lease history, newest first."""
+        sql, args = "SELECT * FROM gpu_leases", []
+        if since is not None:
+            sql += " WHERE requested_at >= ?"
+            args.append(since)
+        sql += " ORDER BY requested_at DESC LIMIT ?"
+        args.append(int(limit))
+        with self._lock:
+            rows = self._db.execute(sql, args).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["evicted"] = json.loads(d["evicted"]) if d["evicted"] else []
+            d["detail"] = json.loads(d["detail"]) if d["detail"] else None
+            d["resident"] = bool(d["resident"])
+            out.append(d)
+        return out
+
+    def close_open_leases(self, reason="gateway restart", ts=None):
+        """Leases live in memory: at start every row still open ended with the old process."""
+        with self._lock:
+            cur = self._db.execute("UPDATE gpu_leases SET ended_at=?, end_reason=?, state='ended' "
+                                   "WHERE ended_at IS NULL", (ts or time.time(), reason))
+            self._db.commit()
+            return cur.rowcount
+
     # --------------------------------------------------------------- events
     def add_event(self, type, message, severity="info", source="gateway", entity_type=None,
                   entity_id=None, meta=None, correlation_id=None, ts=None):
@@ -802,6 +851,7 @@ class Store:
             self._db.execute("DELETE FROM pv_samples WHERE t < ?", (int(now - GPU_KEEP_SECONDS),))
             self._db.execute("DELETE FROM requests WHERE ts < ?", (now - REQUEST_KEEP_SECONDS,))
             self._db.execute("DELETE FROM events WHERE ts < ?", (now - EVENT_KEEP_SECONDS,))
+            self._db.execute("DELETE FROM gpu_leases WHERE requested_at < ?", (now - EVENT_KEEP_SECONDS,))
             self._db.commit()
 
     def counts(self):

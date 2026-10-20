@@ -200,3 +200,55 @@ processing collapsed to ~60 tok/s and every big turn died on the stall watchdog
 Related: the stall watchdog scales its allowance with prompt size
 (`STALL_EXTRA_PER_TOK`), and its clock starts when the generation starts, not
 when the request begins queueing behind the mutex.
+
+## GPU leases: the gateway arbitrates the cards (2026-10-19)
+
+Ollama is not the only GPU user on this box: the voice lab (`~/voicelab`, PyTorch TTS
+workers) loaded onto GPU 0 behind Ollama's back. Ollama's scheduler re-reads the driver's free
+memory before each load and keeps `OLLAMA_GPU_OVERHEAD` back, so it sees another process only
+once that process HAS allocated; it cannot know about a load that is about to happen, and it has
+no reservation API. Two loads racing into one card at 92-95 % VRAM is the pattern that preceded
+the 2026-10-05 host freeze. TTS engines cannot run inside Ollama (it serves GGUF LLMs only), so
+"through Ollama" means: coordinated by the gateway. The design is the standard one for sharing a
+device between independent servers on one host - a broker that grants **leases** (a reservation
+with a heartbeat, as etcd/Consul sessions or a Kubernetes extended resource) through admission
+control against a per-card budget. MIG and MPS memory limits, the hardware/driver answers, do not
+exist on an RTX 3090 under WSL2. Code: `gpulease.py`; tests: `tests/test_gpulease.py`.
+
+- **Lease API** (writes need `X-Gateway-Token` = `lan-token.txt` and loopback, unless
+  `GPU_LEASE_ALLOW_LAN=1`):
+  - `POST /api/gpu/lease {client, gpu, mb, ttl_s=60, purpose, wait_s=30, resident=false}` blocks up
+    to `wait_s` and answers the lease (`state: "loading"`, `renew_every_s`) or 503 with `reason`
+    (`no_room`, `load_in_progress`, `gpu_state_unknown`) and the card's numbers.
+  - `POST /api/gpu/lease/<id>/renew {used_mb, loaded}`: extends by `ttl_s`; `loaded: true` confirms
+    the load. The answer carries `revoke_requested` (see below). 404 = the lease is gone (expired, or
+    the gateway restarted: leases live in memory) - acquire again with `resident: true` for memory that
+    is already loaded.
+  - `POST /api/gpu/lease/<id>/release` or `DELETE /api/gpu/lease/<id>`.
+  - `GET /api/gpu/status` (loopback or token, read-only): the streamed nvidia-smi sample, Ollama's
+    loaded models, the leases, the per-card budget and the GPU-PV verdict. **Programs read this
+    instead of running nvidia-smi** (each call is 5 dxg kernel lines; see the host GPU link section).
+- **One load at a time across both cards** (the load gate). A granted lease holds it until the client
+  confirms `loaded` (at most `LOAD_TIMEOUT_S` = 180 s); an Ollama load (smart path, embedding/completion
+  passthrough, the Switch action) holds it until the journal's `llama-server started` line, the first
+  byte, or the end of the request. Ollama loads of models already resident do not touch it.
+- **Budget per card** = `GPU_LEASE_CAP_FRAC` (0.90) x total - used - outstanding, where outstanding is
+  what leases reserved and have not allocated yet (`mb - used_mb` the client reports). A lease is
+  granted only inside it: the 10 % headroom is hard.
+- **Making room**: when a lease does not fit, the gateway unloads idle Ollama models (never one that is
+  generating or queued; not-kept-warm first) through Ollama's API, waits for a fresh nvidia-smi sample,
+  and checks again on every pass until `wait_s`.
+- **Ollama beside leases**: with no lease anywhere nothing changes for Ollama. While leases exist, a load
+  is checked against the budget with its size from the last placement in the journal (weights + KV +
+  compute per card, at its pinned window; file size + 25 % + 1 GiB if never seen). If it does not fit:
+  idle Ollama models are unloaded, the held leases on the short card get `revoke_requested` (the client
+  unloads when idle), and after `GPU_LEASE_OLLAMA_WAIT_S` (240 s) the request gets 503 `gpu_leased`
+  (OpenAI error code `gpu_leased`; status `refused`, flag `gpu_leased` on its record).
+- **Where it shows**: GPUs page "GPU leases" (plannable MB per card, the load gate, active leases with
+  holder / reserved / holds / since / expires, and 24 h history); `/_dash/data` -> `gpu_leases`;
+  `/_dash/leases?range=` (live + history); `telemetry.db` table `gpu_leases`; events `gpu.lease_*`,
+  `gpu.ollama_load_held`, `gpu.ollama_load_refused`.
+- **Limits**: Ollama does not say which card a single-GPU runner is on (its runner's CUDA0 is whichever
+  card it picked), so a single-card model's size is assumed to land on the card with the most free
+  memory. A reload because `num_ctx` changed is not seen as a load. Programs that bypass the gateway are
+  not arbitrated: every GPU program on this host must lease.
