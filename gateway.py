@@ -412,11 +412,54 @@ AGENTIC_CTX = 262144
 # ~60 tok/s, so every big Cline turn dies on the stall watchdog ("empty response" loop
 # observed 2026-08-31). A smaller pinned window keeps the KV cache affordable and the
 # model fast; fallback models keep their own entry or the default.
-AGENTIC_CTX_BY_MODEL = {}   # pooled 48GB (both 3090s): every model runs at full AGENTIC_CTX. Was {qwen3-coder:30b:163840} only because single-GPU could not fit 35GB; reverted 2026-09-29.
+AGENTIC_CTX_BY_MODEL = {    # Per-model CEILING for the growing optimizer below (the max window the model may use).
+                            # The optimizer keeps the ACTUAL window proportional to the prompt, so a model only
+                            # reaches its ceiling on a genuinely huge conversation. A model NOT listed here uses
+                            # AGENTIC_CTX as its ceiling.
+    "qwen3.8:27b-uncensored": 262144,
+    "qwen3.8:27b-uncensored-64k": 65536,
+}   # pooled 48GB (both 3090s). Was {qwen3-coder:30b:163840} only because single-GPU could not fit 35GB; reverted 2026-09-29.
                             # qwen3.8:27b was pinned at 163840 for one hour on 2026-10-05 on a wrong estimate (65 attention
                             # layers); the architecture is hybrid and measured 23.0 GB resident at 163840, ~26 GB at 262144.
-                                                     # = the stall death-loop. For a safe 262k
-                                                     # halve the KV first: OLLAMA_KV_CACHE_TYPE=q4_0
+
+# --- growing context optimizer for agentic clients (Cline) (2026-10-26) --------------------
+# A FIXED agentic window is wrong in one direction: too small refuses a grown conversation
+# (66k prompt > 64k window), too large is slow on every short turn (big KV setup) and may not
+# fit beside other GPU users. Instead, size num_ctx to the prompt from a ladder and GROW with
+# the conversation: short threads run at a small fast window; the window steps up (one model
+# reload) only when the prompt climbs past it, with slack so it doesn't re-cross next turn; and
+# it steps back DOWN only when a clearly smaller conversation starts (a new Cline task), so a
+# normal turn-to-turn wobble never triggers a reload. Capped per model by AGENTIC_CTX_BY_MODEL.
+AGENTIC_CTX_LADDER = [32768, 65536, 98304, 131072, 163840, 196608, 262144]
+AGENTIC_GROW_HEADROOM = 1.25   # when growing, pick a bucket ~25% above the need so it has room to grow into
+AGENTIC_SHRINK_BELOW = 0.45    # only shrink when the need drops below this fraction of the current window
+_agentic_ctx_last = {}         # model -> last chosen num_ctx (hysteresis; avoids reload churn)
+_agentic_ctx_lock = threading.Lock()
+
+
+def agentic_ctx_ceiling(model):
+    return AGENTIC_CTX_BY_MODEL.get(model, AGENTIC_CTX)
+
+
+def choose_agentic_ctx(model, prompt_tokens):
+    """The num_ctx to run `model` at for an agentic request of `prompt_tokens`: the smallest
+    ladder bucket that holds the prompt + an output budget, grown with slack and never shrunk
+    except for a clearly smaller conversation. Returns a value <= the model's ceiling."""
+    ceil = agentic_ctx_ceiling(model)
+    need = int(prompt_tokens * CTX_ESTIMATE_SAFETY) + max(OUTPUT_HEADROOM_TOKENS, CTX_MIN_OUTPUT)
+    ladder = [b for b in AGENTIC_CTX_LADDER if b <= ceil] or [min(AGENTIC_CTX_LADDER[0], ceil)]
+    target = next((b for b in ladder if b >= need), ladder[-1])
+    with _agentic_ctx_lock:
+        last = _agentic_ctx_last.get(model)
+        if last is None or target > last:                      # first use, or the prompt outgrew the window
+            grow = next((b for b in ladder if b >= int(need * AGENTIC_GROW_HEADROOM)), ladder[-1])
+            chosen = max(grow, target)
+        elif target < last and need <= last * AGENTIC_SHRINK_BELOW:  # a new, clearly smaller conversation
+            chosen = target
+        else:                                                   # absorb the wobble, keep the window (no reload)
+            chosen = last
+        _agentic_ctx_last[model] = chosen
+    return chosen
 
 # Runaway-output guard — SCOPED TO AGENTIC CLIENTS ONLY (Cline). Cline sometimes lets the
 # model generate until it fills the whole context (observed 23k+ output tokens → ~6-min
@@ -4289,10 +4332,16 @@ class Handler(BaseHTTPRequestHandler):
             client_ctx = int(client_ctx) if client_ctx else 0
         except (TypeError, ValueError):
             client_ctx = 0
+        _ua = self.headers.get("User-Agent", "") or ""
+        _client = (self.client_address[0] if self.client_address else "") or ""
+        _src = classify_source(_ua, _client, self.path, bool(body.get("tools")), requested)
         if agentic:
-            # fixed -> no reloads mid-task; per-model cap where the full window
-            # doesn't fit in VRAM (see AGENTIC_CTX_BY_MODEL)
-            ctx = AGENTIC_CTX_BY_MODEL.get(model, AGENTIC_CTX)
+            # grow the window with the conversation (ladder + hysteresis), capped per model —
+            # small fast window for short threads, steps up only as the prompt climbs.
+            # Size from the CALIBRATED token count: the character estimate undercounts ~2x for
+            # tool/reasoning traffic, so the raw estimate picked a window too small, Ollama
+            # refused the prompt, and the request fell back to the base model at full context.
+            ctx = choose_agentic_ctx(model, calibrated_tokens(ptok, _src, "typical"))
         elif client_ctx:
             ctx = min(max(ctx, client_ctx), CTX_CAP)  # honor a larger client request, don't shrink
         # ------------------------------------------------------------------------------
@@ -4318,9 +4367,6 @@ class Handler(BaseHTTPRequestHandler):
         if ptok > BIG_CTX_WARN:
             tnote += " [BIG-CTX]"
 
-        _ua = self.headers.get("User-Agent", "") or ""
-        _client = (self.client_address[0] if self.client_address else "") or ""
-        _src = classify_source(_ua, _client, self.path, bool(body.get("tools")), requested)
         # the wait for the first token is sized from the prompt (see PREFILL_*)
         ptok_cal = calibrated_tokens(ptok, _src)
         allowance = prefill_allowance(ptok_cal, streaming)
@@ -4408,8 +4454,8 @@ class Handler(BaseHTTPRequestHandler):
                     payload = dict(body)
                     payload["model"] = m
                     opts = dict(payload.get("options") or {})
-                    if agentic:                     # a fallback keeps ITS OWN pinned window
-                        ctx = AGENTIC_CTX_BY_MODEL.get(m, AGENTIC_CTX)
+                    if agentic:                     # a fallback gets its own right-sized window
+                        ctx = choose_agentic_ctx(m, ptok_fit)   # calibrated real-size estimate
                     opts["num_ctx"] = ctx
                     if out_cap:                              # runaway-output guard (agentic only, tighten-only)
                         cur = opts.get("num_predict")
