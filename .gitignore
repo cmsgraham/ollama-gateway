@@ -26,3 +26,5 @@ revert-both-gpu-backup/
 orch-mode.json
 # Claude usage history (claude_usage.py): rebuilt from the transcripts
 claude-usage.db
+# Image chat sessions (imagechat.py)
+imagechat/

@@ -47,6 +47,7 @@ import ops        # noqa: E402  (operator panels: backups, model swaps, local-bu
 import gpulease   # noqa: E402  (GPU leases: the gateway arbitrates the cards between Ollama and other programs)
 import orchestrator  # noqa: E402  (GPU orchestrator: named workloads, the auto/manual switch, the view)
 import claude_usage  # noqa: E402  (Claude plan history from the Claude Code transcripts)
+import imagechat     # noqa: E402  (Image chat: prompt writer -> ComfyUI FLUX.2 -> picture, fixes by chat)
 from datetime import date, datetime, timedelta, timezone
 
 # ------------------------------ CONFIG ---------------------------------------
@@ -3908,6 +3909,9 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.startswith("/_dash/") and not self._authorised():
             self._deny()
             return
+        if self.path.startswith("/_dash/image/"):
+            self._image_get()
+            return
         if self.path.split("?", 1)[0] == "/_dash/claude/usage":
             try:
                 body = claude_usage.summary()
@@ -4043,6 +4047,9 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.split("?", 1)[0] == "/_dash/agentci/roles":
             self._agentci_action(target="/api/roles")
             return
+        if self.path.split("?", 1)[0] == "/_dash/image/send":
+            self._image_send()
+            return
         if self.path.split("?", 1)[0] == "/_dash/agentci/usage":
             self._agentci_action(target="/api/usage")
             return
@@ -4116,6 +4123,49 @@ class Handler(BaseHTTPRequestHandler):
                 {"reply": f"I could not reach the local model ({str(e)[:160]}). The live "
                           f"state is still on this page.", "model": model,
                  "error": True}).encode())
+
+    def _image_get(self):
+        u = urlparse(self.path)
+        q = parse_qs(u.query)
+        try:
+            if u.path == "/_dash/image/file":
+                p = imagechat.image_path((q.get("f") or [""])[0])
+                if not p:
+                    self._send_bytes(404, "text/plain", b"no such image")
+                    return
+                with open(p, "rb") as fh:
+                    data = fh.read()
+                self.send_response(200)
+                self.send_header("Content-Type", "image/png")
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "max-age=86400")
+                self.end_headers()
+                self.wfile.write(data)
+                return
+            if u.path == "/_dash/image/sessions":
+                body = {"sessions": imagechat.sessions(), "comfy_up": imagechat.comfy_up()}
+            elif u.path == "/_dash/image/session":
+                body = {**imagechat.load((q.get("id") or [""])[0]), "comfy_up": imagechat.comfy_up()}
+            else:
+                self._send_bytes(404, "application/json", b'{"error":"unknown image path"}')
+                return
+        except (ValueError, OSError) as e:
+            self._send_bytes(404, "application/json", json.dumps({"error": str(e)}).encode())
+            return
+        self._send_bytes(200, "application/json", json.dumps(body, default=str).encode())
+
+    def _image_send(self):
+        if not self._authorised():
+            self._deny()
+            return
+        try:
+            length = int(self.headers.get("Content-Length", 0) or 0)
+            req = json.loads(self.rfile.read(length) or b"{}")
+            sid, i = imagechat.send(req.get("text"), req.get("sid") or None, req.get("options") or {})
+        except (ValueError, OSError, json.JSONDecodeError) as e:
+            self._send_bytes(400, "application/json", json.dumps({"error": str(e)}).encode())
+            return
+        self._send_bytes(200, "application/json", json.dumps({"sid": sid, "turn": i}).encode())
 
     def _agentci_action(self, target="/api/action"):
         """Proxy a pipeline control action (run/next/auto/resume/stop) to
@@ -5123,6 +5173,7 @@ def main():
     threading.Thread(target=dxg_follower, daemon=True).start()
     threading.Thread(target=gpu_sampler, daemon=True).start()
     threading.Thread(target=watchdog, daemon=True).start()
+    imagechat.recover()
     claude_usage.start(project_urls=lambda: [p["url"] for p in agentci_projects()],
                        project_roots=lambda: [p.get("root") for p in agentci_project_states() if p.get("root")],
                        log=log)

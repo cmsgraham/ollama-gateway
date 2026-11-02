@@ -1620,6 +1620,19 @@ agentci:{title:'agent-ci',
    }catch(e){acOffline();return}
    acRender(st,tr);
  }},
+images:{title:'Images',
+ skel:()=>`<div class="ic">
+   <div class="iclist"><button class="btn" onclick="icNew()">+ New</button><div id="icsess"></div></div>
+   <div class="icmain"><div id="icbar"></div><div class="icthread" id="icthread"></div>
+     <div class="iccomp">
+       <textarea id="ictext" rows="2" placeholder="Describe the picture, or what to fix in the last one…" onkeydown="if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();icSend()}"></textarea>
+       <div class="icopts">
+         <select id="icaspect" title="shape"><option value="">auto shape</option><option>square</option><option>portrait</option><option>landscape</option><option>wide</option><option>tall</option></select>
+         <label title="Draft: 1 MP, no repair, about a third of the time. Untick for the full-quality picture (2 MP + face/hand repair + 2x upscale)."><input type="checkbox" id="icdraft"> draft</label>
+         <label title="Face and hand repair, then a 2x upscale"><input type="checkbox" id="icrepair" checked> fix faces &amp; hands</label>
+         <select id="icwriter" title="who writes the image prompt"><option value="claude">prompt: Claude Haiku</option></select>
+         <span style="flex:1"></span><button class="btn warn" id="icsendb" onclick="icSend()">Send</button></div></div></div></div>`,
+ update(d){icTick(d);}},
 overview:{title:'Overview',
  skel:()=>`<div id="ovattn"></div>
    <div class="tiles" id="ovusage"></div>
@@ -2401,6 +2414,83 @@ function ovClaudeHist(H){
     <table style="margin-top:10px"><tr><th>${_chMode==='week'?'Plan week (Tue 03:00)':'Month'}</th><th class="num">API value</th><th class="num" title="per-day rate vs the period before">Δ /day</th><th class="num">$ / day</th><th class="num">You</th><th class="num">Pipeline</th><th class="num">Output</th><th class="num">Cache read</th><th class="num">Msgs</th>${_chMode==='week'?'<th class="num" title="highest weekly plan utilization agent-ci read that week">Peak weekly</th>':''}</tr>${rows}</table>
     <div class="faint" style="font-size:11px;margin-top:6px">From the Claude Code transcripts on this machine (both homes)${H.since?' since '+esc(H.since):''}; Claude Code deletes transcripts after 30 days, the gateway keeps every row it has read. ${H.scan&&H.scan.last_scan?'Scanned '+opsAgo(H.scan.last_scan)+'.':''}</div>`;
 }
+/* ---------- Images: chat -> prompt writer -> ComfyUI FLUX.2 -> picture (gateway imagechat.py) ---------- */
+let _icSid=(()=>{try{return localStorage.getItem('icSid')||''}catch(e){return ''}})(),_icS=null,_icSig='',_icAt=0,_icListAt=0,_icBusy=false;
+const icPending=s=>s&&(s.turns||[]).some(t=>['queued','writing','rendering'].includes(t.status));
+function icSetSid(id){_icSid=id||'';try{localStorage.setItem('icSid',_icSid)}catch(e){};_icS=null;_icSig='';_icAt=0;_icListAt=0;}
+function icNew(){icSetSid('');icPaint();const t=$('ictext');if(t)t.focus();}
+function icOpen(id){icSetSid(id);icTick(D,true);}
+async function icTick(d,force){
+  if(page!=='images')return;
+  const now=Date.now();
+  // writer choices: Claude, or a local model (fits only when ComfyUI leaves the cards room)
+  const w=$('icwriter');if(w&&w.options.length===1&&d&&(d.installed||[]).length){
+    (d.installed||[]).map(m=>m.name).filter(n=>!/embed/.test(n)).forEach(n=>{const o=document.createElement('option');o.value=n;o.textContent='prompt: '+n+' (local)';w.appendChild(o);});}
+  if(force||now-_icListAt>15000){_icListAt=now;
+    try{const L=await(await fetch(withTok('/_dash/image/sessions'),{cache:'no-store'})).json();icList(L);}catch(e){}}
+  if(_icSid&&(force||!_icS||(icPending(_icS)&&now-_icAt>2000)||now-_icAt>30000)){_icAt=now;
+    try{const r=await fetch(withTok('/_dash/image/session?id='+_icSid),{cache:'no-store'});
+      if(r.ok){_icS=await r.json();}else{icSetSid('');}}catch(e){}}
+  icPaint();
+}
+function icList(L){
+  const el=$('icsess');if(!el)return;_icComfy=L.comfy_up;
+  el.innerHTML=(L.sessions||[]).map(x=>`<div class="icsi${x.id===_icSid?' on':''}" onclick="icOpen('${x.id}')">
+     ${x.thumb?`<img loading="lazy" src="${withTok('/_dash/image/file?f='+encodeURIComponent(x.thumb))}">`:'<span class="icph"></span>'}
+     <span>${esc(x.title||'untitled')}<br><span class="faint">${opsAgo(x.updated)} · ${x.turns}</span></span></div>`).join('')||'<div class="faint" style="padding:8px">no chats yet</div>';
+}
+let _icComfy=null;
+function icBar(){
+  const o=(D&&D.orchestrator&&D.orchestrator.mode)||{},img=o.target==='image',up=_icS?_icS.comfy_up:_icComfy;
+  if(up)return `<div class="icbanner ok"><span>Image mode is on · ComfyUI ready on both GPUs · the fxplat pipeline is paused while you work.</span><span style="flex:1"></span>
+    <button class="btn" onclick="if(confirm('Stop ComfyUI and resume the pipeline?'))orchAct('orch_pipeline_mode')">Done: back to Pipeline mode</button></div>`;
+  return `<div class="icbanner"><span>${o.busy?'Switching… ComfyUI is starting (about a minute).':img?'ComfyUI is starting…':'Image mode is off. Starting it pauses the fxplat pipeline and gives ComfyUI both GPUs.'}</span><span style="flex:1"></span>
+    ${o.busy||img?'':`<button class="btn warn" onclick="orchAct('orch_image_mode');setTimeout(()=>icTick(D,true),1500)">Start Image mode</button>`}</div>`;
+}
+function icTurn(t,i){
+  const img=f=>withTok('/_dash/image/file?f='+encodeURIComponent(f));
+  const el=s=>s?Math.round((Date.now()/1000-s)):0,mm=x=>`${Math.floor(x/60)}:${String(x%60).padStart(2,'0')}`;
+  let body='';
+  if(t.status==='queued')body=`<div class="dim">waiting for the previous picture…</div>`;
+  else if(t.status==='writing')body=`<div class="dim"><span class="icspin"></span>writing the prompt…</div>`;
+  else if(t.status==='rendering')body=`<div class="dim"><span class="icspin"></span>${t.mode==='edit'?'editing the last picture':'rendering'} · ${mm(el(t.render_started))} <span class="faint">(${t.options&&t.options.draft?'draft: about 1 min':'full quality: about 3–4 min; the first after a start also loads the model (+3 min)'})</span></div>`;
+  else if(t.status==='error')body=`<div class="s-bad">${esc(t.error||'failed')}</div>`;
+  else if(t.image)body=`<a href="${img(t.image)}" target="_blank" rel="noopener"><img class="icimg" src="${img(t.image)}"></a>`;
+  const meta=t.prompt?`<details class="icmeta"><summary>${esc(t.mode||'')} · ${esc(t.aspect||'')} · seed ${t.seed}${t.finished&&t.render_started?' · '+mm(Math.round(t.finished-t.render_started)):''}</summary><div class="mono">${esc(t.prompt)}</div></details>`:'';
+  const acts=t.status==='done'?`<div class="icacts">
+     <button class="btn" onclick="icVariation(${i})" title="same prompt, new seed">↻ variation</button>
+     ${t.base_image&&t.base_image!==t.image?`<a class="btn" href="${img(t.base_image)}" target="_blank" rel="noopener" title="the render before face/hand repair">before repair</a>`:''}
+     <a class="btn" href="${img(t.image)}" download>download</a></div>`:t.status==='error'?`<div class="icacts"><button class="btn" onclick="icRetry(${i})">try again</button></div>`:'';
+  return `<div class="icu"><div>${esc(t.text)}</div></div>
+    <div class="ica">${t.reply?`<div>${esc(t.reply)}</div>`:''}${body}${meta}${acts}</div>`;
+}
+function icPaint(){
+  const b=$('icbar');if(b){const h=icBar();if(b.innerHTML!==h)b.innerHTML=h;}
+  const th=$('icthread');if(!th)return;
+  // the clock only ticks the view while something renders: a repaint closes open prompt details
+  const sig=JSON.stringify(_icS&&_icS.turns)+'|'+(icPending(_icS)?Math.floor(Date.now()/5000):'')+'|'+_icSid;
+  if(sig===_icSig)return;_icSig=sig;
+  const atBottom=th.scrollHeight-th.scrollTop-th.clientHeight<80;
+  th.innerHTML=_icS&&_icSid?(_icS.turns||[]).map(icTurn).join(''):
+    `<div class="icempty"><b>Type what you want to see.</b><br>A prompt writer turns it into a proper image prompt, FLUX.2 renders it and the faces and hands get a repair pass.<br>Then just say what to change ("make her smile", "the left hand looks wrong", "warmer light", "now at night") and send again.</div>`;
+  document.querySelectorAll('.icsi').forEach(x=>x.classList.toggle('on',x.getAttribute('onclick')===`icOpen('${_icSid}')`));
+  if(atBottom||!th.dataset.seen){th.scrollTop=th.scrollHeight;th.dataset.seen='1';}
+}
+async function icPost(text,extra){
+  if(_icBusy)return;_icBusy=true;
+  const opts={draft:$('icdraft')?$('icdraft').checked:false,repair:$('icrepair')?$('icrepair').checked:true,writer:$('icwriter')?$('icwriter').value:'claude',aspect:$('icaspect')?$('icaspect').value:'',...(extra||{})};
+  try{
+    const r=await fetch(withTok('/_dash/image/send'),{method:'POST',headers:{'Content-Type':'application/json','X-Gateway-Token':TOK},
+      body:JSON.stringify({sid:_icSid||null,text,options:opts})});
+    const b=await r.json();
+    if(!r.ok){alert(b.error||'refused');return false;}
+    if(b.sid!==_icSid)icSetSid(b.sid);
+    _icListAt=0;await icTick(D,true);const th=$('icthread');if(th)th.scrollTop=th.scrollHeight;return true;
+  }catch(e){alert('failed: '+e);return false;}finally{_icBusy=false;}
+}
+async function icSend(){const t=$('ictext');const v=(t.value||'').trim();if(!v)return;if(await icPost(v))t.value='';}
+function icVariation(i){const t=_icS.turns[i];icPost('Variation: same prompt, new seed',{prompt:t.prompt,aspect:t.aspect,mode:'new'});}
+function icRetry(i){const t=_icS.turns[i];icPost(t.text,t.options&&t.options.prompt?{prompt:t.options.prompt}:{});}
 async function ovClaudeSave(){
   const v=+$('ccslider').value/100,msg=$('ccmsg');
   try{
