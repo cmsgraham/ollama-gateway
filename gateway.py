@@ -3489,6 +3489,10 @@ _orch_controls = orchestrator.Controls({
     "pause_cmd": (f"cd {shlex.quote(ORCH_AGENT_CI_HOME)} && .venv/bin/python -m agent_ci.cli "
                   f"--config {shlex.quote(ORCH_PROJECT_HOME + '/config.yaml')} stop"),
     "resume_cmd": (f"rm -f {shlex.quote(ORCH_PROJECT_HOME + '/state/STOP')} && "
+                   # the gateway is a system unit: point systemctl at the user's bus, or it fails
+                   # "Failed to connect to bus" and the loop waits for the next watchdog tick (2026-11-01)
+                   f"XDG_RUNTIME_DIR=/run/user/{os.getuid()} "
+                   f"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{os.getuid()}/bus "
                    f"systemctl --user start agent-ci-watchdog@{ORCH_PROJECT}.service"),
     # retry start: pausing the loop does not free GPU1 until its in-flight step idles, and
     # vs.sh's detached lease retries in the background — re-calling it seats the container
