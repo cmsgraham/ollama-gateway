@@ -3951,6 +3951,7 @@ class Handler(BaseHTTPRequestHandler):
                        "/briefing": "/api/briefing",
                        "/tokens": "/api/tokens",
                        "/roles": "/api/roles",
+                       "/usage": "/api/usage",
                        "/matrix": "/api/matrix",
                        "/task": "/api/task"}
             if sub not in allowed:
@@ -4033,6 +4034,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path.split("?", 1)[0] == "/_dash/agentci/roles":
             self._agentci_action(target="/api/roles")
+            return
+        if self.path.split("?", 1)[0] == "/_dash/agentci/usage":
+            self._agentci_action(target="/api/usage")
             return
         if self.path in SMART_PATHS:
             self._smart_post()

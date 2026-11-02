@@ -1623,6 +1623,7 @@ agentci:{title:'agent-ci',
 overview:{title:'Overview',
  skel:()=>`<div id="ovattn"></div>
    <div class="tiles" id="ovusage"></div>
+   <div class="sec"><h3>Claude plan <span class="cnt" id="ovclaudn" title="Account-wide Claude usage (your own use included) as the pipeline last read it. No Claude job (escalation, spec writer, spec review, triage) starts while the 5-hour or weekly window is at or above the limit; local models keep working.">?</span></h3><div id="ovclaude"><div class="idle">loading…</div></div></div>
    <div class="tiles" id="ovtiles"></div>
    <div id="ovrecs"></div>
    <div class="sec"><h3>Backups <span class="cnt" id="ovbkn"></span></h3><div id="ovbk"><div class="idle">loading…</div></div></div>
@@ -1655,6 +1656,7 @@ overview:{title:'Overview',
    const errs=(req.failed||0)+(req.aborted||0)+(req.drop||0);
    $('ovattn').innerHTML=attention(h);
    opsTick('bk',withTok('/_dash/backups'),60,'ovbk',opsBackups);
+   opsTick('claude',acUrl('/_dash/agentci/usage'),60,'ovclaude',ovClaude);
    $('ovrng').textContent=rangeLabel();$('ovtrf').textContent=rangeLabel();
    $('ovtiles').innerHTML=
      kpi({label:'Health',value:badge(h.state),sub:h.reasons.length?`${h.reasons.length} condition${h.reasons.length>1?'s':''} · <a class="obj" href="#/overview">see above</a>`:'no rule fired in the last 15 min',title:'deterministic rules over the last 15 min'})+
@@ -2310,6 +2312,50 @@ function opsDelta(cur,base,label,o){o=o||{};if(cur==null||base==null)return '';c
   const good=o.lowerBetter?d<0:d>0;const pct=base?Math.round(100*d/base):null;
   return `<span class="${good?'s-ok':'s-warn'}">${d>0?'+':'−'}${o.fmt?o.fmt(Math.abs(d)):nf(Math.abs(d))}${pct!=null?' ('+(pct>0?'+':'')+pct+'%)':''}</span> <span class="faint">vs ${escC(label)}</span>`;}
 
+/* Claude plan usage + the guard's limit (agent-ci usage.py; slider = state/usage-limit.json) */
+let _ccDrag=false;
+function ovClaude(U){
+  const el=$('ovclaude');
+  if(_ccDrag&&el)return el.innerHTML;                      // never repaint under a moving slider
+  const n=$('ovclaudn');
+  if(n)n.textContent=U.age_min==null?'no reading yet':`read ${fmtDurS(U.age_min*60)} ago`;
+  const lim=U.limit||0,pct=v=>Math.round((v||0)*100);
+  const row=(k,name)=>{
+    const v=U[k],r=(U.resets||{})[k];
+    const cls=v==null?'':lim&&v>=lim?'bad':lim&&v>=lim*0.8?'warn':'ok';
+    return `<div style="display:grid;grid-template-columns:70px 1fr 54px;gap:10px;align-items:center;margin:6px 0">
+      <span class="dim">${name}</span>
+      <div style="position:relative;height:12px;background:var(--panel2);border:1px solid var(--line2);border-radius:6px;overflow:hidden">
+        <div style="height:100%;width:${Math.min(100,pct(v))}%;background:var(--${cls||'faint'})"></div>
+        ${lim?`<div title="limit ${pct(lim)}%" style="position:absolute;top:0;bottom:0;left:${Math.min(100,pct(lim))}%;width:2px;background:var(--fg)"></div>`:''}
+      </div>
+      <b class="mono ${cls?'s-'+cls:''}" style="text-align:right">${v==null?'—':pct(v)+'%'}</b>
+      <span></span><span class="faint" style="font-size:11px;margin-top:-4px">${r?'resets '+opsWhen(r):''}</span><span></span></div>`;};
+  const base=pct(U.base||U.limit||0.5);
+  const state=U.paused?`<span class="s-bad">Claude jobs paused</span>`:`<span class="s-ok">Claude jobs allowed</span>`;
+  const why=U.raised?` · raised to <b>${pct(lim)}%</b> until the reset (phone answer or temporary override)`:'';
+  return row('five_hour','5-hour')+row('seven_day','weekly')+
+    `<div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-top:12px">
+      <label class="dim" for="ccslider">stop Claude jobs at</label>
+      <input id="ccslider" type="range" min="5" max="100" step="5" value="${base}" style="flex:1;min-width:160px;accent-color:var(--blue)"
+        onpointerdown="_ccDrag=true" onpointerup="_ccDrag=false" onchange="_ccDrag=false"
+        oninput="$('ccval').textContent=this.value+'%';$('ccsave').disabled=(+this.value===${base})">
+      <b class="mono" id="ccval" style="min-width:42px">${base}%</b>
+      <button class="btn" id="ccsave" disabled onclick="ovClaudeSave()">set</button>
+      <button class="btn" onclick="$('ccslider').value=50;$('ccslider').oninput()" title="the agreed default">50%</button>
+    </div>
+    <div class="faint" style="font-size:12px;margin-top:6px">${state}${why} · limit from ${U.source==='slider'?'this slider':'config.yaml'} <span id="ccmsg"></span></div>`;
+}
+async function ovClaudeSave(){
+  const v=+$('ccslider').value/100,msg=$('ccmsg');
+  try{
+    const r=await fetch(acUrl('/_dash/agentci/usage'),{method:'POST',
+      headers:{'Content-Type':'application/json','X-Gateway-Token':TOK},body:JSON.stringify({max:v})});
+    const b=await r.json();
+    if(b.limit!=null&&OPS.claude){OPS.claude.data=b;OPS.claude.sig=JSON.stringify(b);const e=$('ovclaude');if(e){e.innerHTML=ovClaude(b);e.dataset.sig=OPS.claude.sig;}}
+    const m=$('ccmsg');if(m)m.textContent='· '+(b.detail||JSON.stringify(b));
+  }catch(e){if(msg)msg.textContent='· failed: '+e}
+}
 function opsBackups(B){
   const now=Date.now()/1000,th=B.thresholds||{};
   const n=$('ovbkn');if(n)n.textContent=B.probed_at?`checked ${opsAgo(B.probed_at)}`+(B.probe_running?' · checking…':''):'first check running…';
