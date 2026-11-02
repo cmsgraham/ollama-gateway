@@ -59,6 +59,12 @@ SMI_STALE_CRIT_S = 60.0
 #: only time this module ends a process
 SMI_RESTART_AFTER_S = 300.0
 KEEP_SECONDS = 24 * 3600
+#: dxg lines in the first minutes of uptime are the guest driver probing the
+#: adapter (`query_adapter_info` -22/-2, `reserve_gpu_va` -75): 151 on the
+#: 2026-10-05 10:50 boot, 33 on the 17:33 boot, none after. They count toward
+#: the boot total but not the rate, or every boot reads as a degrading link.
+#: WARNING traces are never settled away.
+BOOT_SETTLE_S = 300
 
 _DXG_LINE = re.compile(r"misc dxg: dxgk: (?P<fn>[A-Za-z_0-9]+): (?P<what>.*)")
 _WARN_LINE = re.compile(r"WARNING: CPU: .* at drivers/hv/dxgkrnl/")
@@ -104,6 +110,7 @@ class DxgWatch:
         self.total = collections.Counter()      # since this process started following
         self.boot_total = 0                     # backfilled count since boot, before following
         self.boot_at = None
+        self.boot_settle = 0                    # lines inside BOOT_SETTLE_S of boot: not rated
         self.last_at = None
 
     def feed(self, msg, ts=None):
@@ -112,9 +119,12 @@ class DxgWatch:
             return None
         ts = ts if ts is not None else self._now()
         with self._lock:
-            self._events.append((ts, kind))
             self.total[kind] += 1
             self.last_at = max(self.last_at or 0, ts)
+            if kind != "warning" and self.boot_at is not None and ts < self.boot_at + BOOT_SETTLE_S:
+                self.boot_settle += 1
+                return kind
+            self._events.append((ts, kind))
             cutoff = self._now() - self._keep
             while self._events and self._events[0][0] < cutoff:
                 self._events.popleft()
@@ -157,6 +167,7 @@ class DxgWatch:
                 "warnings_15m": self.count(PV_WINDOW_MIN, ("warning",)),
                 "kinds_24h": dict(kinds),
                 "since_boot": self.boot_total + sum(self.total.values()),
+                "boot_settle": self.boot_settle,
                 "last_at": self.last_at}
 
 

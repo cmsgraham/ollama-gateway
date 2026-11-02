@@ -53,6 +53,21 @@ def test_rates_are_per_minute_over_the_window_and_warnings_are_kept_apart():
     assert snap["kinds_24h"]["nvml"] == 1 and snap["warnings_15m"] == 1
 
 
+def test_lines_while_the_driver_probes_at_boot_count_toward_the_boot_total_not_the_rate():
+    clk = Clock()
+    w = gpupv.DxgWatch(now=clk)
+    w.boot_at = clk.t - 240                  # booted 4 min ago, as on 2026-10-05 17:33
+    for i in range(33):                      # the probe burst of the first two minutes
+        w.feed("misc dxg: dxgk: dxgkio_query_adapter_info: Ioctl failed: -22", ts=w.boot_at + 60 + i)
+    w.feed(WARN, ts=w.boot_at + 90)          # a WARNING trace is never settled away
+    assert w.rate(15) == 0 and w.count(15, ("warning",)) == 1
+    snap = w.snapshot()
+    assert snap["since_boot"] == 34 and snap["boot_settle"] == 33
+    clk.t += 600                             # past the settle window: lines are rated again
+    w.feed(TIMEOUT, ts=clk.t - 5)
+    assert w.rate(15) == 1 / 15
+
+
 def test_series_keeps_empty_buckets_so_a_chart_shows_the_quiet_too():
     clk = Clock(t=3600.0 * 10)
     w = gpupv.DxgWatch(now=clk)
