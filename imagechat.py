@@ -23,6 +23,7 @@ import shutil
 import subprocess
 import threading
 import time
+import urllib.parse
 import urllib.request
 import uuid
 
@@ -115,7 +116,8 @@ def sessions():
                     continue
                 last = next((t for t in reversed(s["turns"]) if t.get("image")), None)
                 out.append({"id": s["id"], "title": s.get("title", ""), "updated": s.get("updated", 0),
-                            "turns": len(s["turns"]), "thumb": (last or {}).get("image")})
+                            "turns": len(s["turns"]), "thumb": (last or {}).get("image"),
+                            "thumb_preview": (last or {}).get("preview")})
     return sorted(out, key=lambda x: -x["updated"])
 
 
@@ -331,6 +333,24 @@ def _run(graph, on_wait=None):
         time.sleep(2)
 
 
+def _preview(rel):
+    """A WebP copy beside the PNG (ComfyUI converts on /view): the 2x picture is ~7 MB, too heavy
+    for a chat over Wi-Fi. None when it cannot be made; the page then shows the PNG."""
+    if not rel:
+        return None
+    sub, name = os.path.split(rel)
+    q = urllib.parse.urlencode({"filename": name, "subfolder": sub, "type": "output", "preview": "webp;82"})
+    try:
+        with urllib.request.urlopen(f"{COMFY_URL}/view?{q}", timeout=60) as r:
+            data = r.read()
+    except Exception:
+        return None
+    out = os.path.splitext(rel)[0] + ".webp"
+    with open(os.path.join(COMFY_DIR, "output", out), "wb") as fh:
+        fh.write(data)
+    return out
+
+
 def _queue_position(pid_unknown=True):
     try:
         q = _comfy("/queue", timeout=5)
@@ -383,7 +403,7 @@ def _process(sid, i):
         return
     base = files.get("save_base")
     final = files.get("save_fixed") or base
-    _update_turn(sid, i, status="done", image=final, base_image=base, finished=_now())
+    _update_turn(sid, i, status="done", image=final, base_image=base, preview=_preview(final), finished=_now())
 
 
 def _loop():

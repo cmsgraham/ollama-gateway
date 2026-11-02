@@ -2436,7 +2436,7 @@ async function icTick(d,force){
 function icList(L){
   const el=$('icsess');if(!el)return;_icComfy=L.comfy_up;
   el.innerHTML=(L.sessions||[]).map(x=>`<div class="icsi${x.id===_icSid?' on':''}" onclick="icOpen('${x.id}')">
-     ${x.thumb?`<img loading="lazy" src="${withTok('/_dash/image/file?f='+encodeURIComponent(x.thumb))}">`:'<span class="icph"></span>'}
+     ${x.thumb?`<img loading="lazy" src="${withTok('/_dash/image/file?f='+encodeURIComponent(x.thumb_preview||x.thumb))}">`:'<span class="icph"></span>'}
      <span>${esc(x.title||'untitled')}<br><span class="faint">${opsAgo(x.updated)} · ${x.turns}</span></span></div>`).join('')||'<div class="faint" style="padding:8px">no chats yet</div>';
 }
 let _icComfy=null;
@@ -2455,7 +2455,7 @@ function icTurn(t,i){
   else if(t.status==='writing')body=`<div class="dim"><span class="icspin"></span>writing the prompt…</div>`;
   else if(t.status==='rendering')body=`<div class="dim"><span class="icspin"></span>${t.mode==='edit'?'editing the last picture':'rendering'} · ${mm(el(t.render_started))} <span class="faint">(${t.options&&t.options.draft?'draft: about 1 min':'full quality: about 3–4 min; the first after a start also loads the model (+3 min)'})</span></div>`;
   else if(t.status==='error')body=`<div class="s-bad">${esc(t.error||'failed')}</div>`;
-  else if(t.image)body=`<a href="${img(t.image)}" target="_blank" rel="noopener"><img class="icimg" src="${img(t.image)}"></a>`;
+  else if(t.image)body=`<a href="${img(t.image)}" target="_blank" rel="noopener" title="open the full-size PNG"><img class="icimg" src="${img(t.preview||t.image)}"></a>`;
   const meta=t.prompt?`<details class="icmeta"><summary>${esc(t.mode||'')} · ${esc(t.aspect||'')} · seed ${t.seed}${t.finished&&t.render_started?' · '+mm(Math.round(t.finished-t.render_started)):''}</summary><div class="mono">${esc(t.prompt)}</div></details>`:'';
   const acts=t.status==='done'?`<div class="icacts">
      <button class="btn" onclick="icVariation(${i})" title="same prompt, new seed">↻ variation</button>

@@ -4140,7 +4140,7 @@ class Handler(BaseHTTPRequestHandler):
                 with open(p, "rb") as fh:
                     data = fh.read()
                 self.send_response(200)
-                self.send_header("Content-Type", "image/png")
+                self.send_header("Content-Type", "image/webp" if p.endswith(".webp") else "image/png")
                 self.send_header("Content-Length", str(len(data)))
                 self.send_header("Cache-Control", "max-age=86400")
                 self.end_headers()
