@@ -118,8 +118,9 @@ def test_daily_buckets_and_month_spans(gw):
     s = gw.compute_savings()
     assert s["today"] == gw.date.today().isoformat()
     assert s["daily_since"] == s["today"]
+    saved = round(2 * 3.0 + 0.1 * 15.0, 4)
     assert s["days"] == [{"d": s["today"], "req": 2, "in": 2_000_000, "out": 100_000,
-                          "saved": round(2 * 3.0 + 0.1 * 15.0, 4)}]
+                          "saved": saved, "gpu_saved": 0.0, "avoided": saved}]
     cur = next(m for m in s["months"] if m["ym"] == s["current_month"])
     assert cur["current"] and cur["end"] == s["today"]
     assert cur["days"] >= 1 and cur["days"] + cur["remaining_days"] <= cur["days_in_month"]

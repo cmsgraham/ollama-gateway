@@ -22,3 +22,5 @@ projects.json
 backends.json
 disk-guard.tripped
 revert-both-gpu-backup/
+# the orchestrator's persisted manual/auto mode (runtime state)
+orch-mode.json

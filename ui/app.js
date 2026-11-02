@@ -9,7 +9,7 @@ const usd=n=>'$'+Number(n||0).toLocaleString(undefined,{minimumFractionDigits:2,
 let savePg=0,_saveU=null;
 function savePages(u){
   const ms=(u&&u.months)||[];const pages=ms.map(m=>Object.assign({kind:'month'},m));
-  pages.push({kind:'all',label:'All time',saved:(u&&u.saved_usd)||0,req:(u&&u.requests)||0,in:(u&&u.input_tokens)||0,
+  pages.push({kind:'all',label:'All time',saved:(u&&u.saved_usd)||0,avoided:(u&&u.total_avoided_usd)||((u&&u.saved_usd)||0),gpu_saved:(u&&u.gpu_saved_usd)||0,req:(u&&u.requests)||0,in:(u&&u.input_tokens)||0,
     out:(u&&u.output_tokens)||0,note:'since '+((u&&u.since)||''),by_model:(u&&u.by_model)||[]});
   return pages;}
 function saveSel(u){const p=savePages(u);if(savePg>=p.length)savePg=0;return p[savePg];}
@@ -101,7 +101,7 @@ function saveTile(u){
   return `<div class="tile ucard" id="savetile">
     <div class="l"><span onclick="saveFlip(1)" style="cursor:pointer" title="click to flip period">Saved vs cloud · ${esc(p.label)}</span>${tag}${nav}</div>
     <div class="uhero">
-      <div><div class="v s-ok">${usd(p.saved)}</div><div class="s">${e.perDay!=null?'<b>'+usd(e.perDay)+'</b> per day · ':''}${esc((u.pricing||{}).label||'cloud rate')}</div></div>
+      <div><div class="v s-ok">${usd(p.avoided!=null?p.avoided:p.saved)}</div><div class="s">${e.perDay!=null?'<b>'+usd(e.perDay)+'</b> per day · ':''}${esc((u.pricing||{}).label||'cloud rate')}${p.gpu_saved>0?' · incl. '+usd(p.gpu_saved)+' GPU/voice':''}</div></div>
       <div><div class="v">${ktok(e.tok)}</div><div class="s">tokens · <b>${ktok(p.in)}</b> in · <b>${ktok(p.out)}</b> out</div></div>
     </div>${delta}${ucardChart(u,p)}<div class="umetrics">${met}</div></div>`;}
 function saveTable(u){
@@ -1791,6 +1791,8 @@ activity:{title:'Activity',
  }},
 gpus:{title:'GPUs',
  skel:()=>`<div class="tiles" id="gtiles"></div>
+   <div class="sec"><h3>Orchestrator <span class="cnt">who holds the cards · the switch</span></h3><div id="orchpanel"><div class="idle">loading…</div></div>
+     <div class="note">Named workloads over the lease arbiter. <b>AUTO</b> lets the arbiter mediate — it unloads idle Ollama models to seat a lease and asks a lease to yield for an Ollama load that does not fit. <b>MANUAL</b> is a one-click switch: <b>Voice mode</b> pauses the pipeline's auto loop and seats VoiceStudio (retrying until its lease lands); <b>Image mode</b> pauses the loop, releases voice and starts ComfyUI on both cards (a session lease per card); <b>Pipeline mode</b> releases voice and resumes the loop. Running / waiting / ending and the recent arbiter events are shown live.</div></div>
    <div id="ginsights"></div>
    <div class="sec"><h3>Host GPU link (GPU-PV) <span class="cnt" id="gpvrng"></span></h3><div id="gpv"></div>
      <div class="note">Under WSL2 every CUDA call and every nvidia-smi query crosses the GPU paravirtualization bridge to the Windows driver. The kernel logs each failed crossing as a <span class="mono">misc dxg</span> line; the gateway counts them from the kernel journal and measures how late its streamed nvidia-smi samples arrive. Both rise for hours before the host driver stops answering (the 2026-10-05 freeze). The state lives in the host driver and survives <span class="mono">wsl --shutdown</span>; a GPU device restart or a reboot clears it (microsoft/WSL#41701).</div></div>
@@ -1806,6 +1808,7 @@ gpus:{title:'GPUs',
  update(d){
    const gpus=d.gpu||[];
    opsTick('swaps',withTok('/_dash/swaps?days=14'),120,'gswap',opsSwaps);
+   orchRender(d.orchestrator);
    leasesRender(d.gpu_leases);
    opsTick('leases',withTok('/_dash/leases?range=24h&limit=30'),20,'glhist',leasesHist);
    if(!gpus.length){$('gtiles').innerHTML='';$('gcards').innerHTML=emptyState('no nvidia-smi on this host');return;}
@@ -1939,9 +1942,15 @@ settings:{title:'Settings',
      <div><b>watchdog</b><span class="mono">${c.timeouts.watchdog?`abort on stall ${c.timeouts.watchdog.stall}s · max ${c.timeouts.watchdog.max}s of output <span class="dim">· prevents stuck clients</span>`:'off'}</span></div>
      <div><b>first-token allowance</b><span class="mono">${(c.timeouts.prefill)?`max(${c.timeouts.stream}s, ${c.timeouts.prefill.load_s}s load + prompt tokens ÷ ${c.timeouts.prefill.floor_tok_s} tok/s) <span class="dim">· prompt tokens = estimate × learned ratio (${Object.entries(c.timeouts.prefill.ratios||{}).map(([k,v])=>esc(k)+' '+v).join(', ')||'default '+c.timeouts.prefill.ratio_default}) · no fallback above ${ktok(c.timeouts.prefill.no_fallback_above)} tokens · client-gone check ${c.timeouts.prefill.client_gone?'on':'off'}</span>`:'fixed'}</span></div>
      <div><b>autostart task</b><span>${esc(d.task.name)} — <span class="${d.task.status==='Running'?'s-ok':'s-warn'}">${esc(d.task.status)}</span></span></div>`;
+   const gp=u.gpu_pricing||{}, gc=u.gpu_by_client||[], hasGpu=(u.gpu_saved_usd!=null);
+   const avoided=hasGpu?u.total_avoided_usd:u.saved_usd;
    $('susage').innerHTML=`<div class="row" style="gap:20px;margin-bottom:10px">
-       <span>saved <b class="s-ok">${usd(u.saved_usd)}</b> since ${esc(u.since||'')}</span>
-       <span class="dim mono">rate /1M: $${pr.input_per_mtok} in · $${pr.output_per_mtok} out (${esc(pr.label||'')})</span></div>
+       <span>cost avoided <b class="s-ok">${usd(avoided)}</b> since ${esc(u.since||'')}</span>
+       ${hasGpu?`<span class="dim">= LLM ${usd(u.saved_usd)} + GPU leases ${usd(u.gpu_saved_usd)}</span>`:''}</div>
+     <div class="row" style="gap:20px;margin-bottom:10px">
+       <span class="dim mono">tokens: $${pr.input_per_mtok} in · $${pr.output_per_mtok} out /1M (${esc(pr.label||'')})</span>
+       ${hasGpu?`<span class="dim mono">GPU: $${gp.per_gpu_hr}/hr (${esc(gp.label||'')})</span>`:''}</div>
+     ${hasGpu&&gc.length?`<table style="margin-bottom:10px"><tr><th>lease client</th><th class="num">GPU-hours</th><th class="num">avoided</th></tr>${gc.map(x=>`<tr><td class="mono">${esc(x.client)}</td><td class="num">${(+x.gpu_hours||0).toFixed(2)}</td><td class="num s-ok">${usd(x.saved)}</td></tr>`).join('')}</table>`:''}
      ${saveMonthsTable(u)}
      <button class="btn danger" onclick="resetUsage()">Reset counters</button>`;
  }},
@@ -2369,6 +2378,50 @@ function opsBuilder(W){
 
 /* ---------- GPU leases (gpulease.py): who holds how much of which card, since when ---------- */
 const LEASE_STATE={pending:'queued',loading:'loading',held:'healthy',ended:'idle',refused:'failed'};
+/* ---------- GPU orchestrator (the switch + the live view) ---------- */
+const _OST={running:['running','var(--ok)'],yielding:['yielding','var(--acc)'],idle:['idle','#8899aa'],off:['off','#5c6b7a']};
+async function orchAct(action,extra){
+  const m=$('orchmsg'); if(m){m.textContent='working…';m.className='acmsg';}
+  try{
+    const r=await post(action,extra); const b=await r.json();
+    if(m){m.textContent=(r.ok?'started':'refused')+(b.error?': '+b.error:'');m.className='acmsg '+(r.ok?'s-ok':'s-warn');}
+  }catch(e){ if(m){m.textContent='failed: '+e;m.className='acmsg s-bad';} }
+  _gpuSig=''; setTimeout(()=>{ if(page==='gpus'&&PAGES.gpus) PAGES.gpus.update(D); },700);
+}
+function orchRender(o){
+  const el=$('orchpanel'); if(!el) return;
+  if(!o||o.error){ el.innerHTML=emptyState(o&&o.error?('orchestrator error: '+esc(o.error)):'orchestrator: no data'); return; }
+  const m=o.mode||{}, busy=m.busy;
+  const modeLabel=m.mode==='manual'?('MANUAL · '+(m.target||'')):'AUTO';
+  const dis=busy?'disabled':'';
+  const btn=(label,action,cls)=>`<button class="btn${cls?' '+cls:''}" ${dis} onclick="orchAct('${action}')">${label}</button>`;
+  const controls=`<div class="row" style="gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:10px">
+     <span class="dim">mode</span> <b style="font-size:14px">${esc(modeLabel)}</b>
+     ${busy?`<span class="acmsg s-warn">switching… (${esc(busy)})</span>`:''}
+     <span style="flex:1"></span>
+     ${btn('Auto','orch_auto', m.mode==='auto'?'':'')}
+     ${btn('Voice mode','orch_voice_mode','warn')}
+     ${btn('Image mode','orch_image_mode','warn')}
+     ${btn('Pipeline mode','orch_pipeline_mode','')}
+     ${m.target==='image'?'<a class="btn" href="http://localhost:8188" target="_blank" rel="noopener">Open ComfyUI</a>':''}
+     <span class="acmsg" id="orchmsg">${m.last?((m.last.ok?'last ✓ ':'last ✗ ')+esc(m.last.action||'')):''}</span></div>`;
+  const wl=(o.workloads||[]).map(w=>{
+     const st=_OST[w.state]||[w.state,'#888'];
+     const gpus=(w.gpus||[]).length?('GPU '+w.gpus.join(', ')):'';
+     const mb=w.mb?`${(w.mb/1024).toFixed(1)} GiB`:'';
+     const last=(w.ollama&&w.ollama.length)?w.ollama[0]:null;
+     const act=last?(esc(last.model||'')+(last.task_id?(' · '+esc(last.task_id)):'')+' '+esc(last.rel||'')):'';
+     const sub=[gpus,mb,act].filter(Boolean).join(' · ');
+     return `<div style="border:1px solid var(--line);border-radius:8px;padding:9px 11px">
+        <div><b>${esc(w.label)}</b> <span style="color:${st[1]};font-weight:600;font-size:12px">● ${st[0]}</span></div>
+        <div class="faint mono" style="font-size:11px;margin-top:3px">${sub||'—'}</div></div>`;}).join('');
+  const grid=`<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px">${wl||emptyState('no workloads')}</div>`;
+  const wait=(o.waiting||[]).length?`<div class="ctitle" style="margin-top:12px">waiting / ending</div>`+
+     (o.waiting||[]).map(x=>`<div class="mr"><span class="mk">${esc(x.what||x.kind||'')}</span><span class="mv faint">${esc(x.detail||'')}</span></div>`).join(''):'';
+  const evs=(o.recent_events||[]).length?`<div class="ctitle" style="margin-top:12px">recent</div>`+
+     (o.recent_events||[]).map(e=>`<div class="mr"><span class="mk mono faint">${esc(e.rel||'')}</span><span class="mv">${sevBadge(e.severity)} ${esc(e.message||'')}</span></div>`).join(''):'';
+  el.innerHTML=controls+grid+wait+evs;
+}
 function leasesRender(L){
   const el=$('gleases');if(!el)return;
   if(!L){el.innerHTML=emptyState('the gateway reports no lease state');return;}

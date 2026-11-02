@@ -45,6 +45,7 @@ import health     # noqa: E402  (derived states: health, attention rules, GPU st
 import gpupv      # noqa: E402  (the host GPU link: streamed nvidia-smi, kernel dxg lines, the verdict)
 import ops        # noqa: E402  (operator panels: backups, model swaps, local-builder success)
 import gpulease   # noqa: E402  (GPU leases: the gateway arbitrates the cards between Ollama and other programs)
+import orchestrator  # noqa: E402  (GPU orchestrator: named workloads, the auto/manual switch, the view)
 from datetime import date, datetime, timedelta, timezone
 
 # ------------------------------ CONFIG ---------------------------------------
@@ -485,6 +486,17 @@ DISABLE_THINKING = True
 # Running locally costs ~$0, so "savings" = what these tokens WOULD have cost.
 # Edit to whatever you'd charge yourself (defaults ≈ a Sonnet-class cloud model).
 PRICING = {"input_per_mtok": 3.00, "output_per_mtok": 15.00, "label": "cloud ref (Sonnet-class)"}
+
+# --- cost module (single-tenant today; built to escalate) -----------------------------
+# Everything the gateway serves is metered and valued here: LLM tokens (PRICING, above)
+# and GPU-lease hours (below), for any client that leases a card -- VoiceStudio/TTS today,
+# any future engine, no per-service code. The number is "value / cost avoided vs cloud"
+# for now; the SAME per-client figures become per-customer billing the day friends or
+# customers use the gateway. To escalate: map client -> tenant, make these rates a
+# {tenant: rates} table with a default, and export per-tenant/period from compute_savings.
+# cap_hours bounds one lease so an abandoned one (closed only at a gateway restart) cannot
+# inflate the total. Rates are symbolic-but-realistic; edit freely.
+GPU_PRICING = {"per_gpu_hr": 1.00, "cap_hours": 4.0, "label": "cloud GPU rental ($/GPU-hr)"}
 
 MODEL_ALIASES = {
     "qwen3.8:27b-64k": "qwen3.8:27b",   # Cline → 27b: reverted from coder. The 27b gives the
@@ -1302,10 +1314,27 @@ def compute_savings():
     days = [{"d": d, "req": v["req"], "in": v["in"], "out": v["out"],
              "saved": round(v["in"] * ir + v["out"] * orr, 4)}
             for d, v in sorted(days_raw.items())]
+    _gpu_rate = GPU_PRICING["per_gpu_hr"]
+    _ls_month, _ls_day = {}, {}
+    try:
+        _ls = tel().lease_savings(cap_hours=GPU_PRICING["cap_hours"])
+        _ls_month, _ls_day = _ls.get("by_month", {}), _ls.get("by_day", {})
+        _gpu_clients = [{**_c, "saved": round(_c["gpu_hours"] * _gpu_rate, 4)} for _c in _ls["by_client"]]
+        _gpu_saved = round(_ls["total_gpu_hours"] * _gpu_rate, 4)
+    except Exception:
+        _gpu_clients, _gpu_saved = [], 0.0
+    for _m in months:                       # all-in per period: tokens + GPU/voice
+        _m["gpu_saved"] = round(_ls_month.get(_m["ym"], 0.0) * _gpu_rate, 4)
+        _m["avoided"] = round(_m["saved"] + _m["gpu_saved"], 4)
+    for _d in days:
+        _d["gpu_saved"] = round(_ls_day.get(_d["d"], 0.0) * _gpu_rate, 4)
+        _d["avoided"] = round(_d["saved"] + _d["gpu_saved"], 4)
     return {"requests": u["requests"], "input_tokens": u["input_tokens"],
             "output_tokens": u["output_tokens"],
             "total_tokens": u["input_tokens"] + u["output_tokens"],
             "saved_usd": round(saved, 4), "since": u["since"],
+            "gpu_saved_usd": _gpu_saved, "gpu_pricing": GPU_PRICING, "gpu_by_client": _gpu_clients,
+            "total_avoided_usd": round(saved + _gpu_saved, 4),
             "pricing": PRICING, "by_model": models,
             "months": months, "current_month": cur, "today": today.isoformat(),
             "days": days, "daily_since": days[0]["d"] if days else None}
@@ -3437,6 +3466,56 @@ ARB = gpulease.GpuArbiter(
     store=lambda *a: _lease_store(*a), cap_frac=GPU_LEASE_CAP_FRAC)
 
 
+# --- GPU orchestrator: the named face on the arbiter (orchestrator.py) ------------------
+# A manual switch pauses/resumes ONE agent-ci project's auto loop and seats/releases voice.
+# Paths are env-overridable so this gateway stays portable.
+ORCH_PROJECT = os.environ.get("ORCH_PROJECT", "Dukascopy")
+ORCH_PROJECT_HOME = os.environ.get("ORCH_PROJECT_HOME", os.path.expanduser("~/Dukascopy"))
+ORCH_AGENT_CI_HOME = os.environ.get("ORCH_AGENT_CI_HOME", os.path.expanduser("~/agent-ci"))
+ORCH_VS_SH = os.environ.get("ORCH_VS_SH", os.path.expanduser("~/voicestudio/bin/vs.sh"))
+ORCH_COMFY_SH = os.environ.get("ORCH_COMFY_SH", os.path.expanduser("~/comfyui/bin/comfy.sh"))
+ORCH_MODE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "orch-mode.json")
+
+_orch_registry = orchestrator.default_registry()
+for _w in _orch_registry:
+    if _w["id"] == "pipeline":
+        _w["project"] = ORCH_PROJECT
+        _w["label"] = f"{ORCH_PROJECT} pipeline"
+
+_orch_controls = orchestrator.Controls({
+    "state_path": ORCH_MODE_FILE,
+    "pause_cmd": (f"cd {shlex.quote(ORCH_AGENT_CI_HOME)} && .venv/bin/python -m agent_ci.cli "
+                  f"--config {shlex.quote(ORCH_PROJECT_HOME + '/config.yaml')} stop"),
+    "resume_cmd": (f"rm -f {shlex.quote(ORCH_PROJECT_HOME + '/state/STOP')} && "
+                   f"systemctl --user start agent-ci-watchdog@{ORCH_PROJECT}.service"),
+    # retry start: pausing the loop does not free GPU1 until its in-flight step idles, and
+    # vs.sh's detached lease retries in the background — re-calling it seats the container
+    # once the lease lands. Loops ~2.5 min, succeeds the moment /health answers.
+    "voice_start_cmd": (f"for i in $(seq 1 30); do bash {shlex.quote(ORCH_VS_SH)} start >/dev/null 2>&1; "
+                        f"curl -sf -m4 http://127.0.0.1:3900/health >/dev/null 2>&1 && {{ echo READY; exit 0; }}; "
+                        f"sleep 5; done; echo TIMEOUT; exit 1"),
+    "voice_stop_cmd": f"bash {shlex.quote(ORCH_VS_SH)} stop",
+    # ComfyUI (2026-11-01): comfy.sh start retries until its two session leases land
+    "image_start_cmd": f"bash {shlex.quote(ORCH_COMFY_SH)} start",
+    "image_stop_cmd": f"bash {shlex.quote(ORCH_COMFY_SH)} stop",
+    "emit": _lease_emit,
+})
+
+
+def orch_status():
+    """The orchestrator view for the dashboard: named workloads, waiting/ending, mode,
+    recent arbiter events. Never raises (the dashboard must render even if a source hiccups)."""
+    try:
+        return orchestrator.build_status(
+            _orch_registry, ARB.status(),
+            cached("loaded", 2, get_loaded), list(_recent), inflight_snapshot(),
+            cached("events_orch", 3, lambda: tel().events(limit=80)),
+            _orch_controls.status())
+    except Exception as e:
+        return {"error": str(e), "mode": _orch_controls.status(),
+                "cards": [], "workloads": [], "waiting": [], "recent_events": []}
+
+
 def gpu_load_ticket(model, base=None, wait_s=None, aborted=None):
     """The load gate for `model` when Ollama does not hold it yet; None when it is loaded (no load
     happens). Raises gpulease.GpuBusy. Released by the caller (first byte / end of request) or by the
@@ -3625,6 +3704,7 @@ def dash_data():
         "usage": compute_savings(),
         "policy": policy_snapshot(),
         "gpu_leases": ARB.status(),
+        "orchestrator": orch_status(),
         "inflight": inflight_snapshot(),
         "recent": list(_recent),
         "proxy": list(_proxy),
@@ -4094,6 +4174,32 @@ class Handler(BaseHTTPRequestHandler):
             log("[dash] model override cleared — back to alias defaults")
             emit_event("routing.override_cleared", "alias tags back to their defaults")
             self._send_bytes(200, "application/json", b'{"ok":true}')
+        elif action == "orch_auto":
+            log("[dash] orchestrator -> AUTO")
+            self._send_bytes(200, "application/json", json.dumps(_orch_controls.set_auto(by="dashboard")).encode())
+        elif action in ("orch_voice_mode", "orch_pipeline_mode", "orch_image_mode"):
+            if _orch_controls.busy():
+                self._send_bytes(409, "application/json",
+                                 json.dumps({"error": f"a switch is already running ({_orch_controls.busy()})"}).encode())
+            else:
+                fn = {"orch_voice_mode": _orch_controls.voice_mode,
+                      "orch_image_mode": _orch_controls.image_mode,
+                      "orch_pipeline_mode": _orch_controls.pipeline_mode}[action]
+                log(f"[dash] orchestrator -> {action} (background)")
+                threading.Thread(target=fn, kwargs={"by": "dashboard"}, daemon=True).start()
+                self._send_bytes(200, "application/json",
+                                 json.dumps({"ok": True, "started": True, "mode": _orch_controls.status()}).encode())
+        elif action == "orch_control":
+            name = str(body.get("name") or "")
+            if _orch_controls.busy():
+                self._send_bytes(409, "application/json",
+                                 json.dumps({"error": f"a switch is running ({_orch_controls.busy()})"}).encode())
+            elif name not in ("pause_pipeline", "resume_pipeline", "load_voice", "stop_voice", "stop_image"):
+                self._send_bytes(400, "application/json", json.dumps({"error": f"unknown control {name!r}"}).encode())
+            else:
+                log(f"[dash] orchestrator control: {name} (background)")
+                threading.Thread(target=lambda: _orch_controls.run_named(name, by="dashboard"), daemon=True).start()
+                self._send_bytes(200, "application/json", json.dumps({"ok": True, "started": True}).encode())
         elif action == "set_note" and model:
             note = str(body.get("note") or "").strip()[:500]
             with _notes_lock:

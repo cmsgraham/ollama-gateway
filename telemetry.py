@@ -646,6 +646,47 @@ class Store:
             out.append(d)
         return out
 
+    def lease_savings(self, since=None, cap_hours=4.0, now=None):
+        """GPU-hours per lease client, for the "cost avoided vs renting a cloud GPU"
+        meter. Every client that leases a card (VoiceStudio/TTS and any future engine)
+        is counted here, the dollar-free twin of the LLM token meter. Each lease adds
+        min(ended_at or now, granted_at + cap) - granted_at, so an abandoned lease that
+        sat open until a restart (end_reason 'gateway restart') cannot inflate the sum.
+        Prices are applied by the gateway, not here."""
+        now = time.time() if now is None else now
+        cap = max(0.0, float(cap_hours)) * 3600.0
+        sql = "SELECT client, granted_at, ended_at, end_reason FROM gpu_leases WHERE granted_at IS NOT NULL"
+        args = []
+        if since is not None:
+            sql += " AND granted_at >= ?"; args.append(since)
+        with self._lock:
+            rows = self._db.execute(sql, args).fetchall()
+        from datetime import datetime
+        by, by_month, by_day, total_h = {}, {}, {}, 0.0
+        for r in rows:
+            client = r["client"] or "unknown"
+            g, end, reason = r["granted_at"], r["ended_at"], (r["end_reason"] or "")
+            if end is None:
+                dur = now - g
+            elif reason == "gateway restart":
+                dur = min(end - g, cap)          # true end unknown -> bound it
+            else:
+                dur = end - g
+            h = max(0.0, min(dur, cap)) / 3600.0
+            b = by.setdefault(client, {"client": client, "gpu_hours": 0.0, "leases": 0})
+            b["gpu_hours"] += h; b["leases"] += 1
+            total_h += h
+            dt = datetime.fromtimestamp(g)                 # local, to match the usage buckets
+            ym, ymd = dt.strftime("%Y-%m"), dt.strftime("%Y-%m-%d")
+            by_month[ym] = by_month.get(ym, 0.0) + h
+            by_day[ymd] = by_day.get(ymd, 0.0) + h
+        out = sorted(by.values(), key=lambda x: x["gpu_hours"], reverse=True)
+        for b in out:
+            b["gpu_hours"] = round(b["gpu_hours"], 4)
+        return {"total_gpu_hours": round(total_h, 4), "by_client": out,
+                "by_month": {k: round(v, 6) for k, v in by_month.items()},
+                "by_day": {k: round(v, 6) for k, v in by_day.items()}}
+
     def close_open_leases(self, reason="gateway restart", ts=None):
         """Leases live in memory: at start every row still open ended with the old process."""
         with self._lock:
