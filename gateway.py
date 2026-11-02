@@ -46,6 +46,7 @@ import gpupv      # noqa: E402  (the host GPU link: streamed nvidia-smi, kernel 
 import ops        # noqa: E402  (operator panels: backups, model swaps, local-builder success)
 import gpulease   # noqa: E402  (GPU leases: the gateway arbitrates the cards between Ollama and other programs)
 import orchestrator  # noqa: E402  (GPU orchestrator: named workloads, the auto/manual switch, the view)
+import claude_usage  # noqa: E402  (Claude plan history from the Claude Code transcripts)
 from datetime import date, datetime, timedelta, timezone
 
 # ------------------------------ CONFIG ---------------------------------------
@@ -3907,6 +3908,13 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.startswith("/_dash/") and not self._authorised():
             self._deny()
             return
+        if self.path.split("?", 1)[0] == "/_dash/claude/usage":
+            try:
+                body = claude_usage.summary()
+            except Exception as e:
+                body = {"error": repr(e)}
+            self._send_bytes(200, "application/json", json.dumps(body, default=str).encode())
+            return
         if self.path.split("?", 1)[0] == "/_dash/data":
             self._send_bytes(200, "application/json", json.dumps(dash_data()).encode())
             return
@@ -5115,6 +5123,9 @@ def main():
     threading.Thread(target=dxg_follower, daemon=True).start()
     threading.Thread(target=gpu_sampler, daemon=True).start()
     threading.Thread(target=watchdog, daemon=True).start()
+    claude_usage.start(project_urls=lambda: [p["url"] for p in agentci_projects()],
+                       project_roots=lambda: [p.get("root") for p in agentci_project_states() if p.get("root")],
+                       log=log)
     for _unit in OLLAMA_UNITS:
         threading.Thread(target=journal_follower, args=(_unit,), daemon=True).start()
         threading.Thread(target=load_time_backfill, args=(_unit,), daemon=True).start()

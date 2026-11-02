@@ -24,3 +24,5 @@ disk-guard.tripped
 revert-both-gpu-backup/
 # the orchestrator's persisted manual/auto mode (runtime state)
 orch-mode.json
+# Claude usage history (claude_usage.py): rebuilt from the transcripts
+claude-usage.db

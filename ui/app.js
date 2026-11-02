@@ -1623,7 +1623,7 @@ agentci:{title:'agent-ci',
 overview:{title:'Overview',
  skel:()=>`<div id="ovattn"></div>
    <div class="tiles" id="ovusage"></div>
-   <div class="sec"><h3>Claude plan <span class="cnt" id="ovclaudn" title="Account-wide Claude usage (your own use included) as the pipeline last read it. No Claude job (escalation, spec writer, spec review, triage) starts while the 5-hour or weekly window is at or above the limit; local models keep working.">?</span></h3><div id="ovclaude"><div class="idle">loading…</div></div></div>
+   <div class="sec"><h3>Claude plan <span class="cnt" id="ovclaudn" title="Account-wide Claude usage (your own use included) as the pipeline last read it. No Claude job (escalation, spec writer, spec review, triage) starts while the 5-hour or weekly window is at or above the limit; local models keep working.">?</span></h3><div id="ovclaude"><div class="idle">loading…</div></div><div id="ovclaudeh" style="margin-top:14px"></div></div>
    <div class="tiles" id="ovtiles"></div>
    <div id="ovrecs"></div>
    <div class="sec"><h3>Backups <span class="cnt" id="ovbkn"></span></h3><div id="ovbk"><div class="idle">loading…</div></div></div>
@@ -1657,6 +1657,7 @@ overview:{title:'Overview',
    $('ovattn').innerHTML=attention(h);
    opsTick('bk',withTok('/_dash/backups'),60,'ovbk',opsBackups);
    opsTick('claude',acUrl('/_dash/agentci/usage'),60,'ovclaude',ovClaude);
+   opsTick('claudeh',withTok('/_dash/claude/usage'),120,'ovclaudeh',ovClaudeHist);
    $('ovrng').textContent=rangeLabel();$('ovtrf').textContent=rangeLabel();
    $('ovtiles').innerHTML=
      kpi({label:'Health',value:badge(h.state),sub:h.reasons.length?`${h.reasons.length} condition${h.reasons.length>1?'s':''} · <a class="obj" href="#/overview">see above</a>`:'no rule fired in the last 15 min',title:'deterministic rules over the last 15 min'})+
@@ -2345,6 +2346,60 @@ function ovClaude(U){
       <button class="btn" onclick="$('ccslider').value=50;$('ccslider').oninput()" title="the agreed default">50%</button>
     </div>
     <div class="faint" style="font-size:12px;margin-top:6px">${state}${why} · limit from ${U.source==='slider'?'this slider':'config.yaml'} <span id="ccmsg"></span></div>`;
+}
+/* Claude usage history (gateway claude_usage.py, from the Claude Code transcripts): plan weeks and months */
+let _chMode='week',_chPg=0;
+function chFlip(mode,pg){if(mode)_chMode=mode;_chPg=pg;const d=(OPS.claudeh||{}).data,e=$('ovclaudeh');if(d&&e)e.innerHTML=ovClaudeHist(d);}
+function chLabel(p){
+  if(_chMode==='month')return `${mon(p.ym)} ${p.ym.slice(0,4)}`;
+  return `week of ${mon(p.start.slice(0,7))} ${mday(p.start)}`;}
+function ovClaudeHist(H){
+  if(H.error)return `<div class="s-bad">history unavailable: ${esc(H.error)}</div>`;
+  const ps=_chMode==='month'?(H.months||[]):(H.weeks||[]);
+  if(!ps.length)return `<div class="idle">${H.scan&&H.scan.scanning?'first scan of the transcripts running…':'no Claude usage recorded yet'}</div>`;
+  _chPg=Math.max(0,Math.min(_chPg,ps.length-1));
+  // compare only with the period right before: a gap (transcripts deleted) is not a trend
+  const adj=(x,y)=>y&&(_chMode==='month'?dayN(y.end,x.start)===1:dayN(y.start,x.start)===7);
+  const p=ps[_chPg],prev=adj(p,ps[_chPg+1])?ps[_chPg+1]:null,perDay=v=>v.cost/Math.max(1,v.days||1);
+  const tok=v=>v.in+v.out+v.cr+v.cw;
+  const tabs=['week','month'].map(m=>`<a class="${_chMode===m?'s-acc':'dim'}" style="cursor:pointer;margin-right:10px" onclick="chFlip('${m}',0)">${m==='week'?'Weeks':'Months'}</a>`).join('');
+  const nav=`<span class="savenav"><a onclick="chFlip(null,${_chPg+1})" title="earlier">&#8249;</a>${_chPg+1}/${ps.length}<a onclick="chFlip(null,${Math.max(0,_chPg-1)})" title="later">&#8250;</a></span>`;
+  const tag=p.current?`<span class="chip acc">${_chMode==='week'?'this plan week':'month to date'} · ${Math.round(p.days)} of ${_chMode==='week'?7:p.days_in_month} days</span>`:'';
+  let delta='';
+  if(prev){const rd=pct(perDay(p),perDay(prev)),td=pct(p.cost,prev.cost);
+    delta=`<div class="udelta">vs ${esc(chLabel(prev))}: ${rd!=null?pctTxt(rd)+' per day · ':''}${signed(p.cost-prev.cost,usd0)} (${pctTxt(td)}) total`+
+      (_chMode==='week'&&prev.peak_weekly!=null?` · peak ${Math.round(prev.peak_weekly*100)}% then`:'')+`</div>`;}
+  // one column per day of the period, stacked: you (blue) under pipeline (purple)
+  const byd={};(H.days||[]).forEach(d=>byd[d.d]=d);
+  const n=_chMode==='week'?7:p.days_in_month,t0=Date.parse(p.start);
+  const cols=[];for(let i=0;i<n;i++){const d=new Date(t0+i*864e5).toISOString().slice(0,10);cols.push({d,v:byd[d]});}
+  const mx=Math.max(...cols.map(c=>c.v?c.v.cost:0),1e-9);
+  const chart=`<div style="display:flex;align-items:flex-end;gap:2px;height:64px;margin:10px 0 2px">`+cols.map(c=>{
+    const v=c.v,h=v?Math.max(2,Math.round(60*v.cost/mx)):0,hy=v?Math.round(h*v.you/Math.max(v.cost,1e-9)):0;
+    const t=v?`${c.d}: ${usd(v.cost)} (you ${usd(v.you)} · pipeline ${usd(v.pipeline)}) · ${ktok(v.out)} out · ${fmt(v.req)} msgs`:`${c.d}: nothing`;
+    return `<div title="${esc(t)}" style="flex:1;display:flex;flex-direction:column;justify-content:flex-end;height:64px;${c.d===H.today?'outline:1px solid var(--line2)':''}">
+      <div style="height:${h-hy}px;background:var(--purple)"></div><div style="height:${hy}px;background:var(--blue)"></div></div>`;}).join('')+`</div>
+    <div class="faint" style="display:flex;justify-content:space-between;font-size:10px">${_chMode==='week'?cols.map(c=>`<span>${['Su','Mo','Tu','We','Th','Fr','Sa'][new Date(c.d+'T12:00').getDay()]} ${mday(c.d)}</span>`).join(''):`<span>${mday(cols[0].d)}</span><span>${mday(cols[cols.length-1].d)}</span>`}</div>`;
+  const met=[`<span><b>${usd(perDay(p))}</b>/day</span>`,
+    `<span title="interactive sessions"><span style="color:var(--blue)">■</span> you <b>${usd0(p.you)}</b></span>`,
+    `<span title="headless claude -p jobs: escalations, spec writer, triage"><span style="color:var(--purple)">■</span> pipeline <b>${usd0(p.pipeline)}</b></span>`,
+    `<span><b>${ktok(p.out)}</b> out · <b>${ktok(p.in+p.cw)}</b> in · <b>${ktok(p.cr)}</b> cache read</span>`,
+    `<span><b>${fmt(p.req)}</b> msgs</span>`,
+    p.models&&p.models[0]?`<span title="${esc(p.models.map(m=>m.model+' '+usd(m.cost)).join(' · '))}">top <b>${esc(p.models[0].model.replace('claude-',''))}</b></span>`:''].filter(Boolean).join('');
+  const peak=_chMode==='week'?(p.peak_weekly!=null?`<div><div class="v">${Math.round(p.peak_weekly*100)}%</div><div class="s">peak weekly plan usage</div></div>`:`<div><div class="v dim">—</div><div class="s">no plan reading that week</div></div>`):
+    `<div><div class="v">${ktok(tok(p))}</div><div class="s">tokens (cache reads included)</div></div>`;
+  const rows=ps.map((x,i)=>{const pv=adj(x,ps[i+1])?ps[i+1]:null,rd=pv?pct(perDay(x),perDay(pv)):null;
+    return `<tr class="${i===_chPg?'ucur':''}" style="cursor:pointer" onclick="chFlip(null,${i})">
+      <td>${esc(chLabel(x))}${x.current?' <span class="chip acc" style="padding:0 6px;font-size:10px">now</span>':''}</td>
+      <td class="num"><b>${usd0(x.cost)}</b></td><td class="num dim">${rd==null?'—':pctTxt(rd)}</td><td class="num">${usd(perDay(x))}</td>
+      <td class="num" style="color:var(--blue)">${usd0(x.you)}</td><td class="num" style="color:var(--purple)">${usd0(x.pipeline)}</td>
+      <td class="num">${ktok(x.out)}</td><td class="num dim">${ktok(x.cr)}</td><td class="num dim">${fmt(x.req)}</td>
+      ${_chMode==='week'?`<td class="num">${x.peak_weekly==null?'—':Math.round(x.peak_weekly*100)+'%'}</td>`:''}</tr>`;}).join('');
+  return `<div class="tile ucard"><div class="l"><span>${tabs}</span><span>Claude API value · ${esc(chLabel(p))}</span>${tag}${nav}</div>
+    <div class="uhero"><div><div class="v">${usd(p.cost)}</div><div class="s">what these tokens cost at API list prices · your plan covered it</div></div>${peak}</div>
+    ${delta}${chart}<div class="umetrics">${met}</div></div>
+    <table style="margin-top:10px"><tr><th>${_chMode==='week'?'Plan week (Tue 03:00)':'Month'}</th><th class="num">API value</th><th class="num" title="per-day rate vs the period before">Δ /day</th><th class="num">$ / day</th><th class="num">You</th><th class="num">Pipeline</th><th class="num">Output</th><th class="num">Cache read</th><th class="num">Msgs</th>${_chMode==='week'?'<th class="num" title="highest weekly plan utilization agent-ci read that week">Peak weekly</th>':''}</tr>${rows}</table>
+    <div class="faint" style="font-size:11px;margin-top:6px">From the Claude Code transcripts on this machine (both homes)${H.since?' since '+esc(H.since):''}; Claude Code deletes transcripts after 30 days, the gateway keeps every row it has read. ${H.scan&&H.scan.last_scan?'Scanned '+opsAgo(H.scan.last_scan)+'.':''}</div>`;
 }
 async function ovClaudeSave(){
   const v=+$('ccslider').value/100,msg=$('ccmsg');
