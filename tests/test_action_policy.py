@@ -460,3 +460,63 @@ def test_policy_api_keeps_tmp_dirs(gw):
         assert gw.active_policy()["tmp_dirs"] == ["/tmp/agent-ci/task_x"]
     finally:
         gw.set_policy(None)
+
+
+# ---------------------------------------------------------------- sibling worktrees (2026-11-03)
+SIB = "/home/u/proj/.agent-worktrees/TASK-2"
+
+
+def test_sibling_absolute_paths_are_refused_reads_included(gw):
+    for args in ({"command": "view", "path": f"{SIB}/src/x.py"},
+                 {"command": "create", "path": f"{SIB}/src/x.py", "file_text": "x"},
+                 {"command": "str_replace", "path": f"{SIB}/tests/t.py", "old_str": "a", "new_str": "b"}):
+        r = ev(gw, "file_editor", **args)
+        assert r and "another task's worktree" in r and f"workspace is {WS}" in r, args
+    for cmd in (f"cd {SIB} && ls src", f"ls {SIB}/src/x.py", f"cat {SIB}/tests/t.py | head",
+                f"cp src/a.py {SIB}/src/a.py", f"grep -rn foo {SIB}/src", f"echo x > {SIB}/y",
+                f"git -C {SIB} log --oneline -3", f"PYTHONPATH={SIB}/src .venv/bin/python -c 'import x'",
+                f"bash -c 'cat {SIB}/x'"):
+        r = ev(gw, "terminal", command=cmd)
+        assert r and "TASK-2: another task's worktree" in r, cmd
+
+
+def test_sibling_relative_paths_and_cd_targets_are_refused(gw):
+    for cmd in ("ls ../TASK-2/src", "cd ../TASK-2", "cd .. && ls TASK-2", "cd .. && cd TASK-2 && pytest",
+                "cd ..; cat TASK-2/src/x.py", "cd /home/u/proj && ls .agent-worktrees/TASK-2/tests",
+                "cd .. && ls TASK-*", "sed -n 1,20p ../TASK-2/src/x.py", "diff src/x.py ../TASK-2/src/x.py"):
+        assert ev(gw, "terminal", command=cmd), cmd
+    r = ev(gw, "file_editor", command="view", path="../TASK-2/src/x.py")
+    assert r and "TASK-2" in r
+
+
+def test_no_false_positive_for_own_workspace_venv_parent_or_project_root(gw):
+    for args in ({"command": "view", "path": f"{WS}/src/x.py"}, {"command": "view", "path": "src/x.py"},
+                 {"command": "view", "path": f"{WS}/.venv/lib/python3.12/site-packages/x.py"},
+                 {"command": "view", "path": "/home/u/proj/.agent-worktrees"},
+                 {"command": "view", "path": "/home/u/proj/README.md"},
+                 {"command": "create", "path": f"{WS}/src/new.py", "file_text": "x"}):
+        assert ev(gw, "file_editor", **args) is None, args
+    for cmd in (f"cd {WS} && .venv/bin/python -m pytest tests -q", ".venv/bin/python -m pytest -q",
+                "ls .venv/bin", f"ls {WS}/.venv/bin/python", "cd .. && ls", "ls /home/u/proj/.agent-worktrees/",
+                "ls ..", "ls ../..", "cat /home/u/proj/prompt.txt", "ls /home/u/proj/.venv/bin",
+                "cd .. && cd TASK-1 && ls", "cd ../TASK-1 && git status", "git log --oneline -3",
+                "cd .. && cd .. && ls", "grep -rn 'TASK-2' src", "echo ../TASK-2 is not mine",
+                "cat <<'EOF' > notes.txt\n../TASK-2/src\nEOF"):
+        assert ev(gw, "terminal", command=cmd) is None, cmd
+
+
+def test_sibling_rule_only_applies_in_a_worktrees_dir(gw):
+    pol = policy(workspace="/home/u/proj")
+    assert gw.evaluate_action(pol, "file_editor", {"command": "view", "path": "/home/u/other/x.py"}) is None
+    assert gw.evaluate_action(pol, "terminal", {"command": "ls ../other"}) is None
+    assert gw.evaluate_action(policy(sibling_worktrees=False), "terminal", {"command": f"ls {SIB}"}) is None
+
+
+def test_sibling_rule_detects_git_worktrees_by_their_git_file(gw, tmp_path):
+    (tmp_path / "wt" / "a").mkdir(parents=True)
+    (tmp_path / "wt" / "b").mkdir()
+    (tmp_path / "wt" / "b" / ".git").write_text("gitdir: x")
+    pol = policy(workspace=str(tmp_path / "wt" / "a"))
+    assert gw.evaluate_action(pol, "terminal", {"command": "cat ../b/x"})
+    assert gw.evaluate_action(pol, "terminal", {"command": "cd .. && ls b"})
+    assert gw.evaluate_action(pol, "terminal", {"command": "cd .. && ls a"}) is None

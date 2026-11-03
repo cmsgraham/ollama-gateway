@@ -2073,12 +2073,161 @@ def _only_owned_under(cmd, protected_dir, owned_files):
     return bool(hits) and all(h in owned_files and h != protected_dir for h in hits)
 
 
+# Sibling worktrees (operator 2026-11-03). fxplat builds two tasks at once in
+# <root>/.agent-worktrees/TASK-<id>; 3 of 20 local stalls were a builder reading, cd'ing into or writing
+# in the OTHER task's worktree (TASK-3.153 wrote its module in TASK-3.154's tree and timed out; TASK-11.60
+# edited TASK-11.61's tests; TASK-3.149 read TASK-3.150's half-built tree as its own). Reads were never
+# refused, so the confusion started unchecked. When the workspace sits in a worktrees directory, ANY
+# path resolving to <parent>/<other name>/... is refused, reads included; the parent itself (listing it)
+# and the project root outside it are not affected.
+_SIBLING_RULE_ROOT_NAME = re.compile(r"worktree", re.I)
+
+
+def _worktrees_parent(ws):
+    """The directory holding this workspace and other tasks' worktrees, or None when the rule is off:
+    its name says so (`.agent-worktrees`, `worktrees`) or another entry in it is a git worktree."""
+    if not ws:
+        return None
+    ws = os.path.normpath(ws)
+    parent = os.path.dirname(ws)
+    if not parent or parent == ws or parent == "/":
+        return None
+    if _SIBLING_RULE_ROOT_NAME.search(os.path.basename(parent)):
+        return parent
+    try:
+        for e in os.listdir(parent):
+            if e != os.path.basename(ws) and os.path.isfile(os.path.join(parent, e, ".git")):
+                return parent                             # a git worktree's .git is a FILE
+    except OSError:
+        pass
+    return None
+
+
+def _home_of(ws):
+    m = re.match(r"^(/home/[^/]+|/root)(/|$)", ws or "")
+    return m.group(1) if m else os.path.expanduser("~")
+
+
+def _resolve_in(tok, cwd, home):
+    """An absolute normalized path for a path-like token, or None (relative with no known cwd)."""
+    t = tok.strip().strip("'\"")
+    if not t:
+        return None
+    if t == "~" or t.startswith("~/"):
+        t = home + t[1:]
+    if os.path.isabs(t):
+        return os.path.normpath(t)
+    if cwd is None:
+        return None
+    return os.path.normpath(os.path.join(cwd, t))
+
+
+def _sibling_of(path, ws, parent):
+    """The sibling worktree's name when `path` lies in <parent>/<name>/... with name != ws's own, else None."""
+    if not path or not _under(path, parent) or _under(path, ws):
+        return None
+    rel = os.path.relpath(path, parent)
+    if rel == ".":
+        return None
+    return rel.split("/", 1)[0]
+
+
+def _sibling_names(parent, ws_name):
+    """Names in `parent` that a BARE word (no slash) refers to: the entries on disk, plus anything that
+    shares the workspace's naming (TASK-...) so a replay judges a tree that is gone."""
+    try:
+        names = {e for e in os.listdir(parent) if e != ws_name}
+    except OSError:
+        names = set()
+    m = re.match(r"^([A-Za-z]+[-_])", ws_name)
+    return names, (m.group(1) if m else None)
+
+
+def _sibling_reason(what, path, sib, ws):
+    return (f"{what} touches {path}, which is in {sib}: another task's worktree, not yours (a "
+            f"parallel task is building there; reading or writing it is not part of this task). Your own "
+            f"workspace is {ws}: work, read and run tests only inside it")
+
+
+def _terminal_sibling_hit(cmd, ws, parent, depth=0):
+    """(path, sibling) for the first path a command mentions inside a sibling worktree, or None.
+    The shell's working directory is followed through `cd`/`pushd` (starting in the workspace)."""
+    home = _home_of(ws)
+    ws_name = os.path.basename(ws)
+    names, prefix = _sibling_names(parent, ws_name)
+    cwd = ws
+    for toks, redirects in _shell_segments(_command_skeleton(cmd)):
+        i = _verb_index(toks)
+        verb = toks[i] if i < len(toks) else ""
+        cands = list(redirects)
+        for t in ([] if verb in ("echo", "printf") else toks):   # they print words, open no files
+            if t.startswith("-") and "=" not in t:
+                continue
+            for piece in re.split(r"[=:,]", t):
+                if piece:
+                    cands.append(piece)
+        for c in cands:
+            if "/" in c or c.startswith("~") or c in ("..", "."):
+                p = _resolve_in(c, cwd, home)
+            elif cwd is not None and os.path.normpath(cwd) == parent and c != ws_name and \
+                    (c in names or (prefix and c.startswith(prefix)) or "*" in c):
+                p = os.path.join(parent, c)               # a bare name next to us, from the parent dir
+            else:
+                continue
+            sib = _sibling_of(p, ws, parent) if p else None
+            if sib:
+                return p, sib
+        if verb in ("cd", "pushd"):
+            args = [a for a in toks[i + 1:] if not a.startswith("-")]
+            if not args:
+                cwd = home if verb == "cd" else None
+            else:
+                cwd = _resolve_in(args[0], cwd, home)     # `cd -` and the like: cwd unknown
+                if args[0] == "-":
+                    cwd = None
+        elif verb == "popd":
+            cwd = None
+    if depth < 2:
+        for m in _SHELL_C.finditer(_strip_heredoc_bodies(cmd)):
+            r = _terminal_sibling_hit(m.group(2), ws, parent, depth + 1)
+            if r:
+                return r
+    return None
+
+
+def sibling_worktree_refusal(policy, name, args):
+    """The refusal for a tool call that touches another task's worktree, or None."""
+    ws = os.path.normpath((policy.get("workspace") or "").rstrip("/") or "/")
+    if policy.get("sibling_worktrees") is False:
+        return None
+    parent = _worktrees_parent(ws) if ws != "/" else None
+    if not parent:
+        return None
+    if name == "file_editor":
+        p = _norm_path(args.get("path"), ws)
+        if not p or any(d and _under(p, str(d)) for d in policy.get("tmp_dirs") or []):
+            return None
+        sib = _sibling_of(p, ws, parent)
+        return _sibling_reason(f"{args.get('command') or 'file_editor'} on {p}", p, sib, ws) if sib else None
+    if name == "terminal":
+        cmd = (args.get("command") or "").strip()
+        if not cmd or args.get("is_input"):
+            return None
+        hit = _terminal_sibling_hit(cmd, ws, parent)
+        if hit:
+            return _sibling_reason(f"'{cmd[:80]}'", hit[0], hit[1], ws)
+    return None
+
+
 def evaluate_action(policy, name, args):
     """A refusal reason for one proposed tool call, or None when it may run."""
     args = args if isinstance(args, dict) else {}
     ws = (policy.get("workspace") or "").rstrip("/")
     protected = list(policy.get("protected_paths") or [])
     owned = list(policy.get("owned_paths") or [])
+    sib = sibling_worktree_refusal(policy, name, args)
+    if sib:
+        return sib
     if name == "file_editor":
         cmd = args.get("command") or ""
         if cmd not in ("create", "str_replace", "insert", "undo_edit"):
