@@ -555,6 +555,16 @@ FIT_CHECK_MIN_TOKENS = 8192
 # End a request whose client hung up while it was queued or in prefill, instead of
 # generating for nobody while everything else waits for the slot.
 ABORT_ON_CLIENT_GONE = True
+# A client may pin its model and declare its own wait (2026-11-03). agent-ci's checkers
+# (reviewer, test auditor, architect) must never be answered by another model: the chain
+# is all Qwen, and a Qwen answer to a gemma4 review is the builder's family judging its own
+# work (TASK-5.4, #706). A thinking reviewer also writes nothing visible for minutes, so a
+# non-streaming review outlived the prompt-sized allowance (749 s) that its client, waiting
+# 1200 s, never asked for. FALLBACK "none" keeps the request on its model (a timeout is an
+# honest 504); WAIT raises the first-token allowance to what the client will wait, capped.
+CLIENT_FALLBACK_HEADER = "X-Gateway-Fallback"
+CLIENT_WAIT_HEADER = "X-Gateway-Wait-Seconds"
+CLIENT_WAIT_MAX_SECONDS = 3600
 
 # ---- the standard answers to the same problem (2026-09-29, after research) ----------
 # 1. An oversized prompt is REFUSED, not cut. Ollama truncates by default (it first drops
@@ -1413,6 +1423,20 @@ def prefill_allowance(tokens_cal, streaming=True):
     if streaming:
         return int(max(READ_TIMEOUT_STREAM, need))
     return int(READ_TIMEOUT_NONSTREAM + need)
+
+
+def client_overrides(headers):
+    """(no_fallback, wait_seconds|None) declared by the client (CLIENT_*_HEADER). Pure:
+    anything unreadable is ignored, so a bad header never changes routing."""
+    no_fallback = (headers.get(CLIENT_FALLBACK_HEADER) or "").strip().lower() == "none"
+    wait = None
+    try:
+        w = int(float((headers.get(CLIENT_WAIT_HEADER) or "").strip()))
+        if w > 0:
+            wait = min(w, CLIENT_WAIT_MAX_SECONDS)
+    except ValueError:
+        pass
+    return no_fallback, wait
 
 
 def fits_context(model, tokens_cal, window=None):
@@ -4613,6 +4637,7 @@ class Handler(BaseHTTPRequestHandler):
             route = "complexity"
         corr = {field: (self.headers.get(h) or "").strip()[:120] or None
                 for h, field in CORRELATION_HEADERS.items()}
+        no_fallback, client_wait = client_overrides(self.headers)
 
         # --- capability-aware routing (transparent model switching) -------------------
         # If the chosen model can't serve THIS request (e.g. the task history carries
@@ -4622,7 +4647,7 @@ class Handler(BaseHTTPRequestHandler):
         why = ""
         if needs and not supports(model, needs):
             missing = "+".join(sorted(needs - (get_caps(model) or set())))
-            alt = next((m for m in build_chain(model)[1:] if supports(m, needs)), None)
+            alt = None if no_fallback else next((m for m in build_chain(model)[1:] if supports(m, needs)), None)
             if alt:
                 log(f"[caps] {model} lacks [{missing}] needed by this request -> serving {alt}")
                 _stats["rerouted"] += 1
@@ -4691,9 +4716,14 @@ class Handler(BaseHTTPRequestHandler):
         # the wait for the first token is sized from the prompt (see PREFILL_*)
         ptok_cal = calibrated_tokens(ptok, _src)
         allowance = prefill_allowance(ptok_cal, streaming)
+        if client_wait and client_wait > allowance:
+            allowance = client_wait
+            tnote += f" wait:{client_wait}s"
         read_timeout = allowance + PREFILL_BACKSTOP_SECONDS
         if allowance > READ_TIMEOUT_STREAM and streaming:
             tnote += f" first-token<={allowance}s(~{ptok_cal}tok)"
+        if no_fallback:
+            tnote += " pinned"
         # fallbacks must also be able to serve the request — skip incapable ones, and
         # ones whose context cannot hold the prompt: a truncated prompt answers a
         # different question than the one that was asked
@@ -4701,7 +4731,7 @@ class Handler(BaseHTTPRequestHandler):
         attempt_flags = set()      # what went wrong on the way, kept on the request's record
         chain = []
         for _m in build_chain(model):
-            if _m != model and not supports(_m, needs):
+            if _m != model and (no_fallback or not supports(_m, needs)):
                 continue
             _win = (AGENTIC_CTX_BY_MODEL.get(_m, AGENTIC_CTX) if agentic else None)
             if not fits_context(_m, ptok_fit, _win):

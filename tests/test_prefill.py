@@ -284,6 +284,45 @@ def test_a_small_prompt_with_no_first_token_is_a_wedge_and_falls_back(live):
     assert r["flags"] == ["prefill_timeout"]     # what went wrong on the way stays on the record
 
 
+# ------------------------------------------- a client may pin its model and its wait
+# 2026-11-03, TASK-5.4 #706: a thinking reviewer (gemma4:31b) wrote nothing visible for
+# 12 min, the prompt-sized allowance ran out at 749 s while its client waited 1200 s, and
+# the chain served the review with qwen3.8:27b - the builder's own family.
+def pinned_chat(gw, model, chars, headers, timeout=20):
+    req = urllib.request.Request(gw.URL, data=json.dumps(
+        {"model": model, "messages": [{"role": "user", "content": "x" * chars}]}).encode(),
+        headers={"Content-Type": "application/json", "User-Agent": "python-test", **headers})
+    return urllib.request.urlopen(req, timeout=timeout)
+
+
+def test_client_overrides_read_only_what_is_well_formed(gw):
+    assert gw.client_overrides({}) == (False, None)
+    assert gw.client_overrides({"X-Gateway-Fallback": "None", "X-Gateway-Wait-Seconds": "1185"}) == (True, 1185)
+    assert gw.client_overrides({"X-Gateway-Fallback": "chain", "X-Gateway-Wait-Seconds": "soon"}) == (False, None)
+    assert gw.client_overrides({"X-Gateway-Wait-Seconds": "-5"}) == (False, None)
+    assert gw.client_overrides({"X-Gateway-Wait-Seconds": "99999"})[1] == gw.CLIENT_WAIT_MAX_SECONDS
+
+
+def test_a_pinned_request_is_never_served_by_another_model(live):
+    gw = live
+    _Ollama.prefill = {"judge": 30}              # the small-prompt wedge that used to fall back
+    with pytest.raises(urllib.error.HTTPError) as e:
+        pinned_chat(gw, "judge", 100, {"X-Gateway-Fallback": "none"})
+    assert e.value.code == 504 and _Ollama.calls == ["judge"]
+    r = gw.tel().requests()[0]
+    assert r["model"] == "judge" and not r["fallback"]
+
+
+def test_a_declared_wait_outlasts_the_prompt_sized_allowance(live):
+    gw = live
+    _Ollama.prefill = {"judge": 2.5}             # past the 1 s allowance, inside the client's 4 s
+    body = pinned_chat(gw, "judge", 100, {"X-Gateway-Fallback": "none",
+                                          "X-Gateway-Wait-Seconds": "4"}).read()
+    assert b'"done": true' in body and _Ollama.calls == ["judge"]
+    r = gw.tel().requests()[0]
+    assert r["status"] == "ok" and r["model"] == "judge" and not r.get("flags")
+
+
 def test_a_fallback_too_small_for_the_prompt_is_left_out(live):
     gw = live
     _Ollama.contexts = {"small": 4096}
