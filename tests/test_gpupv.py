@@ -34,6 +34,14 @@ def test_every_known_line_has_a_kind_and_others_are_ignored():
     assert gpupv.classify(ALLOC) == "alloc"
     assert gpupv.classify(HWQ) == "alloc"      # a queue the host refused, not a timeout
     assert gpupv.classify(WARN) == "warning"
+    assert gpupv.classify("misc dxg: dxgk: dxgkio_escape: Ioctl failed: -19") == "nodev"
+    assert gpupv.classify("misc dxg: dxgk: dxgkio_query_adapter_info: Ioctl failed: -19") == "nodev"
+    for probe in ("misc dxg: dxgk: dxgkio_escape: Ioctl failed: -22",
+                  "misc dxg: dxgk: dxgkio_query_adapter_info: Ioctl failed: -22",
+                  "misc dxg: dxgk: dxgkio_query_adapter_info: Ioctl failed: -2",
+                  "misc dxg: dxgk: dxgkio_is_feature_enabled: Ioctl failed: -22",
+                  "misc dxg: dxgk: dxgkio_reserve_gpu_va: Ioctl failed: -75"):
+        assert gpupv.classify(probe) == "probe", probe
     assert gpupv.classify("sd 0:0:0:4: [sde] Synchronizing SCSI cache") is None
     assert gpupv.classify("hv_vmbus: registering driver dxgkrnl") is None
 
@@ -192,3 +200,29 @@ def test_pv_samples_persist_and_bucket():
     assert ser[0]["warn"] == 1 and ser[1]["smi_latency"] == 4.5
     summ = st.pv_summary(t0, t0 + 600)
     assert summ["dxg"] == 45 and summ["warn"] == 1 and summ["minutes"] == 10
+
+
+def test_model_load_probe_noise_is_counted_but_not_rated():
+    """2026-12-05: a builder A/B swapping two models per task logged ~7 escape -22 lines
+    a minute and nothing else; that alone read as a degrading link and armed a reset."""
+    clk = Clock()
+    w = gpupv.DxgWatch(now=clk)
+    for i in range(300):                     # 20/min of pure probe noise over 15 min
+        w.feed("misc dxg: dxgk: dxgkio_escape: Ioctl failed: -22", ts=clk.t - 900 + i * 3)
+    assert w.rate(15) == 0
+    snap = w.snapshot()
+    assert snap["probe_15m"] == 300 and snap["kinds_24h"]["probe"] == 300
+    state, reasons = gpupv.pv_state(w.rate(15), 0, 1.0, 0.05)
+    assert state == "ok" and not reasons
+    for i in range(45):                      # the freeze signature still fires
+        w.feed(TIMEOUT, ts=clk.t - 600 + i * 10)
+    assert w.rate(15) == 3.0
+    assert gpupv.pv_state(w.rate(15), 0, 1.0, 0.05)[0] == "degraded"
+
+
+def test_stale_device_handles_are_rated():
+    clk = Clock()
+    w = gpupv.DxgWatch(now=clk)
+    for i in range(60):
+        w.feed("misc dxg: dxgk: dxgkio_escape: Ioctl failed: -19", ts=clk.t - 900 + i * 15)
+    assert w.rate(15) == 4.0

@@ -69,7 +69,19 @@ BOOT_SETTLE_S = 300
 _DXG_LINE = re.compile(r"misc dxg: dxgk: (?P<fn>[A-Za-z_0-9]+): (?P<what>.*)")
 _WARN_LINE = re.compile(r"WARNING: CPU: .* at drivers/hv/dxgkrnl/")
 
-KINDS = ("timeout", "orphan", "nvml", "alloc", "other", "warning")
+KINDS = ("timeout", "orphan", "nvml", "nodev", "alloc", "other", "probe", "warning")
+#: kinds that are counted and shown but never rated (see classify)
+UNRATED = ("warning", "probe")
+_ERRNO = re.compile(r"Ioctl failed: (-\d+)")
+#: probe noise: an adapter query/escape refused as invalid or absent (-22/-2) and a
+#: GPU VA reservation refused (-75), logged around every GPU discovery and model
+#: load. The 2026-10-05 research calls them "the usual probe noise"; the freeze
+#: signature was timeouts, orphans and queries aborted mid-call (-512). Counting
+#: them made every model swap read as a degrading link: on 2026-12-05 a builder
+#: A/B swapping two models per task tripped the reset rule with nothing else in
+#: the journal. (fn -> errnos)
+_PROBE = {"dxgkio_query_adapter_info": ("-22", "-2"), "dxgkio_escape": ("-22", "-2"),
+          "dxgkio_is_feature_enabled": ("-22", "-2"), "dxgkio_reserve_gpu_va": ("-75",)}
 
 
 def classify(msg):
@@ -77,14 +89,25 @@ def classify(msg):
 
     timeout: a wait on the host ended by a signal/timeout (fffffe00 / -512);
     orphan: the host answered after the waiter was gone; nvml: an aborted
-    adapter query/escape (nvidia-smi's path); alloc: an allocation or queue
-    creation the host refused; warning: a dxgkrnl WARNING trace header."""
+    adapter query/escape (nvidia-smi's path); nodev: an ioctl on a device that is
+    gone (-19, stale handles); alloc: an allocation or queue creation the host
+    refused; probe: the -22/-2/-75 noise of every discovery and model load (not
+    rated); warning: a dxgkrnl WARNING trace header."""
     if _WARN_LINE.search(msg):
         return "warning"
     m = _DXG_LINE.search(msg)
     if not m:
         return None
     fn, what = m.group("fn"), m.group("what")
+    e = _ERRNO.search(what)
+    errno = e.group(1) if e else None
+    if errno is not None and errno in _PROBE.get(fn, ()):
+        return "probe"
+    if errno == "-19":
+        # no such device: this process holds GPU handles from before a device restart
+        # (2026-12-05: nvidia-smi started in a boot that raced the reset). Rated: a
+        # process that cannot reach the GPU is real trouble, even if the host is fine.
+        return "nodev"
     if fn == "process_completion_packet":
         return "orphan"
     if fn in ("dxgkio_query_adapter_info", "dxgkio_escape", "dxgkio_is_feature_enabled"):
@@ -137,7 +160,7 @@ class DxgWatch:
 
     def rate(self, minutes=PV_WINDOW_MIN, kinds=None):
         """Lines per minute over the last `minutes` (warnings excluded unless asked)."""
-        kinds = kinds if kinds is not None else [k for k in KINDS if k != "warning"]
+        kinds = kinds if kinds is not None else [k for k in KINDS if k not in UNRATED]
         return self.count(minutes, kinds) / float(minutes)
 
     def series(self, since, until, step):
@@ -165,6 +188,7 @@ class DxgWatch:
                 "count_15m": self.count(PV_WINDOW_MIN),
                 "count_24h": sum(kinds.values()),
                 "warnings_15m": self.count(PV_WINDOW_MIN, ("warning",)),
+                "probe_15m": self.count(PV_WINDOW_MIN, ("probe",)),
                 "kinds_24h": dict(kinds),
                 "since_boot": self.boot_total + sum(self.total.values()),
                 "boot_settle": self.boot_settle,
