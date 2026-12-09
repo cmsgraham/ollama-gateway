@@ -3677,6 +3677,8 @@ _orch_controls = orchestrator.Controls({
     # ComfyUI (2026-11-01): comfy.sh start retries until its two session leases land
     "image_start_cmd": f"bash {shlex.quote(ORCH_COMFY_SH)} start",
     "image_stop_cmd": f"bash {shlex.quote(ORCH_COMFY_SH)} stop",
+    # 2026-12-08: Voice mode stops an idle ComfyUI first and is refused under a running image job
+    "image_queue_urls": ["http://127.0.0.1:8188/queue", "http://127.0.0.1:8189/queue"],
     "emit": _lease_emit,
 })
 
@@ -4417,7 +4419,11 @@ class Handler(BaseHTTPRequestHandler):
             log("[dash] orchestrator -> AUTO")
             self._send_bytes(200, "application/json", json.dumps(_orch_controls.set_auto(by="dashboard")).encode())
         elif action in ("orch_voice_mode", "orch_pipeline_mode", "orch_image_mode"):
-            if _orch_controls.busy():
+            blocker = _orch_controls.voice_blocker() if action == "orch_voice_mode" else None
+            if blocker:
+                self._send_bytes(409, "application/json",
+                                 json.dumps({"error": "image_busy", "detail": blocker}).encode())
+            elif _orch_controls.busy():
                 self._send_bytes(409, "application/json",
                                  json.dumps({"error": f"a switch is already running ({_orch_controls.busy()})"}).encode())
             else:
@@ -5192,6 +5198,12 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path in ("/api/gpu/status", "/api/gpu/leases"):
                 reply(200, gpu_status())
+            elif path == "/api/gpu/mode":
+                # 2026-12-08: one small read for LAN clients taking turns on the cards (image vs voice)
+                reply(200, {"mode": _orch_controls.status(), "image_jobs": _orch_controls.image_jobs(),
+                            "voice_blocker": _orch_controls.voice_blocker(),
+                            "leases": [{k: l.get(k) for k in ("client", "gpu", "mb", "state", "purpose")}
+                                       for l in (gpu_status().get("leases") or [])]})
             else:
                 reply(404, {"error": "unknown GPU path"})
             return

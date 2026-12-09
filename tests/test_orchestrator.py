@@ -132,3 +132,33 @@ def test_a_comfyui_lease_is_the_image_workload():
                           now=NOW)
     image = next(w for w in view["workloads"] if w["id"] == "image")
     assert image["state"] == "running" and image["gpus"] == [0]
+
+
+# --- 2026-12-08: Voice mode vs a running ComfyUI ------------------------------------------
+def _voice_controls(tmp_path, jobs):
+    log = tmp_path / "log"
+    cmd = lambda name: f"echo {name} >> {log}"
+    c = O.Controls({"state_path": None, "pause_cmd": cmd("pause"), "voice_start_cmd": cmd("voice"),
+                    "image_stop_cmd": cmd("stop_image"), "image_jobs": lambda: dict(jobs)})
+    return c, log
+
+
+def test_voice_mode_refused_while_an_image_job_runs(tmp_path):
+    c, log = _voice_controls(tmp_path, {"http://127.0.0.1:8188/queue": 1, "http://127.0.0.1:8189/queue": 0})
+    r = c.voice_mode(by="t")
+    assert r["ok"] is False and "8188" in r["refused"]
+    assert not log.exists()                       # nothing stopped, nothing paused
+    assert c.status()["last"]["refused"] and c.status()["busy"] is None
+
+
+def test_voice_mode_stops_an_idle_comfyui_first(tmp_path):
+    c, log = _voice_controls(tmp_path, {"http://127.0.0.1:8188/queue": 0})
+    r = c.voice_mode(by="t")
+    assert r["ok"] is True
+    assert log.read_text().split() == ["stop_image", "pause", "voice"]
+
+
+def test_voice_mode_without_comfyui_does_not_stop_it(tmp_path):
+    c, log = _voice_controls(tmp_path, {})
+    assert c.voice_mode(by="t")["ok"] is True
+    assert log.read_text().split() == ["pause", "voice"]

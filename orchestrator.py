@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import urllib.request
 import threading
 import time
 
@@ -260,18 +261,55 @@ class Controls:
         self._emit("orch.mode", "orchestrator set to AUTO — the arbiter mediates the cards", by=by)
         return {"ok": True, "mode": self.status()}
 
+    def image_jobs(self):
+        """{queue url: jobs running + pending} for every ComfyUI that answers (a stopped one is
+        absent). The URLs come from cfg 'image_queue_urls' (none = no image workload); cfg 'image_jobs'
+        (a callable) replaces the HTTP probe in tests."""
+        fn = self.cfg.get("image_jobs")
+        if fn:
+            return fn()
+        out = {}
+        for url in self.cfg.get("image_queue_urls") or ():
+            try:
+                with urllib.request.urlopen(url, timeout=4) as r:
+                    q = json.load(r)
+                out[url] = len(q.get("queue_running") or []) + len(q.get("queue_pending") or [])
+            except Exception:
+                pass
+        return out
+
+    def voice_blocker(self):
+        """Why Voice mode must not run now, or None. ComfyUI holds both cards while it runs, so
+        voice needs it stopped — but never under a running or queued image job (2026-12-08)."""
+        busy = {u: n for u, n in self.image_jobs().items() if n > 0}
+        if busy:
+            return ("image jobs running or queued: "
+                    + ", ".join(f"{u.rsplit('/', 1)[0]} ({n})" for u, n in busy.items())
+                    + "; let them finish (or cancel them) and ask again")
+        return None
+
     def voice_mode(self, by=None):
-        """Manual Voice mode: pause the pipeline loop, then seat voice (voice_start_cmd is a
+        """Manual Voice mode: refuse while an image job runs; otherwise stop an idle ComfyUI
+        (it holds both cards), pause the pipeline loop, then seat voice (voice_start_cmd is a
         retry wrapper — pausing doesn't free GPU until the in-flight step idles)."""
+        blocker = self.voice_blocker()
+        if blocker:
+            with self._lock:
+                self._last = {"action": "voice_mode", "ok": False, "refused": blocker, "steps": [],
+                              "at": time.time()}
+            self._emit("orch.mode", f"VOICE mode refused: {blocker}", "warning", by=by)
+            return {"ok": False, "refused": blocker, "mode": self.status(), "steps": []}
         with self._lock:
             self._busy = "voicelab"
             self.mode = {"mode": "manual", "target": "voicelab", "since": time.time(), "by": by}
             self._save()
         steps = []
+        if self.cfg.get("image_stop_cmd") and self.image_jobs():
+            oki, oi = self._run(self.cfg.get("image_stop_cmd")); steps.append({"stop_image": oki, "out": oi})
         ok1, o1 = self._run(self.cfg.get("pause_cmd")); steps.append({"pause_pipeline": ok1, "out": o1})
         ok2, o2 = self._run(self.cfg.get("voice_start_cmd"), timeout=200)
         steps.append({"start_voice": ok2, "out": o2})
-        ok = ok1 and ok2
+        ok = all(v for st in steps for k, v in st.items() if k != "out")
         with self._lock:
             self._busy = None
             self._last = {"action": "voice_mode", "ok": ok, "steps": steps, "at": time.time()}
